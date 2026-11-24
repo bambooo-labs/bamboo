@@ -164,3 +164,51 @@ and `cargo fmt --check` are green.
 | ogm-storage | 17 |
 | ogm-engine | 5 |
 | **Total** | **63** |
+
+## Gate 4 — Hybrid recall procedure — ✅
+
+**`ogm-engine/src/recall.rs`**
+* `recall(kv, scope, text, vec?, dims, opts, budget)` over one pinned read
+  view (`DbSnapshot` on the writer, `DbReader` on readers):
+  1. BM25 (`FT$/` doc-freq, `FT/` postings capped at `max_postings_per_term`,
+     `FTS/stats` avgdl) and the SIMD `int8` `VEC/` scan run concurrently
+     (`tokio::join!`); each keeps its top-k **visible** candidates — scope and
+     temporal filters are applied before ranking so hidden objects never
+     influence results.
+  2. RRF (`k = 60`) on the shared UUIDv7.
+  3. 1..=2 hop expansion over `AO/`/`AI/` from the top `n_seed`, skipping edges
+     whose 17-byte hop header fails `as_of`/current; propagated score decays
+     ×0.5 per hop.
+  4. `0.65·rrf̂ + 0.20·exp(−ln2/30·Δt_days) + 0.15·confidence` over `:Fact`
+     candidates (recency relative to `as_of` when given); attaches 1-hop
+     `:Entity` names and `[:FROM]->(:Episode)` `source_uri` provenance.
+  5. Greedy `token_budget` packing (`⌈bytes/4⌉`, text + sources).
+* `keyword()` / `vector()` single-branch procedures; `RecallOptions::from_value`
+  parses the Cypher options map (`k_kw`, `k_vec`, `k`, `n_seed`, `hops ≤ 2`,
+  `as_of`, `token_budget`, `max_postings_per_term`, `limit`, weights) and
+  rejects unknown keys; `ScanBudget` caps keys touched.
+
+**Exit criteria evidence (`tests/gate4.rs`)**, on a corpus mirroring the spec
+sample (checkout-api / Arun / ERR_504 / SUPERSEDES) plus 30 distractors and a
+private fact of another principal:
+* (a) `ERR_504` with a random query vector → the ERR_504 fact ranks first with
+  `bm25_rank = 1`; the other principal's private ERR_504 fact never appears.
+* (b) "when does the code lock begin" (zero token overlap) + a vector near the
+  target → target ranks first, `via = ["vector"]`; without the vector it is not
+  found; the private fact sharing the same embedding stays hidden.
+* (c) hops = 1 attaches entities `[Arun, checkout-api]` and source
+  `jira://OPS-482`; hops = 2 additionally recalls "Arun owns the on-call
+  rotation" via `graph` at distance 2.
+* (d) superseded fact excluded from current recall; with `as_of` before the
+  invalidation it ranks first (with its `slack://` provenance) and the newer
+  fact is excluded.
+* Token budget respected; a stateless `DbReader` returns the same ranking as
+  the writer snapshot; scan budget overrun → `ResourceLimit`.
+
+| Crate | Tests |
+|---|---|
+| ogm-core | 24 |
+| ogm-index | 17 |
+| ogm-storage | 17 |
+| ogm-engine | 11 |
+| **Total** | **69** |
