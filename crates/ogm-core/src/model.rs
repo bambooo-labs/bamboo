@@ -225,10 +225,17 @@ impl ScopeSet {
         }
     }
 
-    /// May this caller modify an object owned by `owner` at `visibility`?
-    pub fn can_modify(&self, visibility: &Visibility, owner: &str) -> bool {
-        self.admin
-            || owner == self.principal
+    /// May this caller modify or delete (SET / REMOVE / DELETE) an object?
+    /// Only its owner or an administrator may.
+    pub fn can_modify(&self, _visibility: &Visibility, owner: &str) -> bool {
+        self.admin || owner == self.principal
+    }
+
+    /// May this caller supersede (`memory.invalidate`) an object? This is
+    /// non-destructive (history is preserved), so any member of the object's
+    /// visibility scope may do it.
+    pub fn can_supersede(&self, visibility: &Visibility, owner: &str) -> bool {
+        self.can_modify(visibility, owner)
             || (self.can_read(visibility, owner) && self.can_publish(visibility))
     }
 }
@@ -594,6 +601,10 @@ mod tests {
             .with_company()
             .can_read(&Visibility::Company, "bob"));
         assert!(!s.can_publish(&Visibility::Company));
+        assert!(!s.can_modify(&Visibility::Team("sre".into()), "bob"));
+        assert!(s.can_supersede(&Visibility::Team("sre".into()), "bob"));
+        assert!(!s.can_supersede(&Visibility::Company, "bob"));
+        assert!(ScopeSet::admin("root").can_modify(&Visibility::Private, "bob"));
     }
 
     #[test]

@@ -45,7 +45,7 @@ pub async fn invalidate(
         .await?
         .filter(|v| scope.can_read(&v.visibility, &v.owner))
         .ok_or_else(|| OgmError::NotFound(format!("vertex {new_id}")))?;
-    if !scope.can_modify(&old.visibility, &old.owner) {
+    if !scope.can_supersede(&old.visibility, &old.owner) {
         return Err(OgmError::Forbidden(format!(
             "`{}` may not invalidate {old_id}",
             scope.principal

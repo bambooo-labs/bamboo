@@ -212,3 +212,76 @@ private fact of another principal:
 | ogm-storage | 17 |
 | ogm-engine | 11 |
 | **Total** | **69** |
+
+## Gate 5 — openCypher parser, planner, executor, guardrails — ✅
+
+**`ogm-cypher`** (no I/O)
+* `lexer.rs` — identifiers, backtick names, ints/floats, `'…'`/`"…"` strings
+  with escapes, `$params`, comments, positions (line/column) on every token.
+* `ast.rs` / `parser.rs` — hand-written recursive descent: `MATCH`,
+  `OPTIONAL MATCH`, `WHERE`, `WITH … WHERE`, `RETURN [DISTINCT]`, `ORDER BY`,
+  `SKIP`, `LIMIT`, `UNWIND`, `CREATE`, `MERGE` (`ON CREATE SET` / `ON MATCH SET`),
+  `SET` (`n.k =`, `n =`, `n +=`, `n:Label`), `REMOVE`, `DELETE`,
+  `DETACH DELETE`, `CALL proc(...) [YIELD … [WHERE]]`; patterns with labels,
+  property maps, `-[r:A|B*min..max {..}]->`, `<-`, `--`; full expression
+  precedence (`OR`/`XOR`/`AND`/`NOT`, comparisons, `IN`, `STARTS WITH`,
+  `ENDS WITH`, `CONTAINS`, `IS [NOT] NULL`, arithmetic, `^`, indexing, `CASE`),
+  aggregates `count/sum/avg/min/max/collect` (+ `DISTINCT`, `count(*)`); admin
+  `SHOW DATABASES|INDEXES|PROCEDURES`, `CREATE [FULLTEXT|VECTOR] INDEX`,
+  `DROP INDEX`. Nesting depth and query size are bounded.
+* `planner.rs` — `LogicalPlan` of operators (`NodeScan` with
+  `VertexById` / `PropertyIndexSeek` / `LabelScan` / `AllNodesScan` seeks,
+  `Expand`, `Filter`, `Optional`, `Unwind`, `Project`, `Aggregate`, `Sort`,
+  `Skip`, `Limit`, `Select`, write ops, `Call`). Every scan/expand/write/call
+  operator carries a non-optional `Guard { scope, temporal }`.
+  `WHERE n.id = $x` and `{id: $x}` become id seeks; indexed `label.prop`
+  equality becomes a property-index seek. Guardrails: `ImmutableIdentifier`
+  for `SET n.id`, `REMOVE n.id`, map writes and `CREATE`/`MERGE` patterns with
+  `id`; `LiteralPolicy` (string and list literals) when `require_params`;
+  `max_hops` cap on variable-length patterns; variable scoping checks.
+
+**`ogm-engine`**
+* `executor.rs` — pipeline executor over materialised rows; mandatory guard
+  checks inside `NodeScan`/`Expand` (scope + temporal, edges filtered on the
+  17-byte hop header); relationship uniqueness per `MATCH`; three-valued
+  logic; aggregation/grouping; writes through the statement's `GraphTx`
+  (later clauses see earlier writes); authorization: create only as yourself
+  and at visibilities you may publish, SET/REMOVE/DELETE only by the owner or
+  an admin; `memory.recall/keyword/vector/invalidate` callable from Cypher;
+  `max_rows` and `max_scanned_keys` (`Budgeted` KV) enforced.
+* `engine.rs` — `Engine::execute`: parse → plan with the caller's scope and
+  schema → writes on the fenced writer (idempotency key → `TX/` replay;
+  `timeout_ms` around execution; one batch per statement) or reads on a
+  pinned `DbSnapshot` / stateless `DbReader` (`min_seq`) → JSON rows.
+  `classify()` routes read vs. write for the gateway. Admin commands
+  (index management requires an admin principal, with backfill).
+* Policy change: `ScopeSet::can_modify` is now owner-or-admin;
+  `memory.invalidate` uses the broader `can_supersede` (member of the object's
+  scope) since supersession is non-destructive.
+
+**Exit criteria evidence**
+* `ogm-cypher` unit tests (15): lexing, positions, clause/pattern/precedence
+  parsing, admin commands, guard on every scan/expand in `explain()`,
+  index-seek choice, id guardrails, literal policy, hop caps, scoping errors.
+* `tests/gate5.rs` (15): TCK-style scenarios (create/match/where/return,
+  directions, null logic, aggregation, ordering with nulls, paging, DISTINCT,
+  OPTIONAL MATCH, UNWIND/WITH, var-length incl. `*0..1` and `*2`,
+  relationship uniqueness, MERGE node/relationship idempotence, SET/REMOVE of
+  properties and labels, read-your-own-writes within a statement); visibility:
+  a principal without scopes gets zero rows for `WHERE n.id = $id`,
+  `{id: $id}` and `id(n) = $id`; team-only and traversal isolation; owner/
+  publish checks; `DETACH DELETE` removes `V/ E/ AO/ AI/ LB/ PI/ FT/ FT$/ VEC/`
+  in one statement while plain `DELETE` refuses; immutable ids (planner and
+  runtime map params); literal policy; `max_rows`, `max_scanned_keys`,
+  `max_hops`; procedures from Cypher incl. `as_of`; idempotent Cypher writes;
+  admin commands and index backfill/seek/drop; stateless reader engine with
+  `min_seq`; failed statements leave no partial writes.
+
+| Crate | Tests |
+|---|---|
+| ogm-core | 24 |
+| ogm-index | 17 |
+| ogm-storage | 17 |
+| ogm-cypher | 15 |
+| ogm-engine | 26 |
+| **Total** | **99** |
