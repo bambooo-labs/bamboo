@@ -103,3 +103,64 @@ and `cargo fmt --check` are green.
 | ogm-index | 17 |
 | ogm-storage | 17 |
 | **Total** | **58** |
+
+## Gate 3 — Fenced writer, TX dedup, invalidate, reader, compactor — ✅
+
+**`ogm-engine`**
+* `kv.rs` — `KvRead` over `Db`, `DbSnapshot`, `DbReader` (and `Arc<T>`),
+  `ScanBudget` / `Budgeted` for `max_scanned_keys`, `MemKv`.
+* `graph.rs` — graph reads (`get_vertex`, `hops` with 17-byte headers,
+  `label_scan`, `pi_seek`, postings, stats) and `GraphTx`: an ordered overlay
+  (reads see own writes) that maintains `V/ E/ AO/ AI/ LB/ PI/ FT/ FT$/ FTS/ VEC/`
+  on every create/update/delete by diffing old vs. new records; system
+  properties (`id`, `visibility`, `owner`, `confidence`, `valid_from`,
+  `valid_to`, `created_at`) map onto record fields; `embedding` is quantized
+  into `VEC/{uuid}` and stripped from `V/`; property-index create/drop with
+  backfill. Default schema: `entity_name`, `episode_source_uri`, built-in
+  fulltext `memory_text` and vector `memory_embedding`.
+* `writer.rs` — `PartitionWriter`: acquires the lease (waiting for expiry),
+  opens SlateDB (manifest-level fencing), bootstraps `CAT/meta` with the lease
+  epoch. `begin(idem)` serialises statements and replays unexpired `TX/`
+  outcomes (after a flush so the original is durable); `commit` checks the
+  lease, writes data + indexes + `TX/` as one `WriteBatch` with an explicit
+  strictly-increasing `seqnum` (so `TX/` stores its own seq), and acks only
+  after `await_durable` — timeouts map to `OutcomeUnknown`.
+* `reader.rs` — `PartitionReader` over `DbReader` (configurable
+  `manifest_poll_interval`), `wait_for_seq(min_seq)` read-your-writes barrier
+  driven by the reader's status watch channel.
+* `compactor.rs` — standalone compactor + periodic GC role;
+  embedded compactor in single-binary mode via `engine.embedded_compactor`.
+* `procedures.rs` — `memory.invalidate(old, new, at)`: sets `old.valid_to`,
+  closes old's open outgoing edges (both hop headers; lineage `SUPERSEDES` and
+  provenance `FROM` excluded), creates `(new)-[:SUPERSEDES]->(old)`; keeps
+  `FT/` and `VEC/` of the old fact.
+
+**Exit criteria evidence (`tests/gate3.rs`)**
+* `concurrent_writes_with_duplicate_retries` — 32 concurrent statements plus a
+  duplicate retry of each (64 tasks): exactly 32 fresh commits, every
+  duplicate returns the same fact id and seq, 32 `:Fact` vertices, a shared
+  read-modify-write counter ends at 32 (no lost updates), `FTS/stats` doc
+  count 32, 32 `TX/` records.
+* `restart_and_fresh_reader_reconstruct_identical_state` — on local disk: a
+  fresh `DbReader` waits on `min_seq` and dumps byte-identical keys; a
+  restarted writer (epoch 2) reconstructs identical state (except `CAT/meta`
+  epoch) and still deduplicates old idempotency keys.
+* `invalidate_supersedes_and_preserves_history` — superseded fact hidden from
+  `Current`, visible `AsOf` before invalidation; postings/VEC preserved;
+  `SUPERSEDES` hop headers in both directions; `ABOUT` edge closed in `AO/` and
+  `AI/`; unauthorized principal gets `NotFound`; double invalidation rejected.
+* `one_statement_writes_every_index_atomically` — nothing visible before
+  commit; all 10 index families present after; text updates swap postings and
+  doc-freqs; `DELETE` refuses with relationships, `DETACH DELETE` removes
+  every key except catalog/schema/zeroed stats.
+* `crashed_writer_is_fenced_after_takeover` — after a crash the successor
+  takes over at epoch + 1, the zombie's `begin` fails with `Fenced`, and the
+  client's retry is deduplicated by the successor.
+
+| Crate | Tests |
+|---|---|
+| ogm-core | 24 |
+| ogm-index | 17 |
+| ogm-storage | 17 |
+| ogm-engine | 5 |
+| **Total** | **63** |
