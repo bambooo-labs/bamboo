@@ -23,6 +23,9 @@ prost.workspace = true
 tokio-stream.workspace = true
 xxhash-rust.workspace = true
 bytes.workspace = true
+uuid.workspace = true
+slatedb.workspace = true
+chrono.workspace = true
 
 [build-dependencies]
 tonic-build.workspace = true

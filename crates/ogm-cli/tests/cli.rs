@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: Elastic-2.0
+//! Single-binary smoke tests: `ogm serve` must start and answer a recall in
+//! under two seconds on local disk; `conformance` and `inspect` work offline.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ogm")
+}
+
+fn write_config(dir: &std::path::Path) -> std::path::PathBuf {
+    let cfg = format!(
+        r#"
+[storage]
+url = "file://{}"
+
+[cache.foyer]
+memory_capacity_mb = 64
+nvme_capacity_gb = 0
+
+[engine]
+partitions = ["part-01"]
+default_vec_dims = 4
+lease_ttl_ms = 2000
+
+[gateway]
+http_listen = "127.0.0.1:0"
+grpc_listen = "127.0.0.1:0"
+"#,
+        dir.join("data").display()
+    );
+    let p = dir.join("ogm.toml");
+    std::fs::write(&p, cfg).unwrap();
+    p
+}
+
+struct Serve {
+    child: Child,
+    http: String,
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn start_serve(cfg: &std::path::Path) -> (Serve, Duration) {
+    let started = Instant::now();
+    let mut child = Command::new(bin())
+        .args(["serve", "--config"])
+        .arg(cfg)
+        .env("RUST_LOG", "warn")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let ready = loop {
+        let line = lines.next().expect("serve exited before READY").unwrap();
+        if line.starts_with("READY") {
+            break line;
+        }
+    };
+    let http = ready
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("http="))
+        .unwrap()
+        .to_string();
+    (Serve { child, http }, started.elapsed())
+}
+
+/// Minimal HTTP/1.1 JSON POST.
+fn post(addr: &str, path: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let b = body.to_string();
+    write!(
+        s,
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+        b.len()
+    )
+    .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap())
+}
+
+#[test]
+fn serve_starts_and_recalls_in_under_two_seconds() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path());
+    let t0 = Instant::now();
+    let (serve, ready_after) = start_serve(&cfg);
+    let (s, created) = post(
+        &serve.http,
+        "/v1/cypher",
+        &serde_json::json!({
+            "query": "CREATE (f:Fact {text: $t, embedding: $e, visibility: 'company'})-[:FROM]->(:Episode {source_uri: $src, visibility: 'company'}) RETURN id(f) AS id",
+            "params": {"t": "Arun increased checkout-api timeout to 30 seconds after ERR_504", "e": [0.1, 0.9, 0.0, 0.2], "src": "jira://OPS-482"},
+            "idempotency_key": "smoke-1"
+        }),
+    );
+    assert_eq!(s, 200, "{created}");
+    let (s, recalled) = post(
+        &serve.http,
+        "/v1/cypher",
+        &serde_json::json!({
+            "query": "CALL memory.recall($q, $v) YIELD id, sources, via RETURN id, sources, via",
+            "params": {"q": "ERR_504", "v": [0.1, 0.9, 0.0, 0.2]}
+        }),
+    );
+    let total = t0.elapsed();
+    assert_eq!(s, 200, "{recalled}");
+    assert_eq!(recalled["rows"][0][0], created["rows"][0][0]);
+    assert_eq!(
+        recalled["rows"][0][1],
+        serde_json::json!(["jira://OPS-482"])
+    );
+    assert_eq!(
+        recalled["rows"][0][2],
+        serde_json::json!(["bm25", "vector"])
+    );
+    assert!(
+        total < Duration::from_secs(2),
+        "serve + smoke recall took {total:?} (ready after {ready_after:?})"
+    );
+    drop(serve);
+
+    // Restart on the same directory: state survives, idempotency too.
+    let (serve, _) = start_serve(&cfg);
+    let (_, again) = post(
+        &serve.http,
+        "/v1/cypher",
+        &serde_json::json!({
+            "query": "CREATE (f:Fact {text: $t}) RETURN id(f) AS id",
+            "params": {"t": "ignored"},
+            "idempotency_key": "smoke-1"
+        }),
+    );
+    assert_eq!(again["deduplicated"], serde_json::json!(true));
+    assert_eq!(again["rows"], created["rows"]);
+    drop(serve);
+
+    // `inspect` decodes keys read-only.
+    let out = Command::new(bin())
+        .args(["inspect", "--config"])
+        .arg(&cfg)
+        .args(["--prefix", "VEC/"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("QuantizedVec { scale:"), "{text}");
+    assert!(text.contains("dims: 4, bytes: 8"), "{text}");
+}
+
+#[test]
+fn conformance_command_passes_on_local_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_config(dir.path());
+    let out = Command::new(bin())
+        .args(["conformance", "--config"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("8/8 checks passed"), "{text}");
+    let out = Command::new(bin())
+        .args(["conformance", "--json", "--config"])
+        .arg(&cfg)
+        .output()
+        .unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["checks"].as_array().unwrap().len(), 8);
+}
+
+#[test]
+fn rejects_bad_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("bad.toml");
+    std::fs::write(&p, "[storage]\nurl = \"ftp://nope\"\n").unwrap();
+    let out = Command::new(bin())
+        .args(["conformance", "--config"])
+        .arg(&p)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported storage URL"));
+}

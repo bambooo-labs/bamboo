@@ -325,6 +325,9 @@ pub struct GatewayConfig {
     pub allow_anonymous: bool,
     #[serde(default = "default_anon")]
     pub anonymous_principal: String,
+    /// Anonymous callers are administrators (single-user local dev only).
+    #[serde(default = "default_true")]
+    pub anonymous_admin: bool,
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
     /// gRPC endpoints of stateless readers (disaggregated mode).
@@ -355,6 +358,7 @@ impl Default for GatewayConfig {
             grpc_listen: default_grpc(),
             allow_anonymous: true,
             anonymous_principal: default_anon(),
+            anonymous_admin: true,
             tokens: Vec::new(),
             reader_endpoints: Vec::new(),
             advertise_endpoint: String::new(),

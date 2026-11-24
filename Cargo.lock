@@ -1862,11 +1862,13 @@ dependencies = [
  "ogm-engine",
  "ogm-gateway",
  "ogm-storage",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1922,6 +1924,7 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
+ "chrono",
  "futures",
  "http-body-util",
  "ogm-core",
@@ -1932,6 +1935,7 @@ dependencies = [
  "protox",
  "serde",
  "serde_json",
+ "slatedb",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -1939,6 +1943,7 @@ dependencies = [
  "tonic-build",
  "tower 0.5.3",
  "tracing",
+ "uuid",
  "xxhash-rust",
 ]
 

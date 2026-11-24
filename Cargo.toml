@@ -47,7 +47,7 @@ async-trait = "0.1"
 futures = "0.3"
 axum = { version = "0.7", features = ["http2"] }
 tonic = "0.12"
-tonic-build = { version = "0.12", default-features = false, features = ["prost"] }
+tonic-build = "0.12"
 prost = "0.13"
 protox = "0.7"
 tokio-stream = { version = "0.1", features = ["net"] }

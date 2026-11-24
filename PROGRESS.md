@@ -285,3 +285,89 @@ private fact of another principal:
 | ogm-cypher | 15 |
 | ogm-engine | 26 |
 | **Total** | **99** |
+
+## Gate 6 — Stateless gateway, CLI roles, fault injection — ✅
+
+**`proto/ogm/v1/gateway.proto`** — `ogm.v1.Ogm` with server-streaming
+`ExecuteCypher` (columns → JSON row chunks of 256 → summary with per-partition
+seqs, dedup flag, stats) and `Health`. Compiled by `protox` (pure Rust) +
+`tonic-build`; no system `protoc` needed.
+
+**`ogm-gateway`**
+* `auth.rs` — `[[gateway.tokens]]` bearer tokens → `ScopeSet` + partition
+  allowlist, constant-time compare, optional anonymous local-dev principal
+  (`allow_anonymous`, `anonymous_admin`). mTLS principals are deferred to
+  Phase 2.
+* `router.rs` — writes go to the in-process writer (`serve`) or the endpoint
+  advertised in the live lease (`_catalog/leases/<p>.json`), re-discovered once
+  on `Unavailable`/`Fenced`; reads use `xxh3` rendezvous hashing of
+  `(partition, reader)` for cache affinity, fail over through the rendezvous
+  order and finally to the writer; `partitions: ["*"]` fans out concurrently
+  over authorized partitions and merges (ordered by `score` when present);
+  writes must target exactly one partition. Gateway → engine calls carry the
+  asserted principal plus the shared `engine_token`; error codes travel in
+  `x-ogm-code` metadata so `OgmError` classes survive the hop.
+* `grpc.rs` — one tonic service for both SDK-facing (user tokens) and
+  engine-facing (engine token + asserted principal) endpoints.
+* `http.rs` — axum `POST /v1/cypher` (JSON body, `Idempotency-Key` header),
+  `GET /v1/health`, `GET /v1/metrics` (Prometheus text); HTTP/1.1 and h2c;
+  stable error JSON `{code, message, retryable}` with HTTP status mapping.
+
+**`ogm` CLI** — `serve` (gateway + writers + snapshot reads + embedded
+compactor in one process), `gateway`, `writer` (advertises its gRPC endpoint in
+the lease), `reader`, `compactor` (standalone compactor + GC loop),
+`conformance [--json]`, `inspect --prefix` (decoded keys/values via a read-only
+`DbReader`). Prints a machine-readable `READY ...` line; SIGINT/SIGTERM shut
+down gracefully (flush, close, release the lease).
+
+**Exit criteria evidence**
+* `ogm-gateway/tests/gate6.rs` (7):
+  * `fault_kill_writer_mid_transaction` — writer A (own runtime) commits one
+    request, opens a second transaction, then its process is killed; while A's
+    lease is live the gateway returns a retryable error; writer B takes over at
+    epoch + 1 (A is `Fenced`); the retried committed request is deduplicated
+    with identical rows and the lost in-flight request is applied exactly once.
+  * `fault_kill_gateway_mid_retry` — a write via gateway 1, gateway 1 is
+    killed, the client retries the same key via gateway 2 → deduplicated,
+    one fact.
+  * `fault_wipe_foyer_cache_directory` — reader with hybrid foyer L2 serves
+    a 50-hit recall, the NVMe directory is deleted, a fresh reader returns the
+    identical result from object storage.
+  * `two_gateway_cross_partition_fan_out` — co-located and stateless gateways
+    return the same merged, score-ordered recall across `part-01` and
+    `part-02`; partition allowlists restrict `*`; fan-out writes rejected.
+  * `disaggregated_roles_with_reader_failover` — lease-based writer discovery,
+    `min_seq` reads on the rendezvous-primary reader, transparent failover when
+    it is killed, writer fallback when all readers are gone, wrong engine token
+    rejected.
+  * HTTP end-to-end (auth, idempotency header, errors, health, metrics) and
+    gRPC chunked streaming (600 rows → 3 chunks) with error-code mapping.
+* `ogm-cli/tests/cli.rs` (3): the real `ogm serve` binary on a `file://`
+  directory becomes ready and answers a create + hybrid recall (BM25 + vector,
+  with `jira://` provenance) in **< 2 s** total (startup itself ≈ 20 ms);
+  restart on the same directory keeps data and idempotency; `inspect` decodes
+  772-byte-style `VEC/` entries; `conformance` passes 8/8 on local disk; bad
+  configs fail cleanly.
+
+| Crate | Tests |
+|---|---|
+| ogm-core | 24 |
+| ogm-index | 17 |
+| ogm-storage | 17 |
+| ogm-cypher | 15 |
+| ogm-engine | 26 |
+| ogm-gateway | 13 |
+| ogm-cli | 3 |
+| **Total** | **115** |
+
+## Known limitations / Phase 2 candidates
+
+* mTLS client principals (bearer tokens only today).
+* Vector recall is an exact SIMD scan of `VEC/` (no `VI/` clustering, by design
+  for Phase 1); scans are materialised per call, bounded by `max_scanned_keys`.
+* Fulltext indexing covers the `text` property; vector indexing covers
+  `embedding` (dimension fixed per deployment via `default_vec_dims`).
+* Cypher subset: no `UNION`, named paths, list comprehensions or pattern
+  predicates in `WHERE`; aggregates must be top-level projection items.
+* `DbReader` reads follow the reader's latest manifest/WAL view rather than an
+  explicit pinned checkpoint.
