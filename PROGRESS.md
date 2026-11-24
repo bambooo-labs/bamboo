@@ -55,3 +55,51 @@ and `cargo fmt --check` are green.
 | ogm-core | 24 |
 | ogm-index | 17 |
 | **Total** | **41** |
+
+## Gate 2 — Storage adapter, foyer cache, lease fencing — ✅
+
+**`ogm-storage`**
+* `backend.rs` — `memory://` → `InMemory`; `file:///abs` → `LocalFileSystem`
+  wrapped in `LocalConditionalStore`; `s3://bucket/prefix` → `AmazonS3` with
+  `S3ConditionalPut::ETagMatch`, custom endpoint (R2), region, path-style
+  (SeaweedFS/RustFS), `PrefixStore` for the key prefix. All types come from
+  `slatedb::object_store`.
+* `LocalConditionalStore` — object_store's `LocalFileSystem` returns
+  `NotImplemented` for `PutMode::Update`; the wrapper implements If-Match via an
+  OS advisory lock (`<root>/.ogm-locks/cas.lock`, cross-process) + ETag compare +
+  atomic replace. A test documents that the raw `LocalFileSystem` fails the
+  `put-if-match` conformance check.
+* `cache.rs` — `nvme_capacity == 0` → memory-only `FoyerCache`;
+  otherwise `FoyerHybridCache` (L1 RAM + L2 `FsDevice`, configurable
+  `WriteOnEviction` / `WriteOnInsertion`).
+* `db.rs` — writer/reader/compactor/GC wrappers over unmodified SlateDB;
+  `map_slate_err` surfaces `CloseReason::Fenced` as `OgmError::Fenced`.
+* `lease.rs` — `_catalog/leases/{partition}.json`: create via
+  `If-None-Match: *`, takeover of expired leases via `If-Match` with
+  `epoch + 1`, renew/release, `LeaseKeeper` background renewal with `check()`
+  before commits; `_catalog/databases.json` catalog.
+* `conformance.rs` — 8 checks: put-if-absent, put-if-match, conflicting-put,
+  read-after-write, prefix-list, range-get, multipart-upload (5 MiB + 1 KiB),
+  two-writer-fencing; cleans up after itself.
+
+**Exit criteria evidence**
+* Conformance passes on `InMemory` and on `LocalFileSystem` (via
+  `LocalConditionalStore`).
+* `tests/gate2.rs::paused_writer_is_fenced_and_successor_takes_over` — writer A
+  stops renewing; B is refused while A's lease is live, then takes over at
+  epoch 2; A's lease check reports `Fenced` and its late SlateDB write fails
+  with `CloseReason::Fenced`; B and a fresh reader see all of A's durable
+  writes and never the zombie write.
+* `tests/gate2.rs::wiping_foyer_l2_loses_no_data` — 2,000 × 772-byte values
+  read through a hybrid cache (`WriteOnInsertion`) populate the L2 device; the
+  NVMe directory is deleted and a fresh cache + reader recovers all 2,000.
+* `cargo deny check` green (two *unmaintained*-only advisories — `bincode`,
+  pinned by the spec, and `chrono`, transitive via SlateDB — are ignored with
+  reasons in `deny.toml`).
+
+| Crate | Tests |
+|---|---|
+| ogm-core | 24 |
+| ogm-index | 17 |
+| ogm-storage | 17 |
+| **Total** | **58** |
