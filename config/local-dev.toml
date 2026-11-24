@@ -1,0 +1,21 @@
+# Tier 1: native macOS (APFS) / Linux (ext4/XFS) single-binary profile.
+#   ogm serve --config config/local-dev.toml
+
+[storage]
+url = "file:///tmp/ogm-local-dev"
+
+[cache.foyer]
+memory_capacity_mb = 1024       # L1 RAM holds decompressed SSTs & int8 VEC blocks
+nvme_capacity_gb   = 0          # Disabled on file:// so local SSD files aren't duplicated
+
+[engine]
+partitions        = ["part-01"]
+wal_flush_ms      = 10          # Fast 10ms local SSD group-commit
+lease_ttl_ms      = 10000
+require_params    = false
+default_vec_dims  = 768
+
+[gateway]
+http_listen       = "127.0.0.1:8080"
+grpc_listen       = "127.0.0.1:9090"
+allow_anonymous   = true        # local dev: unauthenticated callers act as `local`
