@@ -222,7 +222,16 @@ impl Router {
                 .cloned()
                 .collect()
         } else {
-            requested.to_vec()
+            // Duplicates (`["p", "p"]`, or the same partition in both the
+            // HTTP `partition` and `partitions` fields) would fan out twice
+            // and return every row twice — and make a single-partition write
+            // look like a multi-partition one.
+            let mut seen = std::collections::HashSet::new();
+            requested
+                .iter()
+                .filter(|p| seen.insert(p.as_str()))
+                .cloned()
+                .collect()
         };
         for p in &parts {
             if !self.partitions.contains(p) {
@@ -433,5 +442,141 @@ mod tests {
         let scores: Vec<f64> = m.rows.iter().map(|r| r[1].as_f64().unwrap()).collect();
         assert_eq!(scores, vec![0.9, 0.5, 0.1]);
         assert_eq!(m.partitions.len(), 2);
+    }
+
+    fn router(parts: &[&str]) -> Router {
+        Router::new(
+            None,
+            None,
+            parts.iter().map(|p| p.to_string()).collect(),
+            vec![],
+            String::new(),
+        )
+    }
+
+    fn caller(allowed: Option<&[&str]>) -> Caller {
+        Caller {
+            scope: ogm_core::ScopeSet::new("alice"),
+            partitions: allowed.map(|a| a.iter().map(|p| p.to_string()).collect()),
+        }
+    }
+
+    fn req(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn default_partition_is_the_first_accessible_one() {
+        let r = router(&["p1", "p2", "p3"]);
+        assert_eq!(
+            r.resolve_partitions(&caller(None), &[]).unwrap(),
+            vec!["p1"]
+        );
+        assert_eq!(
+            r.resolve_partitions(&caller(Some(&["p3", "p2"])), &[])
+                .unwrap(),
+            vec!["p2"],
+            "configured order, not allowlist order"
+        );
+        let e = r
+            .resolve_partitions(&caller(Some(&["zz"])), &[])
+            .unwrap_err();
+        assert_eq!(e.code(), "FORBIDDEN");
+    }
+
+    #[test]
+    fn star_expands_to_every_accessible_partition() {
+        let r = router(&["p1", "p2", "p3"]);
+        assert_eq!(
+            r.resolve_partitions(&caller(None), &req(&["*"])).unwrap(),
+            vec!["p1", "p2", "p3"]
+        );
+        assert_eq!(
+            r.resolve_partitions(&caller(Some(&["p3", "p1"])), &req(&["*"]))
+                .unwrap(),
+            vec!["p1", "p3"]
+        );
+        // `*` mixed with names still means "all accessible".
+        assert_eq!(
+            r.resolve_partitions(&caller(Some(&["p2"])), &req(&["p1", "*"]))
+                .unwrap(),
+            vec!["p2"]
+        );
+        let e = r
+            .resolve_partitions(&caller(Some(&[])), &req(&["*"]))
+            .unwrap_err();
+        assert_eq!(e.code(), "FORBIDDEN");
+    }
+
+    #[test]
+    fn explicit_partitions_are_checked_and_deduplicated() {
+        let r = router(&["p1", "p2"]);
+        assert_eq!(
+            r.resolve_partitions(&caller(None), &req(&["p2", "p1"]))
+                .unwrap(),
+            vec!["p2", "p1"]
+        );
+        // Regression: duplicates fanned out twice and doubled every row.
+        assert_eq!(
+            r.resolve_partitions(&caller(None), &req(&["p1", "p1", "p2", "p1"]))
+                .unwrap(),
+            vec!["p1", "p2"]
+        );
+        let e = r
+            .resolve_partitions(&caller(None), &req(&["p9"]))
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_FOUND");
+        let e = r
+            .resolve_partitions(&caller(Some(&["p1"])), &req(&["p1", "p2"]))
+            .unwrap_err();
+        assert_eq!(e.code(), "FORBIDDEN");
+        // Unknown partitions are reported as not found even to callers who
+        // could not access them anyway (names are not secret).
+        let e = r
+            .resolve_partitions(&caller(Some(&["p1"])), &req(&["nope"]))
+            .unwrap_err();
+        assert_eq!(e.code(), "NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn duplicate_partitions_do_not_turn_a_write_into_a_fan_out() {
+        let r = router(&["p1"]);
+        let call = CypherCall {
+            query: "CREATE (n)".into(),
+            partitions: req(&["p1", "p1"]),
+            ..CypherCall::default()
+        };
+        // No local engine is configured, so routing proceeds to the
+        // (unconfigured) writer discovery instead of the multi-partition
+        // write rejection.
+        let e = r.execute(&caller(None), call).await.unwrap_err();
+        assert_eq!(e.code(), "UNAVAILABLE", "{e}");
+        let call = CypherCall {
+            query: "CREATE (n)".into(),
+            partitions: req(&["*"]),
+            ..CypherCall::default()
+        };
+        let r2 = router(&["p1", "p2"]);
+        let e = r2.execute(&caller(None), call).await.unwrap_err();
+        assert!(e.to_string().contains("exactly one partition"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn syntax_errors_surface_before_routing() {
+        let r = router(&["p1"]);
+        let call = CypherCall {
+            query: "MATCH (".into(),
+            ..CypherCall::default()
+        };
+        let e = r.execute(&caller(None), call).await.unwrap_err();
+        assert_eq!(e.code(), "SYNTAX");
+    }
+
+    #[tokio::test]
+    async fn health_reports_role_and_partitions() {
+        let h = router(&["p1", "p2"]).health().await;
+        assert_eq!(h.role, "gateway");
+        assert_eq!(h.partitions, vec!["p1", "p2"]);
+        assert_eq!(h.status, "ok");
     }
 }

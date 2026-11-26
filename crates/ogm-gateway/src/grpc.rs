@@ -111,23 +111,9 @@ pub fn error_to_status(e: &OgmError) -> Status {
     if let Ok(v) = e.code().parse() {
         md.insert(ERROR_CODE_KEY, v);
     }
-    let msg = match e {
-        // Keep the original text (the code is carried separately).
-        OgmError::Unavailable(m)
-        | OgmError::Fenced(m)
-        | OgmError::OutcomeUnknown(m)
-        | OgmError::Plan(m)
-        | OgmError::Forbidden(m)
-        | OgmError::NotFound(m)
-        | OgmError::Constraint(m)
-        | OgmError::InvalidArgument(m)
-        | OgmError::Type(m)
-        | OgmError::ResourceLimit(m)
-        | OgmError::LiteralPolicy(m)
-        | OgmError::ImmutableIdentifier(m)
-        | OgmError::Unauthenticated(m) => m.clone(),
-        other => other.to_string(),
-    };
+    // The code travels in metadata, so send the bare detail; `status_to_error`
+    // rebuilds the identical error with `OgmError::from_code`.
+    let msg = e.detail();
     Status::with_metadata(code, msg, md)
 }
 
@@ -257,4 +243,118 @@ pub async fn bind(addr: &str) -> Result<(tokio::net::TcpListener, SocketAddr)> {
         .local_addr()
         .map_err(|e| OgmError::Config(format!("local_addr: {e}")))?;
     Ok((l, a))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::{GatewayResponse, HealthInfo};
+    use ogm_core::config::{GatewayConfig, TokenConfig};
+
+    struct Nop;
+
+    #[async_trait::async_trait]
+    impl QueryService for Nop {
+        async fn execute(&self, _: &Caller, _: CypherCall) -> Result<GatewayResponse> {
+            Err(OgmError::Internal("unused".into()))
+        }
+        async fn health(&self) -> HealthInfo {
+            HealthInfo {
+                status: "ok".into(),
+                role: "nop".into(),
+                partitions: vec![],
+            }
+        }
+    }
+
+    fn svc(auth: GrpcAuth) -> GrpcService {
+        GrpcService::new(Arc::new(Nop), auth, Arc::new(Metrics::default()))
+    }
+
+    fn principal(name: &str) -> Option<pb::Principal> {
+        Some(pb::Principal {
+            name: name.into(),
+            teams: vec!["sre".into()],
+            company: true,
+            admin: false,
+        })
+    }
+
+    #[test]
+    fn internal_auth_requires_the_engine_token() {
+        let s = svc(GrpcAuth::Internal {
+            engine_token: "eng".into(),
+        });
+        for h in [None, Some("Bearer wrong"), Some("eng"), Some("Bearer ")] {
+            let e = s.caller(h, principal("alice")).unwrap_err();
+            assert_eq!(e.code(), "UNAUTHENTICATED", "{h:?}");
+        }
+        let c = s.caller(Some("Bearer eng"), principal("alice")).unwrap();
+        assert_eq!(c.scope.principal, "alice");
+        assert!(c.scope.teams.contains("sre") && c.scope.company && !c.scope.admin);
+        assert!(
+            c.partitions.is_none(),
+            "the gateway already enforced the allowlist"
+        );
+    }
+
+    #[test]
+    fn internal_auth_requires_an_asserted_principal() {
+        let s = svc(GrpcAuth::Internal {
+            engine_token: "eng".into(),
+        });
+        assert_eq!(
+            s.caller(Some("Bearer eng"), None).unwrap_err().code(),
+            "UNAUTHENTICATED"
+        );
+        assert_eq!(
+            s.caller(Some("Bearer eng"), principal(""))
+                .unwrap_err()
+                .code(),
+            "UNAUTHENTICATED"
+        );
+    }
+
+    #[test]
+    fn internal_auth_without_a_token_trusts_any_asserted_principal() {
+        // Documented: `gateway.engine_token` must be set in production.
+        let s = svc(GrpcAuth::Internal {
+            engine_token: String::new(),
+        });
+        let mut p = principal("mallory");
+        if let Some(p) = p.as_mut() {
+            p.admin = true;
+        }
+        let c = s.caller(None, p).unwrap();
+        assert!(c.scope.admin);
+    }
+
+    #[test]
+    fn user_auth_ignores_asserted_principals() {
+        let cfg = GatewayConfig {
+            allow_anonymous: false,
+            tokens: vec![TokenConfig {
+                token: "tok".into(),
+                principal: "agent".into(),
+                teams: vec![],
+                company: false,
+                admin: false,
+                partitions: vec!["p1".into()],
+            }],
+            ..GatewayConfig::default()
+        };
+        let s = svc(GrpcAuth::Users(Arc::new(Authenticator::from_config(&cfg))));
+        let mut forged = principal("root");
+        if let Some(p) = forged.as_mut() {
+            p.admin = true;
+        }
+        let c = s.caller(Some("Bearer tok"), forged.clone()).unwrap();
+        assert_eq!(c.scope.principal, "agent");
+        assert!(!c.scope.admin);
+        assert_eq!(c.partitions, Some(vec!["p1".to_string()]));
+        assert_eq!(
+            s.caller(None, forged).unwrap_err().code(),
+            "UNAUTHENTICATED"
+        );
+    }
 }

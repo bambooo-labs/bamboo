@@ -84,12 +84,20 @@ fn opt_usize(m: &BTreeMap<String, Value>, k: &str, default: usize) -> Result<usi
     }
 }
 
+/// A finite, non-negative number (ranking weights and the half-life). A
+/// negative weight would invert its signal and a non-finite one would turn
+/// every score into NaN, silently scrambling the ranking.
 fn opt_f64(m: &BTreeMap<String, Value>, k: &str, default: f64) -> Result<f64> {
     match m.get(k) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v
             .as_f64()
-            .ok_or_else(|| OgmError::InvalidArgument(format!("option `{k}` must be a number"))),
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .ok_or_else(|| {
+                OgmError::InvalidArgument(format!(
+                    "option `{k}` must be a finite, non-negative number"
+                ))
+            }),
     }
 }
 

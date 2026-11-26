@@ -101,6 +101,12 @@ async fn cypher(
         .and_then(|v| v.to_str().ok());
     let body = match body {
         Ok(Json(b)) => b,
+        // An oversized body is not malformed: say so, with a 413.
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            let mut r = error_response(&OgmError::ResourceLimit(e.body_text()));
+            *r.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+            return r;
+        }
         Err(e) => return error_response(&OgmError::InvalidArgument(e.body_text())),
     };
     let write = ogm_engine::classify(&body.query).unwrap_or(false);

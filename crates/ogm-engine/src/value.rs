@@ -123,20 +123,25 @@ impl RtValue {
         match self {
             RtValue::Null => out.push('N'),
             RtValue::Bool(b) => out.push_str(if *b { "T" } else { "F" }),
+            // Numbers that compare equal must share a key: an integral float
+            // in `i64` range keys like the integer it equals (so `1` and
+            // `1.0`, `0.0` and `-0.0` group together, but `2^53 + 1` and
+            // `2^53` as a float do not). Every NaN shares one key.
             RtValue::Int(i) => {
-                out.push('#');
-                out.push_str(&(*i as f64).to_bits().to_string());
-                out.push(':');
+                out.push_str("#i:");
                 out.push_str(&i.to_string());
             }
-            RtValue::Float(f) => {
-                out.push('#');
-                out.push_str(&f.to_bits().to_string());
-                if f.fract() == 0.0 && f.abs() < 9.0e15 {
-                    out.push(':');
-                    out.push_str(&(*f as i64).to_string());
+            RtValue::Float(f) => match float_as_exact_int(*f) {
+                Some(i) => {
+                    out.push_str("#i:");
+                    out.push_str(&i.to_string());
                 }
-            }
+                None if f.is_nan() => out.push_str("#nan"),
+                None => {
+                    out.push_str("#f:");
+                    out.push_str(&f.to_bits().to_string());
+                }
+            },
             RtValue::Str(s) => {
                 out.push('S');
                 out.push_str(&s.len().to_string());
@@ -174,6 +179,55 @@ impl RtValue {
     }
 }
 
+/// `2^63` — the first float above the `i64` range (exactly representable).
+const I64_END: f64 = 9_223_372_036_854_775_808.0;
+
+/// The integer an integral, in-range float is exactly equal to.
+pub(crate) fn float_as_exact_int(f: f64) -> Option<i64> {
+    (f.fract() == 0.0 && (-I64_END..I64_END).contains(&f)).then_some(f as i64)
+}
+
+/// Exact comparison of an integer with a float. Converting the integer with
+/// `as f64` would round above 2^53 and make e.g. `9007199254740993` equal to
+/// `9007199254740992.0`. `None` when `f` is NaN.
+pub fn cmp_int_float(i: i64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f >= I64_END {
+        return Some(Ordering::Less);
+    }
+    if f < -I64_END {
+        return Some(Ordering::Greater);
+    }
+    let t = f.trunc();
+    // `t` is integral and within the i64 range, so this cast is exact.
+    Some(i.cmp(&(t as i64)).then_with(|| {
+        if f > t {
+            Ordering::Less
+        } else if f < t {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    }))
+}
+
+/// Exact numeric comparison; `None` for non-numbers and for NaN.
+pub fn num_cmp(a: &RtValue, b: &RtValue) -> Option<Ordering> {
+    match (a, b) {
+        (RtValue::Int(x), RtValue::Int(y)) => Some(x.cmp(y)),
+        (RtValue::Int(x), RtValue::Float(y)) => cmp_int_float(*x, *y),
+        (RtValue::Float(x), RtValue::Int(y)) => cmp_int_float(*y, *x).map(Ordering::reverse),
+        (RtValue::Float(x), RtValue::Float(y)) => x.partial_cmp(y),
+        _ => None,
+    }
+}
+
+fn is_nan(v: &RtValue) -> bool {
+    matches!(v, RtValue::Float(f) if f.is_nan())
+}
+
 fn type_rank(v: &RtValue) -> u8 {
     match v {
         RtValue::Map(_) => 0,
@@ -207,10 +261,12 @@ pub fn order_cmp(a: &RtValue, b: &RtValue) -> Ordering {
         }
         (RtValue::Node(x), RtValue::Node(y)) => x.id.cmp(&y.id),
         (RtValue::Rel(x), RtValue::Rel(y)) => x.id.cmp(&y.id),
-        (RtValue::Int(x), RtValue::Int(y)) => x.cmp(y),
-        _ => match (a.as_f64(), b.as_f64()) {
-            (Some(x), Some(y)) => x.total_cmp(&y),
-            _ => Ordering::Equal,
+        // Numbers: exact order, NaN above every other number.
+        _ => match (is_nan(a), is_nan(b)) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => num_cmp(a, b).unwrap_or(Ordering::Equal),
         },
     }
 }
@@ -219,9 +275,9 @@ pub fn order_cmp(a: &RtValue, b: &RtValue) -> Ordering {
 pub fn cypher_eq(a: &RtValue, b: &RtValue) -> Option<bool> {
     match (a, b) {
         (RtValue::Null, _) | (_, RtValue::Null) => None,
-        (RtValue::Int(x), RtValue::Int(y)) => Some(x == y),
+        // NaN equals nothing, itself included.
         (RtValue::Int(_) | RtValue::Float(_), RtValue::Int(_) | RtValue::Float(_)) => {
-            Some(a.as_f64() == b.as_f64())
+            Some(num_cmp(a, b) == Some(Ordering::Equal))
         }
         (RtValue::Str(x), RtValue::Str(y)) => Some(x == y),
         (RtValue::Bool(x), RtValue::Bool(y)) => Some(x == y),
@@ -267,13 +323,11 @@ pub fn cypher_eq(a: &RtValue, b: &RtValue) -> Option<bool> {
     }
 }
 
-/// Comparison for `<`, `<=`, `>`, `>=`: `None` when incomparable.
+/// Comparison for `<`, `<=`, `>`, `>=`: `None` when incomparable (different
+/// types, or a NaN operand — see the executor for how each is surfaced).
 pub fn cypher_cmp(a: &RtValue, b: &RtValue) -> Option<Ordering> {
     match (a, b) {
-        (RtValue::Int(x), RtValue::Int(y)) => Some(x.cmp(y)),
-        (RtValue::Int(_) | RtValue::Float(_), RtValue::Int(_) | RtValue::Float(_)) => {
-            a.as_f64()?.partial_cmp(&b.as_f64()?)
-        }
+        (RtValue::Int(_) | RtValue::Float(_), RtValue::Int(_) | RtValue::Float(_)) => num_cmp(a, b),
         (RtValue::Str(x), RtValue::Str(y)) => Some(x.cmp(y)),
         (RtValue::Bool(x), RtValue::Bool(y)) => Some(x.cmp(y)),
         _ => None,

@@ -225,8 +225,10 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
             col += i - start;
             let tok = if is_float {
                 Tok::Float(
-                    s.parse()
-                        .map_err(|_| err(tl, tc, format!("invalid float `{s}`")))?,
+                    s.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .ok_or_else(|| err(tl, tc, format!("invalid float `{s}`")))?,
                 )
             } else {
                 Tok::Int(
@@ -263,10 +265,14 @@ pub fn lex(src: &str) -> Result<Vec<Token>> {
                             '"' => '"',
                             'u' => {
                                 let hex: String = (0..4).filter_map(|k| peek(i + 2 + k)).collect();
-                                let cp = u32::from_str_radix(&hex, 16)
-                                    .ok()
-                                    .and_then(char::from_u32)
-                                    .ok_or_else(|| err(line, col, "invalid \\u escape"))?;
+                                // `from_str_radix` would also accept a sign
+                                // (`\u+041`), so require exactly 4 hex digits.
+                                let cp = (hex.len() == 4
+                                    && hex.chars().all(|h| h.is_ascii_hexdigit()))
+                                .then(|| u32::from_str_radix(&hex, 16).ok())
+                                .flatten()
+                                .and_then(char::from_u32)
+                                .ok_or_else(|| err(line, col, "invalid \\u escape"))?;
                                 i += 4;
                                 col += 4;
                                 cp

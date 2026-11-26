@@ -9,7 +9,7 @@ The same binary runs in two places:
 
 To switch between them you edit only the `[storage]` and `[cache.foyer]` sections of the TOML config. No code changes.
 
-> **Status:** Phase 1 is complete (gates 1–6, 115 tests). See [`PROGRESS.md`](PROGRESS.md) for the evidence for each gate and [`SPEC.md`](SPEC.md) for the specification.
+> **Status:** Phase 1 is complete (gates 1–6, 285 tests). See [`PROGRESS.md`](PROGRESS.md) for the evidence for each gate and [`SPEC.md`](SPEC.md) for the specification.
 
 ---
 
@@ -117,6 +117,7 @@ The gRPC service `ogm.v1.Ogm` (`ExecuteCypher`, which streams results, and `Heal
 * `id` cannot be set or removed.
 * With `require_params = true`, string and list literals are rejected, so values have to be passed as `$parameters`. This stops prompt-injected text from turning into query structure.
 * Every query is subject to `timeout_ms`, `max_rows`, `max_hops` and `max_scanned_keys`.
+* Queries are capped at 1 MiB. Expression trees are capped at 256 levels: nesting, `NOT` and unary-minus chains, `.prop` and `[i]` chains, and each link of an operator chain such as `a AND b AND c` all count. A deeper query gets a `SYNTAX` error instead of exhausting the stack.
 
 **Reserved property names:** `visibility`, `owner`, `confidence`, `valid_from` and `valid_to` set record metadata. `embedding` is quantized into the `VEC/` key and is never stored on the vertex itself. `text` is indexed for BM25.
 
@@ -207,6 +208,12 @@ cargo deny check
 `cargo deny check` enforces the license policy (no GPL or AGPL) and bans C/C++ storage engines. Every `.rs` file starts with `// SPDX-License-Identifier: Elastic-2.0`, and library code may not use `.unwrap()`, `todo!()` or `unimplemented!()`.
 
 Each phase has its own integration tests: `crates/ogm-storage/tests/gate2.rs`, `crates/ogm-engine/tests/gate{3,4,5}.rs`, `crates/ogm-gateway/tests/gate6.rs` and `crates/ogm-cli/tests/cli.rs`.
+
+Beyond the gates:
+
+* `crates/ogm-cypher/tests/robustness.rs`: fuzzing and stack-depth limits for the lexer, parser and planner.
+* `crates/ogm-engine/tests/{expressions,queries,helpers}.rs`: Cypher semantics (null handling, NaN, overflow, every operator and function), aggregates and ordering, and the engine helpers.
+* `crates/ogm-gateway/tests/units.rs`: the HTTP/gRPC transport layer, tested against a mock service.
 
 ## Phase 1 scope
 

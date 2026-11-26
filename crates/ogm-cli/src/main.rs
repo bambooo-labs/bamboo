@@ -448,3 +448,24 @@ fn main() -> std::process::ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partitions_default_to_all_configured_and_must_exist() {
+        let mut cfg = OgmConfig::in_memory();
+        cfg.engine.partitions = vec!["p1".into(), "p2".into()];
+        assert_eq!(partitions_or_all(&cfg, &[]).unwrap(), vec!["p1", "p2"]);
+        assert_eq!(partitions_or_all(&cfg, &["p2".into()]).unwrap(), vec!["p2"]);
+        let e = partitions_or_all(&cfg, &["p2".into(), "p9".into()]).unwrap_err();
+        assert!(e.to_string().contains("`p9`"), "{e}");
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+}

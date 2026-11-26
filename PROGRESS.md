@@ -360,6 +360,95 @@ down gracefully (flush, close, release the lease).
 | ogm-cli | 3 |
 | **Total** | **115** |
 
+## Test hardening — ✅
+
+A coverage review found that `ogm-engine` (~5,400 lines) had no unit tests,
+that many advertised operators and functions (`XOR`, `IS NOT NULL`,
+`CONTAINS`, `toLower`, `toString`, `toInteger`, `trim`, `round`, …) were never
+exercised, and that the parser had no fuzzing. Writing those tests exposed the
+bugs below, which are fixed with regression tests.
+
+**Bugs fixed**
+* **Stack-overflow crash (DoS)** — `ogm-cypher` only limited parenthesised
+  nesting. A request of ~10 KB of unary minus signs (`RETURN ------…x`), or a
+  flat chain such as `RETURN 1+1+…+1`, `a AND b AND …`, `n.a.a.a…` or
+  `x[0][0]…`, overflowed the stack (in the parser, or later when the tree was
+  planned, evaluated or dropped) and aborted the whole process. `MAX_DEPTH`
+  (now 256) bounds the depth of the resulting tree, counting operator-chain
+  links, unary chains and postfix chains.
+* **Inexact integer/float comparison** — `9007199254740993 =
+  9007199254740992.0` was `true` (`i64 as f64` rounding); `=`, `<`, `IN`,
+  `ORDER BY`, `min`/`max` now compare exactly.
+* **NaN comparisons** returned `null` instead of `false`, so `NOT (x < NaN)`
+  was `null`.
+* **`DISTINCT` / grouping** kept `2^53` and `2^53` as a float apart, and
+  `0.0` / `-0.0` apart, although they compare equal.
+* **`toInteger(1e30)`** silently saturated to `i64::MAX`; it is now an
+  integer-overflow error like `abs()` and unary minus.
+* **`toString(1.0)`** returned `"1"`; `toString(1e300)` returned 301 digits.
+* **Lexer** accepted `'\u+041'` as `A` (sign accepted by `from_str_radix`) and
+  lexed `1e999` to infinity.
+* **Error round-trip over gRPC** — errors forwarded engine → gateway gained a
+  second `Display` prefix per hop (`invalid object id: invalid object id: …`),
+  syntax errors lost their position and timeouts their duration.
+  `OgmError::detail()` now travels with the code and `from_code` rebuilds the
+  identical error.
+* **Duplicate partitions** (`["p", "p"]`, or the same name in `partition` and
+  `partitions`) fanned out twice, returning every row twice, and made a
+  single-partition write fail as a "multi-partition" one.
+* **HTTP 413** — an oversized body was reported as `400 INVALID_ARGUMENT`; it
+  is now `413 RESOURCE_LIMIT`.
+* **Config validation** now rejects duplicate partitions, `lease_ttl_ms = 0`,
+  `nvme_capacity_mb > 0` without `nvme_path` (only `_gb` was checked), and
+  empty or duplicate `[[gateway.tokens]]` (a duplicate token silently
+  authenticated as whichever entry came first).
+* **`memory.recall` weights** (`w_*`, `half_life_days`) must be finite and
+  non-negative; a non-finite weight turned every score into NaN.
+
+**New tests**
+* `ogm-cypher/tests/robustness.rs` — every degenerate chain shape on a
+  tokio-worker-sized (2 MiB) stack, the exact depth limit per construct,
+  realistic wide queries (200-term filters, 10,000-element `IN` lists),
+  lexer edge cases, and proptest fuzzing (arbitrary Unicode and Cypher token
+  soup through lexer, parser and planner: never panics, errors are always
+  `SYNTAX`, parsing is deterministic).
+* `ogm-engine/tests/expressions.rs` — all 27 `AND`/`OR`/`XOR` truth-table
+  combinations, null propagation through every operator, equality/ordering
+  across types, NaN and infinities, integer overflow and division by zero,
+  indexing, `CASE` (including lazy branches), every scalar function, value
+  conversion and JSON shape; property tests check exact int/float comparison
+  against a 128-bit reference, that `order_cmp` is a total order, that equal
+  values share a grouping key, and that integer arithmetic matches checked
+  `i64` arithmetic.
+* `ogm-engine/tests/queries.rs` — aggregates (`count`, `sum` overflow,
+  `avg`, `min`/`max` over mixed types, `collect`, `DISTINCT`), grouping,
+  `ORDER BY` with nulls and mixed types, `SKIP`/`LIMIT` validation, `UNWIND`
+  and `WITH … WHERE` through the real engine.
+* `ogm-engine/tests/helpers.rs` — read/write classification (routing),
+  `memory.recall` option parsing and limits, token estimation, recall hit
+  rendering, and the system-property guards (`id`, `created_at`, visibility,
+  confidence, validity bounds, embeddings).
+* `ogm-gateway/tests/units.rs` — HTTP handler against a recording mock
+  service (field plumbing, header/body precedence, malformed bodies, auth
+  before dispatch, error bodies for every error, metrics, routing, body cap),
+  HTTP and gRPC status for every error, lossless gRPC error round-trip, wire
+  helpers, metrics under concurrency, bearer parsing and token scopes.
+* Unit tests for `OgmError` (unique codes, retryability, round-trip), config
+  (shipped profiles, defaults, every validation branch, unknown fields),
+  router partition resolution, gRPC engine-token authentication, and
+  `ogm inspect` decoding (including corrupt entries).
+
+| Crate | Tests |
+|---|---|
+| ogm-core | 46 |
+| ogm-index | 17 |
+| ogm-storage | 17 |
+| ogm-cypher | 32 |
+| ogm-engine | 120 |
+| ogm-gateway | 46 |
+| ogm-cli | 7 |
+| **Total** | **285** |
+
 ## Known limitations / Phase 2 candidates
 
 * mTLS client principals (bearer tokens only today).
@@ -371,3 +460,12 @@ down gracefully (flush, close, release the lease).
   predicates in `WHERE`; aggregates must be top-level projection items.
 * `DbReader` reads follow the reader's latest manifest/WAL view rather than an
   explicit pinned checkpoint.
+* Cross-partition fan-out (`partitions: ["*"]`) concatenates per-partition
+  results and re-sorts only by a `score` column: `ORDER BY`, `LIMIT`/`SKIP`
+  and aggregates are applied per partition, not globally.
+* `temporal: "current"` admits facts whose `valid_from` is in the future, and
+  `valid_to` may be set earlier than `valid_from`.
+* No implicit conversions: `'a' + 1` and `1 + [2]` are type errors (use
+  `toString()` / list literals); `toInteger('4.2')` returns `null`.
+* `-9223372036854775808` (`i64::MIN`) cannot be written as a literal; pass it
+  as a parameter.

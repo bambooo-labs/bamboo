@@ -46,3 +46,150 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Err(e) => format!("{k} -> <undecodable value: {e}>"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ogm_core::model::{encode_doc_freq, encode_record, Value, Visibility};
+    use ogm_core::{IdempotencyKey, ObjectId};
+    use std::collections::BTreeMap;
+
+    fn key(k: Key) -> Vec<u8> {
+        k.encode().unwrap()
+    }
+
+    fn vertex() -> VertexRecord {
+        let mut properties = BTreeMap::new();
+        properties.insert("text".into(), Value::String("hello".into()));
+        VertexRecord {
+            id: ObjectId::new(),
+            labels: vec!["Fact".into()],
+            visibility: Visibility::Company,
+            owner: "alice".into(),
+            confidence: 1.0,
+            valid_from: 0,
+            valid_to: None,
+            created_at: 0,
+            properties,
+        }
+    }
+
+    #[test]
+    fn renders_every_record_kind() {
+        let id = ObjectId::new();
+        let v = vertex();
+        let hdr = EdgeHopHeader {
+            valid_from: 5,
+            valid_to: Some(9),
+        };
+        let cases: Vec<(Vec<u8>, Vec<u8>, &str)> = vec![
+            (
+                key(Key::Vertex(v.id)),
+                encode_record(&v).unwrap(),
+                "\"hello\"",
+            ),
+            (
+                key(Key::AdjOut {
+                    src: id,
+                    rel_type: "ABOUT".into(),
+                    dst: id,
+                    edge: id,
+                }),
+                hdr.encode().to_vec(),
+                "valid_to: Some(9)",
+            ),
+            (
+                key(Key::Label {
+                    label: "Fact".into(),
+                    id,
+                }),
+                vec![],
+                "-> []",
+            ),
+            (
+                key(Key::Posting {
+                    term: "timeout".into(),
+                    id,
+                }),
+                FtPosting {
+                    tf: 2,
+                    field_len: 7,
+                }
+                .encode()
+                .to_vec(),
+                "tf: 2",
+            ),
+            (
+                key(Key::DocFreq {
+                    term: "timeout".into(),
+                }),
+                encode_doc_freq(3).to_vec(),
+                "doc_freq = 3",
+            ),
+            (
+                key(Key::FtsStats),
+                FtsStats {
+                    doc_count: 4,
+                    total_tokens: 40,
+                }
+                .encode()
+                .to_vec(),
+                "doc_count: 4",
+            ),
+            (
+                key(Key::Vector(id)),
+                [0.5f32.to_le_bytes().to_vec(), vec![1, 2, 3]].concat(),
+                "scale: 0.5, dims: 3, bytes: 7",
+            ),
+            (key(Key::Vector(id)), vec![1, 2], "<2 bytes>"),
+            (
+                key(Key::CatalogMeta),
+                encode_record(&PartitionMeta {
+                    format_version: 1,
+                    writer_epoch: 7,
+                    partition: "part-01".into(),
+                })
+                .unwrap(),
+                "\"writer_epoch\":7",
+            ),
+            (
+                key(Key::Tx(IdempotencyKey::new("ops-482").unwrap())),
+                vec![0xff],
+                "<undecodable value",
+            ),
+        ];
+        for (k, v, want) in cases {
+            let out = describe(&k, &v);
+            assert!(out.contains(" -> "), "{out}");
+            assert!(out.contains(want), "{want} not in {out}");
+        }
+    }
+
+    #[test]
+    fn corrupt_entries_are_described_not_fatal() {
+        let id = ObjectId::new();
+        // Truncated values for fixed-width records.
+        for k in [
+            key(Key::AdjOut {
+                src: id,
+                rel_type: "T".into(),
+                dst: id,
+                edge: id,
+            }),
+            key(Key::Posting {
+                term: "x".into(),
+                id,
+            }),
+            key(Key::DocFreq { term: "x".into() }),
+            key(Key::FtsStats),
+            key(Key::Vertex(id)),
+        ] {
+            let out = describe(&k, &[1, 2]);
+            assert!(out.contains("<undecodable value"), "{out}");
+        }
+        let out = describe(b"ZZ/garbage", b"abc");
+        assert!(out.contains("<undecodable key"), "{out}");
+        assert!(out.contains("3 bytes"), "{out}");
+        assert!(describe(&[], &[]).contains("<undecodable key"));
+    }
+}

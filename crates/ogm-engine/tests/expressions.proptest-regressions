@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1410698a1825f3d74d9fdbaf85c6ab8551215d8e6b20aaf1d78dfcf3c7b16cee # shrinks to toks = ["*"]

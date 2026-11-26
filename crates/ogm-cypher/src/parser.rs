@@ -11,8 +11,15 @@ use crate::ast::*;
 use crate::lexer::{lex, Tok, Token};
 use ogm_core::error::{OgmError, Result};
 
-/// Maximum expression nesting depth (guards against stack exhaustion).
-pub const MAX_DEPTH: usize = 128;
+/// Maximum depth of an expression tree (guards against stack exhaustion).
+///
+/// Every level that becomes a level of the AST counts: parentheses and nested
+/// sub-expressions, `NOT`/unary-minus chains, each link of a left-associative
+/// operator chain (`a + b + c`, `x AND y AND z`), and each `.prop` / `[i]`
+/// postfix. Without counting chains, a flat query such as `RETURN 1+1+…+1`
+/// parses iteratively but produces a degenerate tree whose recursive
+/// planning, evaluation and `Drop` overflow the stack and abort the process.
+pub const MAX_DEPTH: usize = 256;
 
 /// Parse one statement (an optional trailing `;` is allowed).
 pub fn parse(src: &str) -> Result<Statement> {
@@ -674,56 +681,82 @@ impl<'a> Parser<'a> {
 
     // ----- expressions ----------------------------------------------------
 
-    fn expr(&mut self) -> Result<Expr> {
+    /// Account for one more level of AST depth.
+    ///
+    /// Callers restore `self.depth` when they return successfully; on error
+    /// the whole parse is abandoned, so no restore is needed.
+    fn descend(&mut self) -> Result<()> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             return Err(self.err("expression nested too deeply"));
         }
-        let r = self.or();
+        Ok(())
+    }
+
+    fn expr(&mut self) -> Result<Expr> {
+        self.descend()?;
+        let r = self.or()?;
         self.depth -= 1;
-        r
+        Ok(r)
     }
 
     fn or(&mut self) -> Result<Expr> {
+        let base = self.depth;
         let mut l = self.xor()?;
         while self.eat_kw("OR") {
+            self.descend()?;
             l = Expr::Binary(BinOp::Or, Box::new(l), Box::new(self.xor()?));
         }
+        self.depth = base;
         Ok(l)
     }
 
     fn xor(&mut self) -> Result<Expr> {
+        let base = self.depth;
         let mut l = self.and()?;
         while self.eat_kw("XOR") {
+            self.descend()?;
             l = Expr::Binary(BinOp::Xor, Box::new(l), Box::new(self.and()?));
         }
+        self.depth = base;
         Ok(l)
     }
 
     fn and(&mut self) -> Result<Expr> {
+        let base = self.depth;
         let mut l = self.not()?;
         while self.eat_kw("AND") {
+            self.descend()?;
             l = Expr::Binary(BinOp::And, Box::new(l), Box::new(self.not()?));
         }
+        self.depth = base;
         Ok(l)
     }
 
     fn not(&mut self) -> Result<Expr> {
         if self.eat_kw("NOT") {
-            self.depth += 1;
-            if self.depth > MAX_DEPTH {
-                return Err(self.err("expression nested too deeply"));
-            }
-            let e = self.not();
+            self.descend()?;
+            let e = self.not()?;
             self.depth -= 1;
-            return Ok(Expr::Unary(UnOp::Not, Box::new(e?)));
+            return Ok(Expr::Unary(UnOp::Not, Box::new(e)));
         }
         self.comparison()
     }
 
     fn comparison(&mut self) -> Result<Expr> {
+        let base = self.depth;
         let mut l = self.additive()?;
         loop {
+            let is_link = matches!(
+                self.peek(),
+                Tok::Eq | Tok::Neq | Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge
+            ) || self.is_kw("IS")
+                || self.is_kw("IN")
+                || self.is_kw("CONTAINS")
+                || ((self.is_kw("STARTS") || self.is_kw("ENDS")) && self.is_kw_at(1, "WITH"));
+            if is_link {
+                self.descend()?;
+            }
             let op = match self.peek() {
                 Tok::Eq => Some(BinOp::Eq),
                 Tok::Neq => Some(BinOp::Neq),
@@ -767,10 +800,12 @@ impl<'a> Parser<'a> {
             }
             break;
         }
+        self.depth = base;
         Ok(l)
     }
 
     fn additive(&mut self) -> Result<Expr> {
+        let base = self.depth;
         let mut l = self.multiplicative()?;
         loop {
             let op = match self.peek() {
@@ -779,12 +814,15 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.bump();
+            self.descend()?;
             l = Expr::Binary(op, Box::new(l), Box::new(self.multiplicative()?));
         }
+        self.depth = base;
         Ok(l)
     }
 
     fn multiplicative(&mut self) -> Result<Expr> {
+        let base = self.depth;
         let mut l = self.power()?;
         loop {
             let op = match self.peek() {
@@ -794,17 +832,22 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.bump();
+            self.descend()?;
             l = Expr::Binary(op, Box::new(l), Box::new(self.power()?));
         }
+        self.depth = base;
         Ok(l)
     }
 
     fn power(&mut self) -> Result<Expr> {
+        let base = self.depth;
         let mut l = self.unary()?;
         while self.peek() == &Tok::Caret {
             self.bump();
+            self.descend()?;
             l = Expr::Binary(BinOp::Pow, Box::new(l), Box::new(self.unary()?));
         }
+        self.depth = base;
         Ok(l)
     }
 
@@ -822,27 +865,39 @@ impl<'a> Parser<'a> {
                         self.bump();
                         Ok(Expr::Lit(Literal::Float(-f)))
                     }
-                    _ => Ok(Expr::Unary(UnOp::Neg, Box::new(self.unary()?))),
+                    _ => {
+                        self.descend()?;
+                        let e = self.unary()?;
+                        self.depth -= 1;
+                        Ok(Expr::Unary(UnOp::Neg, Box::new(e)))
+                    }
                 }
             }
             Tok::Plus => {
                 self.bump();
-                self.unary()
+                // `+x` adds no AST node but recurses, so it still counts.
+                self.descend()?;
+                let e = self.unary()?;
+                self.depth -= 1;
+                Ok(e)
             }
             _ => self.postfix(),
         }
     }
 
     fn postfix(&mut self) -> Result<Expr> {
+        let base = self.depth;
         let mut e = self.atom()?;
         loop {
             match self.peek() {
                 Tok::Dot => {
                     self.bump();
+                    self.descend()?;
                     e = Expr::Prop(Box::new(e), self.ident()?);
                 }
                 Tok::LBracket => {
                     self.bump();
+                    self.descend()?;
                     let idx = self.expr()?;
                     self.expect(Tok::RBracket)?;
                     e = Expr::Index(Box::new(e), Box::new(idx));
@@ -850,6 +905,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
+        self.depth = base;
         Ok(e)
     }
 

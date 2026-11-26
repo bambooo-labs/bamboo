@@ -1746,6 +1746,9 @@ fn binary(op: BinOp, a: &Expr, b: &Expr, ev: &dyn Fn(&Expr) -> Result<RtValue>) 
                 RtValue::Null
             } else {
                 match cypher_cmp(&l, &r) {
+                    // Numbers are always comparable; NaN compares false
+                    // with everything (openCypher), not null.
+                    None if l.as_f64().is_some() && r.as_f64().is_some() => RtValue::Bool(false),
                     None => RtValue::Null,
                     Some(o) => RtValue::Bool(match op {
                         BinOp::Lt => o.is_lt(),
@@ -1847,6 +1850,19 @@ fn binary(op: BinOp, a: &Expr, b: &Expr, ev: &dyn Fn(&Expr) -> Result<RtValue>) 
         }
         BinOp::And | BinOp::Or | BinOp::Xor => RtValue::Null,
     })
+}
+
+/// `toString()` of a float. `f64`'s `Display` drops the fraction of integral
+/// values (`1.0` → `"1"`, indistinguishable from the integer) and never uses
+/// an exponent (`1e300` → 301 digits); `Debug` is the shortest round-trip form.
+fn float_to_string(f: f64) -> String {
+    if f.is_nan() {
+        "NaN".into()
+    } else if f.is_infinite() {
+        if f > 0.0 { "Infinity" } else { "-Infinity" }.into()
+    } else {
+        format!("{f:?}")
+    }
 }
 
 fn func(name: &str, a: Vec<RtValue>, now: Micros) -> Result<RtValue> {
@@ -1952,13 +1968,17 @@ fn func(name: &str, a: Vec<RtValue>, now: Micros) -> Result<RtValue> {
             RtValue::Null => RtValue::Null,
             RtValue::Str(s) => RtValue::Str(s),
             RtValue::Int(i) => RtValue::Str(i.to_string()),
-            RtValue::Float(f) => RtValue::Str(f.to_string()),
+            RtValue::Float(f) => RtValue::Str(float_to_string(f)),
             RtValue::Bool(b) => RtValue::Str(b.to_string()),
             o => return Err(type_err(format!("toString() got {}", o.type_name()))),
         },
         "tointeger" => match arg(0) {
             RtValue::Int(i) => RtValue::Int(i),
-            RtValue::Float(f) if f.is_finite() => RtValue::Int(f.trunc() as i64),
+            // `as i64` would silently saturate (1e30 → i64::MAX).
+            RtValue::Float(f) if f.is_finite() => RtValue::Int(
+                crate::value::float_as_exact_int(f.trunc())
+                    .ok_or_else(|| OgmError::InvalidArgument("integer overflow".into()))?,
+            ),
             RtValue::Str(s) => s
                 .trim()
                 .parse::<i64>()
