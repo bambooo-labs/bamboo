@@ -21,11 +21,11 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 ## Benchmark
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-length-dark.svg">
-  <img alt="Line chart with two lines, relative to LongMemEval's BM25 baseline: BM25 stays at 0%, while Bamboo's Recall@5 gain rises with conversation length, from +0% at 7K tokens to +4.2% at 31K, +11.2% at 127K, +17.8% at 511K and +22.7% at 1M." src="docs/assets/bench-length-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-recall-dark.svg">
+  <img alt="Line chart of Recall@k on LongMemEval-S, Bamboo vs BM25, both rising as more sessions are returned: top 1 21.7% vs 17.9%, top 3 76.4% vs 65.4%, top 5 82.3% vs 74.2%, top 10 89.3% vs 82.3%, top 30 97.4% vs 95.7%, top 50 100% vs 100%." src="docs/assets/bench-recall-light.svg">
 </picture>
 
-This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longmemeval): is all the evidence for a question in the top 5 results? It was measured with LongMemEval's own scoring code, against LongMemEval's BM25 baseline. With short histories both find almost everything; as history grows to 1M tokens, Bamboo finds all the evidence for **22.7% more questions** than BM25 (70.9% vs 57.8%).
+This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longmemeval)-S (419 scored questions): what share of questions have all their evidence in the top *k* sessions returned. Both lines are real measurements, scored with LongMemEval's own code against its BM25 baseline. Bamboo gets there with fewer results: **82.3% vs 74.2% in the top 5** and 76.4% vs 65.4% in the top 3. On 1M-token histories (LongMemEval-M) the lead grows to 70.9% vs 57.8% in the top 5.
 
 **Answer accuracy:** an LLM answers each question from the retrieved memory, and an LLM grades the answer, using LongMemEval's own prompts.
 

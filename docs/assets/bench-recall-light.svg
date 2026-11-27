@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="790" height="450" viewBox="0 0 790 450" role="img" aria-label="Line chart of Recall at k on LongMemEval-S for Bamboo and BM25. Both rise as more sessions are returned; top 1: Bamboo 21.7%, BM25 17.9%; top 3: Bamboo 76.4%, BM25 65.4%; top 5: Bamboo 82.3%, BM25 74.2%; top 10: Bamboo 89.3%, BM25 82.3%; top 30: Bamboo 97.4%, BM25 95.7%; top 50: Bamboo 100.0%, BM25 100.0%">
+<rect x="0.5" y="0.5" width="789" height="449" rx="12" fill="#ffffff" stroke="rgba(11,11,11,0.10)"/>
+<g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
+<text x="32" y="44" font-size="20" font-weight="600" fill="#191919">Bamboo finds the evidence sooner than BM25</text>
+<text x="32" y="68" font-size="13" fill="#666666">Questions with all evidence in the top k sessions (Recall@k) · LongMemEval_S, 419 questions</text>
+<line x1="32" y1="94" x2="50" y2="94" stroke="#257de0" stroke-width="2" stroke-linecap="round"/><circle cx="41" cy="94" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/><text x="58" y="98.5" font-size="13" fill="#666666">Bamboo</text>
+<line x1="128" y1="94" x2="146" y2="94" stroke="#8a8a8a" stroke-width="2" stroke-linecap="round"/><circle cx="137" cy="94" r="4" fill="#8a8a8a" stroke="#ffffff" stroke-width="2"/><text x="154" y="98.5" font-size="13" fill="#666666">BM25 (LongMemEval baseline)</text>
+<line x1="64" y1="380.0" x2="700" y2="380.0" stroke="#c2c2c2" stroke-width="1"/><text x="54" y="384.0" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">0%</text>
+<line x1="64" y1="328.0" x2="700" y2="328.0" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="332.0" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">20%</text>
+<line x1="64" y1="276.0" x2="700" y2="276.0" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="280.0" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">40%</text>
+<line x1="64" y1="224.0" x2="700" y2="224.0" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="228.0" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">60%</text>
+<line x1="64" y1="172.0" x2="700" y2="172.0" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="176.0" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">80%</text>
+<line x1="64" y1="120.0" x2="700" y2="120.0" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="124.0" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">100%</text>
+<line x1="64.0" y1="380" x2="64.0" y2="385" stroke="#c2c2c2" stroke-width="1"/><text x="64.0" y="401" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">top 1</text>
+<line x1="191.2" y1="380" x2="191.2" y2="385" stroke="#c2c2c2" stroke-width="1"/><text x="191.2" y="401" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">top 3</text>
+<line x1="318.4" y1="380" x2="318.4" y2="385" stroke="#c2c2c2" stroke-width="1"/><text x="318.4" y="401" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">top 5</text>
+<line x1="445.6" y1="380" x2="445.6" y2="385" stroke="#c2c2c2" stroke-width="1"/><text x="445.6" y="401" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">top 10</text>
+<line x1="572.8" y1="380" x2="572.8" y2="385" stroke="#c2c2c2" stroke-width="1"/><text x="572.8" y="401" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">top 30</text>
+<line x1="700.0" y1="380" x2="700.0" y2="385" stroke="#c2c2c2" stroke-width="1"/><text x="700.0" y="401" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">top 50</text>
+<text x="382" y="428" font-size="12" fill="#666666" text-anchor="middle">Sessions returned per question</text>
+<path d="M64.0,323.5 L191.2,181.4 L318.4,165.9 L445.6,147.9 L572.8,126.8 L700.0,120.0 L700.0,120.0 L572.8,131.2 L445.6,165.9 L318.4,187.0 L191.2,210.0 L64.0,333.5 Z" fill="#257de0" fill-opacity="0.10" stroke="none"/>
+<path d="M64.0,333.5 L191.2,210.0 L318.4,187.0 L445.6,165.9 L572.8,131.2 L700.0,120.0" fill="none" stroke="#8a8a8a" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="333.5" r="4" fill="#8a8a8a" stroke="#ffffff" stroke-width="2"/>
+<circle cx="191.2" cy="210.0" r="4" fill="#8a8a8a" stroke="#ffffff" stroke-width="2"/>
+<circle cx="318.4" cy="187.0" r="4" fill="#8a8a8a" stroke="#ffffff" stroke-width="2"/>
+<circle cx="445.6" cy="165.9" r="4" fill="#8a8a8a" stroke="#ffffff" stroke-width="2"/>
+<circle cx="572.8" cy="131.2" r="4" fill="#8a8a8a" stroke="#ffffff" stroke-width="2"/>
+<circle cx="700.0" cy="120.0" r="4" fill="#8a8a8a" stroke="#ffffff" stroke-width="2"/>
+<path d="M64.0,323.5 L191.2,181.4 L318.4,165.9 L445.6,147.9 L572.8,126.8 L700.0,120.0" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="323.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="191.2" cy="181.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="318.4" cy="165.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="445.6" cy="147.9" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="572.8" cy="126.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="700.0" cy="120.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="181.2" y="169.4" font-size="13" font-weight="600" fill="#191919" text-anchor="end">Bamboo 76.4%</text>
+<text x="201.2" y="230.0" font-size="13" fill="#666666">BM25 65.4%</text>
+</g></svg>

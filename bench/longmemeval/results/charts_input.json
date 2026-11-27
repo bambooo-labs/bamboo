@@ -73,5 +73,38 @@
       "label": "Median query time",
       "bench": "LongMemEval-S \u00b7 100K tokens"
     }
+  ],
+  "recall_source": "LongMemEval_S, 419 questions",
+  "recall_at_k": [
+    {
+      "k": 1,
+      "bamboo": 0.2172,
+      "bm25": 0.179
+    },
+    {
+      "k": 3,
+      "bamboo": 0.7637,
+      "bm25": 0.6539
+    },
+    {
+      "k": 5,
+      "bamboo": 0.8234,
+      "bm25": 0.7422
+    },
+    {
+      "k": 10,
+      "bamboo": 0.8926,
+      "bm25": 0.8234
+    },
+    {
+      "k": 30,
+      "bamboo": 0.9737,
+      "bm25": 0.957
+    },
+    {
+      "k": 50,
+      "bamboo": 1.0,
+      "bm25": 1.0
+    }
   ]
 }
