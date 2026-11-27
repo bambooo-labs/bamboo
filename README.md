@@ -64,24 +64,28 @@ To add vector search, include a 768-float `embedding` property on facts and pass
 
 ### 4. Share it with your team (S3 / R2)
 
-1. Copy [`config/cloudflare-r2.toml`](config/cloudflare-r2.toml) and set `[storage]` to your bucket and endpoint.
-2. Under `[[gateway.tokens]]`, give each agent or person a token. Then set `allow_anonymous = false` and a `gateway.engine_token`.
-3. Export credentials and check the bucket supports everything Bamboo needs:
+Copy [`config/cloudflare-r2.toml`](config/cloudflare-r2.toml) to `my-team.toml` and edit it:
 
-   ```bash
-   export AWS_ACCESS_KEY_ID=...
-   export AWS_SECRET_ACCESS_KEY=...
-   ogm conformance --config my-team.toml
-   ```
+- Set `[storage]` to your bucket and endpoint.
+- Under `[[gateway.tokens]]`, give each agent or person a token.
+- Set `allow_anonymous = false` and a `gateway.engine_token`.
 
-4. Start the services:
+Export credentials and check the bucket supports everything Bamboo needs:
 
-   ```bash
-   ogm writer    --config my-team.toml --partition part-01 --listen 0.0.0.0:9092
-   ogm reader    --config my-team.toml --listen 0.0.0.0:9091
-   ogm compactor --config my-team.toml --partition part-01
-   ogm gateway   --config my-team.toml
-   ```
+```bash
+export AWS_ACCESS_KEY_ID=...
+export AWS_SECRET_ACCESS_KEY=...
+ogm conformance --config my-team.toml
+```
+
+Start the services:
+
+```bash
+ogm writer    --config my-team.toml --partition part-01 --listen 0.0.0.0:9092
+ogm reader    --config my-team.toml --listen 0.0.0.0:9091
+ogm compactor --config my-team.toml --partition part-01
+ogm gateway   --config my-team.toml
+```
 
 Clients call the gateway with `Authorization: Bearer <token>`.
 
