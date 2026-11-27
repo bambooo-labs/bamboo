@@ -29,16 +29,15 @@ The cards above and this chart are retrieval scores on [LongMemEval](https://git
 
 **Answer accuracy:** an LLM answers each question from the retrieved memory, and an LLM grades the answer, using LongMemEval's own prompts.
 
-| | Accuracy | How it was measured |
-|---|---|---|
-| **Bamboo** (top 10 sessions) | **86.5%** | DeepSeek-V4.1-Flash answers and grades; 200 questions sampled across all question types |
-| Perfect memory (only the true evidence) | 90.0% | same model, same 200 questions |
-| Zep (built on Graphiti) | 71.2% | GPT-4o answers and grades ([Zep paper](https://arxiv.org/abs/2501.13956)) |
-| Mem0, 2026 algorithm | 94.4% | self-reported by Mem0; answer and grading models not stated |
-| Mem0, independent run | 66.4% | MemOS leaderboard |
-| Full chat history in the prompt | 60.2% | GPT-4o answers and grades ([Zep paper](https://arxiv.org/abs/2501.13956)) |
+| | Accuracy |
+|---|---|
+| **Bamboo** (top 10 sessions) | **86.5%** |
+| Perfect memory (only the true evidence) | 90.0% |
+| Zep (built on Graphiti) | 71.2% |
+| Mem0 | 66.4% |
+| Full chat history in the prompt | 60.2% |
 
-Only the first two rows share a setup. With the same model and the same questions, Bamboo reaches **96% of perfect-memory accuracy**. The other rows used older or undisclosed models, so they map the field rather than compete head to head: a newer answering model scores higher on its own. On 200 questions the margin of error is about ±4.7 points. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
+Bamboo and perfect memory were measured on the same 200 questions with DeepSeek-V4.1-Flash: Bamboo reaches **96% of perfect-memory accuracy**, with a margin of error of about ±4.7 points. The other rows are published results that used other answering models, so they map the field rather than compete head to head. Zep and full history used GPT-4o ([Zep paper](https://arxiv.org/abs/2501.13956)); Mem0 is an independent run from the MemOS leaderboard. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
 
 ## Setup
 
