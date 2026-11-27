@@ -44,19 +44,19 @@
   ],
   "cards": [
     {
+      "value": "86.5%",
+      "label": "Answer accuracy",
+      "bench": "LongMemEval-S \u00b7 DeepSeek"
+    },
+    {
+      "value": "96%",
+      "label": "Of perfect-memory accuracy",
+      "bench": "LongMemEval-S \u00b7 same model"
+    },
+    {
       "value": "82.3%",
       "label": "Recall@5, all evidence found",
       "bench": "LongMemEval-S"
-    },
-    {
-      "value": "89.3%",
-      "label": "Recall@10, all evidence found",
-      "bench": "LongMemEval-S"
-    },
-    {
-      "value": "1.6 ms",
-      "label": "Median query time",
-      "bench": "LongMemEval-S \u00b7 100K tokens"
     },
     {
       "value": "70.9%",
@@ -69,9 +69,9 @@
       "bench": "LongMemEval-M"
     },
     {
-      "value": "45 ms",
+      "value": "1.6 ms",
       "label": "Median query time",
-      "bench": "LongMemEval-M \u00b7 1M tokens"
+      "bench": "LongMemEval-S \u00b7 100K tokens"
     }
   ]
 }

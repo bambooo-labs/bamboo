@@ -7,7 +7,7 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-cards-dark.svg">
-  <img alt="Bamboo on LongMemEval: 82.3% Recall@5 and 89.3% Recall@10 on LongMemEval-S with a 1.6 ms median query; 70.9% Recall@5 at 1M tokens on LongMemEval-M, 13.1 points ahead of BM25, with a 45 ms median query" src="docs/assets/bench-cards-light.svg">
+  <img alt="Bamboo on LongMemEval: 86.5% answer accuracy on LongMemEval-S with DeepSeek, 96% of perfect-memory accuracy with the same model, 82.3% Recall@5, 70.9% Recall@5 at 1M tokens on LongMemEval-M (13.1 points ahead of BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
 </picture>
 
 ## Why Bamboo
@@ -27,17 +27,18 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 
 The cards above and this chart are retrieval scores on [LongMemEval](https://github.com/xiaowu0162/longmemeval): is all the evidence for a question in Bamboo's top results? They were measured with LongMemEval's own scoring code, against LongMemEval's BM25 baseline. As conversation history grows from 7K to 1M tokens, Bamboo's lead over BM25 grows from 0 to 13 points.
 
-**Answer accuracy:** an LLM answers from the retrieved memory, and another LLM grades the answer.
+**Answer accuracy:** an LLM answers each question from the retrieved memory, and an LLM grades the answer, using LongMemEval's own prompts.
 
 | | Accuracy | How it was measured |
 |---|---|---|
-| **Bamboo** (top 10 sessions) | ready to run, waiting for API credits | GPT-4o answers, GPT-4o grades |
-| Zep (built on Graphiti) | 71.2% | GPT-4o answers, GPT-4o grades ([Zep paper](https://arxiv.org/abs/2501.13956)) |
+| **Bamboo** (top 10 sessions) | **86.5%** | DeepSeek-V4.1-Flash answers and grades; 200 questions sampled across all question types |
+| Perfect memory (only the true evidence) | 90.0% | same model, same 200 questions |
+| Zep (built on Graphiti) | 71.2% | GPT-4o answers and grades ([Zep paper](https://arxiv.org/abs/2501.13956)) |
 | Mem0, 2026 algorithm | 94.4% | self-reported by Mem0; answer and grading models not stated |
 | Mem0, independent run | 66.4% | MemOS leaderboard |
-| Full chat history in the prompt | 60.2% | GPT-4o answers, GPT-4o grades ([Zep paper](https://arxiv.org/abs/2501.13956)) |
+| Full chat history in the prompt | 60.2% | GPT-4o answers and grades ([Zep paper](https://arxiv.org/abs/2501.13956)) |
 
-Each system was measured with different models and settings, so only rows with the same setup compare directly. Bamboo will be measured with LongMemEval's own answer and grading scripts, unmodified, the same setup Zep used. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
+Only the first two rows share a setup. With the same model and the same questions, Bamboo reaches **96% of perfect-memory accuracy**. The other rows used older or undisclosed models, so they map the field rather than compete head to head: a newer answering model scores higher on its own. On 200 questions the margin of error is about ±4.7 points. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
 
 ## Setup
 
