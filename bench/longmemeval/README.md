@@ -6,35 +6,35 @@ This measures how well `ogm`'s memory procedures find the evidence for [LongMemE
 
 Each of the 500 questions comes with its own history of about 48 timestamped chat sessions. Every history is loaded into a fresh in-memory `ogm` engine through ordinary Cypher writes, and the question is asked through a memory procedure. As in LongMemEval's own retrieval script, the corpus is the user turns only, and averages cover the **419** scored questions. The 30 abstention questions and 51 questions whose evidence exists only on the assistant side are excluded.
 
-`Recall_all@k` means every evidence session (or turn) is in the top k. `NDCG@k` also rewards ranking the evidence higher.
+`Recall_all@k` is the share of questions where every evidence session (or turn) is in the top k. `NDCG@k` also rewards ranking the evidence higher; it is a 0–1 score, shown here on the same 0–100% scale. LongMemEval's tools report both as fractions (0.823 = 82.3%).
 
 ### One document per session
 
 | System | Recall_all@5 | NDCG@5 | Recall_all@10 | NDCG@10 | Recall_any@5 |
 |---|---|---|---|---|---|
-| LongMemEval `flat-bm25` (reference) | 0.742 | 0.771 | 0.823 | 0.794 | 0.888 |
-| `rank_bm25` with normalised tokens¹ | 0.831 | 0.867 | 0.897 | – | – |
-| **ogm `memory.keyword`** | **0.823** | **0.856** | **0.893** | **0.872** | **0.943** |
-| ogm `memory.recall`, no vectors² | 0.823 | 0.856 | 0.893 | 0.872 | 0.943 |
+| LongMemEval `flat-bm25` (reference) | 74.2% | 77.1% | 82.3% | 79.4% | 88.8% |
+| `rank_bm25` with normalised tokens¹ | 83.1% | 86.7% | 89.7% | – | – |
+| **ogm `memory.keyword`** | **82.3%** | **85.6%** | **89.3%** | **87.2%** | **94.3%** |
+| ogm `memory.recall`, no vectors² | 82.3% | 85.6% | 89.3% | 87.2% | 94.3% |
 
 ### One document per user turn
 
 | System | Session R_all@5 | Session NDCG@5 | Session R_all@10 | Turn R_all@5 | Turn NDCG@5 | Turn R_all@10 | Turn R_all@50 |
 |---|---|---|---|---|---|---|---|
-| LongMemEval `flat-bm25` (reference) | 0.527 | 0.540 | 0.644 | 0.489 | 0.531 | 0.592 | 0.768 |
-| **ogm `memory.keyword`** | **0.666** | **0.654** | **0.764** | **0.582** | **0.637** | **0.718** | **0.857** |
-| ogm `memory.recall`, no vectors² | 0.666 | 0.654 | 0.764 | 0.582 | 0.637 | 0.718 | 0.857 |
+| LongMemEval `flat-bm25` (reference) | 52.7% | 54.0% | 64.4% | 48.9% | 53.1% | 59.2% | 76.8% |
+| **ogm `memory.keyword`** | **66.6%** | **65.4%** | **76.4%** | **58.2%** | **63.7%** | **71.8%** | **85.7%** |
+| ogm `memory.recall`, no vectors² | 66.6% | 65.4% | 76.4% | 58.2% | 63.7% | 71.8% | 85.7% |
 
 ### By question type (session corpus, Recall_all@5)
 
 | Question type | n | `flat-bm25` | ogm `memory.keyword` | ogm `memory.recall` + `as_of`³ |
 |---|---|---|---|---|
-| single-session-user | 64 | 0.938 | 1.000 | 1.000 |
-| single-session-assistant | 5 | 0.800 | 1.000 | 1.000 |
-| single-session-preference | 30 | 0.700 | 0.767 | 0.733 |
-| multi-session | 121 | 0.562 | 0.686 | 0.694 |
-| knowledge-update | 72 | 0.958 | 0.972 | 0.569 |
-| temporal-reasoning | 127 | 0.701 | 0.787 | 0.480 |
+| single-session-user | 64 | 93.8% | 100.0% | 100.0% |
+| single-session-assistant | 5 | 80.0% | 100.0% | 100.0% |
+| single-session-preference | 30 | 70.0% | 76.7% | 73.3% |
+| multi-session | 121 | 56.2% | 68.6% | 69.4% |
+| knowledge-update | 72 | 95.8% | 97.2% | 56.9% |
+| temporal-reasoning | 127 | 70.1% | 78.7% | 48.0% |
 
 **Speed** (release build, 4 vCPUs, 4 questions in parallel): loading a question's history takes about 60 ms for ~48 sessions and about 80 ms for ~245 turns. A `memory.keyword` query takes about 3 ms on sessions and about 10 ms on turns. All 500 questions run in about 20 seconds.
 
@@ -46,14 +46,14 @@ Each of the 500 questions comes with its own history of about 48 timestamped cha
 
 ## Findings for ogm
 
-1. **Recency weighting overrides relevance in `memory.recall`.** With recency anchored at the question date (`as_of`), knowledge-update Recall_all@5 drops from 0.972 to 0.569.
+1. **Recency weighting overrides relevance in `memory.recall`.** With recency anchored at the question date (`as_of`), knowledge-update Recall_all@5 drops from 97.2% to 56.9%.
    - **Cause:** RRF turns scores into ranks, so `0.65 × rrf_norm` separates the top 20 candidates by only about 0.16. Meanwhile `0.20 × recency` with a 30-day half-life moves a 20-day-old session by about 0.07. Recency therefore reorders the top results.
    - **Why knowledge-update suffers most:** those questions need both the old and the updated session, and recency pushes the old one out.
-   - **Tuning helps:** `w_recency = 0.05` with `half_life_days = 365` recovers to 0.958. This will matter in production, where memories are days old rather than years.
+   - **Tuning helps:** `w_recency = 0.05` with `half_life_days = 365` recovers to 95.8%. This will matter in production, where memories are days old rather than years.
 2. **`as_of` controls two things at once.** In `memory.recall` it is both a time-travel filter (hide facts with `valid_from` after `as_of`) and the reference time for recency, and they cannot be set separately.
-   - **Effect here:** in `LongMemEval_S`, **60 temporal-reasoning questions have 65 evidence sessions dated after the question's own timestamp**, a quirk of the dataset. The filter correctly hides them, so temporal-reasoning drops to 0.480 whatever the recency weight.
+   - **Effect here:** in `LongMemEval_S`, **60 temporal-reasoning questions have 65 evidence sessions dated after the question's own timestamp**, a quirk of the dataset. The filter correctly hides them, so temporal-reasoning drops to 48.0% whatever the recency weight.
    - **Possible fix:** a separate `recency_at` option would allow recency without filtering.
-3. **Keyword retrieval is solid.** `memory.keyword` matches a well-tokenised BM25 and scores 1.000 on single-session questions. Multi-session (0.686) and temporal-reasoning (0.787) are where the remaining misses are, which is where vectors and LLM-extracted entities should help.
+3. **Keyword retrieval is solid.** `memory.keyword` matches a well-tokenised BM25 and scores 100% on single-session questions. Multi-session (68.6%) and temporal-reasoning (78.7%) are where the remaining misses are, which is where vectors and LLM-extracted entities should help.
 
 ## Not yet measured
 

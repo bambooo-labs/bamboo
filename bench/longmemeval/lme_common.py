@@ -138,6 +138,24 @@ def summarize(results):
     return summary
 
 
+def format_percent(summary):
+    """Human-readable overall metrics as percentages (the JSON summary keeps
+    LongMemEval's 0-1 fractions)."""
+    lines = [f"scored questions: {summary['n_scored']} of {summary['n_total']}"]
+    for level, metrics in summary["overall"].items():
+        if not metrics:
+            continue
+        lines.append(f"{level}-level:")
+        for k in KS:
+            row = [
+                f"{name + '@' + str(k):<13} {metrics[f'{name}@{k}'] * 100:5.1f}%"
+                for name in ("recall_any", "recall_all", "ndcg_any")
+                if f"{name}@{k}" in metrics
+            ]
+            lines.append("  " + "   ".join(row))
+    return "\n".join(lines)
+
+
 def eprint(*a):
     print(*a, file=sys.stderr, flush=True)
 

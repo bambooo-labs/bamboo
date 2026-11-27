@@ -50,7 +50,7 @@ def main():
     summary["mean_ingest_ms"] = round(timing["ingest_ms"] / n, 2)
     summary["mean_query_ms"] = round(timing["query_ms"] / n, 2)
     lc.dump(out_prefix + ".summary.json", summary)
-    print(json.dumps(summary["overall"], indent=2))
+    print(lc.format_percent(summary))
 
 
 if __name__ == "__main__":

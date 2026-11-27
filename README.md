@@ -248,7 +248,7 @@ CI runs the same command on every push and pull request. The coverage job fails 
 
 ## Benchmarks
 
-On the [LongMemEval](https://github.com/xiaowu0162/longmemeval) retrieval benchmark (`LongMemEval_S`, one document per session), `memory.keyword` gets **Recall_all@5 0.823 and NDCG@5 0.856**. LongMemEval's reference BM25 gets 0.742 and 0.771. Each 500-question run takes about 20 seconds. Vector and hybrid retrieval have not been measured yet. Methodology, per-question-type results, findings and reproduction steps are in [`bench/longmemeval/README.md`](bench/longmemeval/README.md).
+On the [LongMemEval](https://github.com/xiaowu0162/longmemeval) retrieval benchmark (`LongMemEval_S`, one document per session), `memory.keyword` gets **82.3% Recall_all@5 and 85.6% NDCG@5**. LongMemEval's reference BM25 gets 74.2% and 77.1%. Each 500-question run takes about 20 seconds. Vector and hybrid retrieval have not been measured yet. Methodology, per-question-type results, findings and reproduction steps are in [`bench/longmemeval/README.md`](bench/longmemeval/README.md).
 
 ## Phase 1 scope
 

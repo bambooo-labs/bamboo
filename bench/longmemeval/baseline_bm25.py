@@ -44,7 +44,7 @@ def main():
     summary["system"] = "LongMemEval flat-bm25 (rank_bm25 BM25Okapi)"
     summary["granularity"] = granularity
     lc.dump(out_prefix + ".summary.json", summary)
-    print(json.dumps(summary["overall"], indent=2))
+    print(lc.format_percent(summary))
 
 
 if __name__ == "__main__":
