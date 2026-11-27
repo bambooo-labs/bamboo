@@ -7,7 +7,7 @@ and `cargo fmt --check` are green.
 ## Workspace scaffolding — ✅
 
 * 7-crate workspace (`ogm-core`, `ogm-storage`, `ogm-index`, `ogm-cypher`,
-  `ogm-engine`, `ogm-gateway`, `ogm-cli`), `resolver = "2"`, edition 2021.
+  `ogm-engine`, `ogm-gateway`, `bamboo-cli` (originally `ogm-cli`)), `resolver = "2"`, edition 2021.
 * `LICENSE` is the verbatim Elastic License 2.0 text; every `.rs` file starts
   with `// SPDX-License-Identifier: Elastic-2.0`.
 * `deny.toml` allows only permissive licenses (copyleft fails by omission) and
@@ -342,7 +342,7 @@ down gracefully (flush, close, release the lease).
     rejected.
   * HTTP end-to-end (auth, idempotency header, errors, health, metrics) and
     gRPC chunked streaming (600 rows → 3 chunks) with error-code mapping.
-* `ogm-cli/tests/cli.rs` (3): the real `bamboo serve` binary on a `file://`
+* `bamboo-cli/tests/cli.rs` (3): the real `bamboo serve` binary on a `file://`
   directory becomes ready and answers a create + hybrid recall (BM25 + vector,
   with `jira://` provenance) in **< 2 s** total (startup itself ≈ 20 ms);
   restart on the same directory keeps data and idempotency; `inspect` decodes
@@ -357,7 +357,7 @@ down gracefully (flush, close, release the lease).
 | ogm-cypher | 15 |
 | ogm-engine | 26 |
 | ogm-gateway | 13 |
-| ogm-cli | 3 |
+| bamboo-cli | 3 |
 | **Total** | **115** |
 
 ## Test hardening — ✅
@@ -446,7 +446,7 @@ bugs below, which are fixed with regression tests.
 | ogm-cypher | 32 |
 | ogm-engine | 120 |
 | ogm-gateway | 46 |
-| ogm-cli | 7 |
+| bamboo-cli | 7 |
 | **Total** | **285** |
 
 ## LongMemEval retrieval benchmark — ✅ (keyword); vectors pending

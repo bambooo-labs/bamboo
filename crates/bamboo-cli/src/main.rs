@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! `bamboo` — the single unified binary (crate `ogm-cli`).
+//! `bamboo` — the single unified binary (crate `bamboo-cli`).
 //!
 //! * `bamboo serve`       — Gateway + Writer + Reader + Compactor in one process (Tier 1)
 //! * `bamboo gateway`     — stateless HTTP/2 + gRPC gateway (Tier 2)

@@ -7,7 +7,7 @@ members = [
   "crates/ogm-cypher",
   "crates/ogm-engine",
   "crates/ogm-gateway",
-  "crates/ogm-cli",
+  "crates/bamboo-cli",
   "crates/ogm-bench",
 ]
 

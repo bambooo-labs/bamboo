@@ -23,7 +23,7 @@ crates/
   ogm-cypher    hand-written openCypher lexer, parser and planner with guardrails
   ogm-engine    partition writer, readers, graph transactions, executor, memory.* procedures
   ogm-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out
-  ogm-cli       the `bamboo` binary
+  bamboo-cli    the `bamboo` binary
   ogm-bench     `bamboo-bench`, the retrieval benchmark harness (LongMemEval); not shipped
 proto/ogm/v1/gateway.proto   gRPC service definition
 config/                      local-dev.toml (laptop) and cloudflare-r2.toml (cloud)
@@ -197,7 +197,7 @@ cargo deny check
 
 `cargo deny check` enforces the license policy (no GPL or AGPL) and bans C/C++ storage engines. Every `.rs` file starts with `// SPDX-License-Identifier: Elastic-2.0`, and library code may not use `.unwrap()`, `todo!()` or `unimplemented!()`.
 
-Each phase has its own integration tests: `crates/ogm-storage/tests/gate2.rs`, `crates/ogm-engine/tests/gate{3,4,5}.rs`, `crates/ogm-gateway/tests/gate6.rs` and `crates/ogm-cli/tests/cli.rs`.
+Each phase has its own integration tests: `crates/ogm-storage/tests/gate2.rs`, `crates/ogm-engine/tests/gate{3,4,5}.rs`, `crates/ogm-gateway/tests/gate6.rs` and `crates/bamboo-cli/tests/cli.rs`.
 
 Beyond the gates:
 
@@ -217,11 +217,11 @@ Line coverage is **90.2%** (measured with [`cargo-llvm-cov`](https://github.com/
 | `ogm-cypher` | 92.3% |
 | `ogm-engine` | 88.7% |
 | `ogm-gateway` | 94.8% |
-| `ogm-cli` | 53.5% |
+| `bamboo-cli` | 53.5% |
 | `ogm-bench` | 95.0% |
 | **Total** | **90.2%** |
 
-`ogm-cli` is lower because most of it is `main` and its role loops, which `crates/ogm-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
+`bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 
 ```bash
 cargo install cargo-llvm-cov

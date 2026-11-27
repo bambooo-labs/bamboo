@@ -256,6 +256,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "bamboo-cli"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ogm-core",
+ "ogm-engine",
+ "ogm-gateway",
+ "ogm-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1866,25 +1885,6 @@ dependencies = [
  "slatedb",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "ogm-cli"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "clap",
- "ogm-core",
- "ogm-engine",
- "ogm-gateway",
- "ogm-storage",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

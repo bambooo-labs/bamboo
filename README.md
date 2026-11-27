@@ -47,7 +47,7 @@ Only the first two rows share a setup. With the same model and the same question
 Requires Rust 1.89 or later. `protoc` is not needed.
 
 ```bash
-cargo install --path crates/ogm-cli
+cargo install --path crates/bamboo-cli
 ```
 
 This installs the `bamboo` command.

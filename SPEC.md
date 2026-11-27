@@ -33,7 +33,7 @@
 
 ## 2. Workspace
 
-Crate DAG: `ogm-core → ogm-storage → ogm-index → ogm-cypher → ogm-engine → ogm-gateway → ogm-cli`.
+Crate DAG: `ogm-core → ogm-storage → ogm-index → ogm-cypher → ogm-engine → ogm-gateway → bamboo-cli`.
 
 `object_store` is always imported through `slatedb::object_store` so the whole
 workspace compiles against one `object_store` version.
