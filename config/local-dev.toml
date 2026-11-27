@@ -2,7 +2,7 @@
 #   bamboo serve --config config/local-dev.toml
 
 [storage]
-url = "file:///tmp/ogm-local-dev"
+url = "file:///tmp/bamboo-local-dev"
 
 [cache.foyer]
 memory_capacity_mb = 1024       # L1 RAM holds decompressed SSTs & int8 VEC blocks

@@ -15,42 +15,44 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 
 ## Benchmark
 
-On the [LongMemEval](https://github.com/xiaowu0162/longmemeval) retrieval benchmark (500 questions, about 48 chat sessions each), measured with LongMemEval's own scoring code:
+Measured on [LongMemEval](https://github.com/xiaowu0162/longmemeval) (`LongMemEval_S`: 500 questions, each with about 48 past chat sessions) using LongMemEval's own scoring code.
 
-| `LongMemEval_S`, one document per session | Recall@5 (all evidence found) | NDCG@5 |
+**Retrieval:** is all the evidence for a question in the top 5 results?
+
+| | Recall@5 | NDCG@5 |
 |---|---|---|
-| **Bamboo `memory.keyword`** | **82.3%** | **85.6%** |
-| LongMemEval reference BM25 | 74.2% | 77.1% |
+| **Bamboo** | **82.3%** | **85.6%** |
+| LongMemEval's BM25 baseline | 74.2% | 77.1% |
 
-A 500-question run takes about 20 seconds, at 3–10 ms per query. Vector and hybrid scores are next.
+**Answer accuracy:** GPT-4o answers from the retrieved memory, and GPT-4o grades the answer.
 
-Other memory systems publish *answer accuracy* instead: an LLM answers from the retrieved memory and GPT-4o grades the answer.
-
-| `LongMemEval_S` answer accuracy, GPT-4o reader | Accuracy |
+| | Accuracy |
 |---|---|
-| Bamboo (`memory.keyword`, top 10 sessions) | run ready, waiting for API credits |
+| **Bamboo** (top 10 sessions) | ready to run, waiting for API credits |
 | Zep (built on Graphiti) | 71.2% |
-| Full chat history in the prompt, no memory system | 60.2% |
+| Full chat history in the prompt | 60.2% |
 
-Bamboo's answer-accuracy run uses LongMemEval's own reader and judge, unmodified. The Zep and full-history numbers are from the [Zep paper](https://arxiv.org/abs/2501.13956). Details, per-question-type results and how to reproduce everything are in [`bench/longmemeval`](bench/longmemeval/README.md).
+Bamboo ranks 500 questions in about 20 seconds, at 3–10 ms per query. The Zep and full-history numbers come from the [Zep paper](https://arxiv.org/abs/2501.13956). Bamboo's answer accuracy will be measured with LongMemEval's own reader and judge, unmodified. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
 
 ## Setup
 
-### 1. Build
+### 1. Install
 
 Requires Rust 1.89 or later. `protoc` is not needed.
 
 ```bash
-cargo build --release
+cargo install --path crates/ogm-cli
 ```
+
+This installs the `bamboo` command.
 
 ### 2. Run locally
 
 ```bash
-./target/release/bamboo serve --config config/local-dev.toml
+bamboo serve --config config/local-dev.toml
 ```
 
-This serves HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`, and stores data in `/tmp/ogm-local-dev`.
+This serves HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`, and stores data in `/tmp/bamboo-local-dev`.
 
 ### 3. Store and recall a memory
 

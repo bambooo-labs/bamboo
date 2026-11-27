@@ -410,7 +410,7 @@ mod tests {
         let cfg = OgmConfig::from_toml_str(
             r#"
 [storage]
-url = "file:///tmp/ogm-local-dev"
+url = "file:///tmp/bamboo-local-dev"
 
 [cache.foyer]
 memory_capacity_mb = 1024
@@ -462,7 +462,7 @@ grpc_listen       = "127.0.0.1:9090"
     fn shipped_profiles_parse_and_validate() {
         let local =
             OgmConfig::from_toml_str(include_str!("../../../config/local-dev.toml")).unwrap();
-        assert_eq!(local.storage.url, "file:///tmp/ogm-local-dev");
+        assert_eq!(local.storage.url, "file:///tmp/bamboo-local-dev");
         assert_eq!(local.cache.foyer.nvme_capacity_bytes(), 0);
         assert!(local.gateway.allow_anonymous);
         assert!(!local.engine.require_params);
