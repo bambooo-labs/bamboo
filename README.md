@@ -22,10 +22,10 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-length-dark.svg">
-  <img alt="Line chart of Recall@5 against conversation length. Bamboo: 99.3% at 7K tokens, 87.8% at 31K, 80.9% at 127K, 75.9% at 511K and 70.9% at 1M. LongMemEval BM25 baseline: 99.3%, 84.2%, 72.8%, 64.4% and 57.8%." src="docs/assets/bench-length-light.svg">
+  <img alt="Line chart: Bamboo's Recall@5 lead over LongMemEval's BM25 baseline grows with conversation length, from 0 points at 7K tokens to +3.6 at 31K, +8.1 at 127K, +11.5 at 511K and +13.1 at 1M." src="docs/assets/bench-length-light.svg">
 </picture>
 
-The cards above and this chart are retrieval scores on [LongMemEval](https://github.com/xiaowu0162/longmemeval): is all the evidence for a question in Bamboo's top results? They were measured with LongMemEval's own scoring code, against LongMemEval's BM25 baseline. As conversation history grows from 7K to 1M tokens, Bamboo's lead over BM25 grows from 0 to 13 points.
+This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longmemeval): is all the evidence for a question in the top 5 results? It was measured with LongMemEval's own scoring code, against LongMemEval's BM25 baseline. With short histories both find almost everything; as history grows to 1M tokens, Bamboo pulls ahead by 13 points.
 
 **Answer accuracy:** an LLM answers each question from the retrieved memory, and an LLM grades the answer, using LongMemEval's own prompts.
 

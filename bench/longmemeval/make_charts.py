@@ -12,9 +12,10 @@ Writes OUT_DIR/bench-length-{light,dark}.svg and
 OUT_DIR/bench-cards-{light,dark}.svg. Each mode is its own selected palette
 (not an automatic flip), shown on GitHub with <picture> + prefers-color-scheme.
 
-Design: emphasis form - Bamboo in the accent hue, the baseline in a
-de-emphasis gray; 2px lines, r=4 markers with a 2px surface ring, a ~10%
-area wash, hairline solid grid, a legend plus direct end labels in text ink.
+Design: one series (Bamboo's lead over the BM25 baseline) in the accent
+hue, so the title names it and no legend is needed; 2px line, r=4 markers
+with a 2px surface ring, a ~10% area wash, hairline solid grid, direct
+label on the endpoint in text ink.
 """
 
 import json
@@ -45,10 +46,16 @@ def fmt_tokens(n):
     return f"{round(n / 1000)}K"
 
 
-def length_chart(curve, source, t):
-    W, H = 790, 430
-    left, right, top, bottom = 64, 716, 128, 360
-    ymin, ymax = 50, 100
+def lead_chart(curve, source, t):
+    """Bamboo's Recall@5 lead over the BM25 baseline, by history length.
+
+    One series, so no legend: the title names it. Points ahead = Bamboo's
+    Recall@5 minus BM25's, in percentage points.
+    """
+    W, H = 790, 400
+    left, right, top, bottom = 64, 700, 104, 330
+    leads = [(p["bamboo"] - p["bm25"]) * 100 for p in curve]
+    ymax = 5 * math.ceil(max(leads) / 5 + 0.2)
     xs = [math.log(p["tokens"]) for p in curve]
     x0, x1 = min(xs), max(xs)
 
@@ -56,50 +63,35 @@ def length_chart(curve, source, t):
         return left + (math.log(tok) - x0) / (x1 - x0) * (right - left)
 
     def Y(v):
-        return bottom - (v * 100 - ymin) / (ymax - ymin) * (bottom - top)
+        return bottom - v / ymax * (bottom - top)
 
-    o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
-         f'role="img" aria-label="Retrieval recall at 5 versus conversation length for Bamboo and the LongMemEval BM25 baseline">',
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
+         f'aria-label="Bamboo\'s lead over the LongMemEval BM25 baseline in Recall at 5 grows with conversation length, '
+         f'from {leads[0]:.1f} points at {fmt_tokens(curve[0]["tokens"])} tokens to {leads[-1]:.1f} points at {fmt_tokens(curve[-1]["tokens"])}">',
          f'<rect x="0.5" y="0.5" width="{W-1}" height="{H-1}" rx="12" fill="{t["surface"]}" stroke="{t["border"]}"/>',
          f'<g font-family="{FONT}">',
-         f'<text x="32" y="44" font-size="20" font-weight="600" fill="{t["ink"]}">Retrieval recall vs conversation length</text>',
-         f'<text x="32" y="68" font-size="13" fill="{t["ink2"]}">Share of questions with all evidence in the top 5 (Recall@5) · {escape(source)}</text>']
-    # legend
-    lx = 32
-    for key, name in (("accent", "Bamboo"), ("muted", "LongMemEval BM25 baseline")):
-        o.append(f'<line x1="{lx}" y1="94" x2="{lx+18}" y2="94" stroke="{t[key]}" stroke-width="2" stroke-linecap="round"/>'
-                 f'<circle cx="{lx+9}" cy="94" r="4" fill="{t[key]}" stroke="{t["surface"]}" stroke-width="2"/>'
-                 f'<text x="{lx+26}" y="98.5" font-size="13" fill="{t["ink2"]}">{name}</text>')
-        lx += 26 + 8 * len(name) + 28
-    # grid + y ticks
-    for v in range(ymin, ymax + 1, 10):
-        y = Y(v / 100)
-        o.append(f'<line x1="{left}" y1="{y:.1f}" x2="{right}" y2="{y:.1f}" stroke="{t["grid"] if v != ymin else t["axis"]}" stroke-width="1"/>'
-                 f'<text x="{left-10}" y="{y+4:.1f}" font-size="12" fill="{t["ink2"]}" text-anchor="end" style="font-variant-numeric: tabular-nums">{v}%</text>')
-    # x ticks at measured history sizes
+         f'<text x="32" y="44" font-size="20" font-weight="600" fill="{t["ink"]}">Bamboo\'s lead grows with conversation length</text>',
+         f'<text x="32" y="68" font-size="13" fill="{t["ink2"]}">Recall@5 points ahead of LongMemEval\'s BM25 baseline · {escape(source)}</text>']
+    for v in range(0, ymax + 1, 5):
+        y = Y(v)
+        label = "0" if v == 0 else f"+{v} pts"
+        o.append(f'<line x1="{left}" y1="{y:.1f}" x2="{right}" y2="{y:.1f}" stroke="{t["axis"] if v == 0 else t["grid"]}" stroke-width="1"/>'
+                 f'<text x="{left-10}" y="{y+4:.1f}" font-size="12" fill="{t["ink2"]}" text-anchor="end" style="font-variant-numeric: tabular-nums">{label}</text>')
     for p in curve:
         x = X(p["tokens"])
         o.append(f'<line x1="{x:.1f}" y1="{bottom}" x2="{x:.1f}" y2="{bottom+5}" stroke="{t["axis"]}" stroke-width="1"/>'
                  f'<text x="{x:.1f}" y="{bottom+21}" font-size="12" fill="{t["ink2"]}" text-anchor="middle" style="font-variant-numeric: tabular-nums">{fmt_tokens(p["tokens"])}</text>')
     o.append(f'<text x="{(left+right)/2:.0f}" y="{bottom+48}" font-size="12" fill="{t["ink2"]}" text-anchor="middle">Conversation history per question, tokens (log scale)</text>')
-    # series
-    for key, col in (("bm25", "muted"), ("bamboo", "accent")):
-        pts = [(X(p["tokens"]), Y(p[key])) for p in curve]
-        path = " ".join(f"{'M' if i == 0 else 'L'}{x:.1f},{y:.1f}" for i, (x, y) in enumerate(pts))
-        if key == "bamboo":
-            area = path + f" L{pts[-1][0]:.1f},{bottom} L{pts[0][0]:.1f},{bottom} Z"
-            o.append(f'<path d="{area}" fill="{t[col]}" fill-opacity="0.10" stroke="none"/>')
-        o.append(f'<path d="{path}" fill="none" stroke="{t[col]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>')
-        for x, y in pts:
-            o.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="{t[col]}" stroke="{t["surface"]}" stroke-width="2"/>')
-    # direct end labels (text ink), nudged apart only if they would overlap
-    last = curve[-1]
-    yb, ym = Y(last["bamboo"]), Y(last["bm25"])
-    if abs(yb - ym) < 16:
-        yb, ym = (yb - 8, ym + 8) if yb <= ym else (yb + 8, ym - 8)
-    ex = X(last["tokens"]) + 10
-    o.append(f'<text x="{ex:.1f}" y="{yb+4:.1f}" font-size="13" font-weight="600" fill="{t["ink"]}">{last["bamboo"]*100:.1f}%</text>')
-    o.append(f'<text x="{ex:.1f}" y="{ym+4:.1f}" font-size="13" fill="{t["ink2"]}">{last["bm25"]*100:.1f}%</text>')
+    pts = [(X(p["tokens"]), Y(v)) for p, v in zip(curve, leads)]
+    path = " ".join(f"{'M' if i == 0 else 'L'}{x:.1f},{y:.1f}" for i, (x, y) in enumerate(pts))
+    area = path + f" L{pts[-1][0]:.1f},{bottom} L{pts[0][0]:.1f},{bottom} Z"
+    o.append(f'<path d="{area}" fill="{t["accent"]}" fill-opacity="0.10" stroke="none"/>')
+    o.append(f'<path d="{path}" fill="none" stroke="{t["accent"]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>')
+    for x, y in pts:
+        o.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="{t["accent"]}" stroke="{t["surface"]}" stroke-width="2"/>')
+    # Direct label on the endpoint only (text ink, never the series color).
+    xb, yb = pts[-1]
+    o.append(f'<text x="{xb+10:.1f}" y="{yb+4:.1f}" font-size="13" font-weight="600" fill="{t["ink"]}">+{leads[-1]:.1f} pts</text>')
     o.append('</g></svg>')
     return "\n".join(o)
 
@@ -134,7 +126,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     for mode, t in THEMES.items():
         with open(os.path.join(out_dir, f"bench-length-{mode}.svg"), "w") as f:
-            f.write(length_chart(r["curve"], r["curve_source"], t))
+            f.write(lead_chart(r["curve"], r["curve_source"], t))
         with open(os.path.join(out_dir, f"bench-cards-{mode}.svg"), "w") as f:
             f.write(cards_svg(r["cards"], t))
     print(f"wrote 4 SVGs to {out_dir}")
