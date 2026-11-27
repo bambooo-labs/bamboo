@@ -29,10 +29,10 @@ This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longme
 
 **Answer accuracy:** an LLM answers each question from the retrieved memory, and an LLM grades the answer, using LongMemEval's own prompts.
 
-| | Accuracy |
+| Memory given to the model | Answer accuracy |
 |---|---|
-| **Bamboo** (top 10 sessions) | **84.6%** |
-| Perfect memory (only the true evidence) | 91.0% |
+| **Bamboo, top 10 sessions** | **84.6%** |
+| Perfect memory (true evidence) | 91.0% |
 
 For Bamboo, the model reads the **top 10 sessions** Bamboo retrieves. For **perfect memory**, the same model reads only the sessions that hold the answer: a memory that never misses and adds nothing irrelevant, so it is the best score any memory can reach. Both were measured on all 500 questions with DeepSeek-V4.1-Flash. Bamboo is **6.4 points below perfect memory**, with a margin of error of about ±3.2 points. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
 
