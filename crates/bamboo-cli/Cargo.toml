@@ -11,10 +11,10 @@ name = "bamboo"
 path = "src/main.rs"
 
 [dependencies]
-ogm-core.workspace = true
-ogm-storage.workspace = true
-ogm-engine.workspace = true
-ogm-gateway.workspace = true
+bamboo-core.workspace = true
+bamboo-storage.workspace = true
+bamboo-engine.workspace = true
+bamboo-gateway.workspace = true
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true

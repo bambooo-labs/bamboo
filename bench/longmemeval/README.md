@@ -152,7 +152,7 @@ mkdir -p data out
 curl -L -o data/longmemeval_s_cleaned.json \
   https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json
 python -m venv venv && venv/bin/pip install 'numpy<2' rank_bm25
-cargo build --release -p ogm-bench   # builds target/release/bamboo-bench
+cargo build --release -p bamboo-bench   # builds target/release/bamboo-bench
 ```
 
 ```bash
@@ -218,7 +218,7 @@ venv/bin/python qa/summarize_qa.py out/qa_deepseek/eval-results.jsonl data/longm
 | File | Purpose |
 |---|---|
 | `prepare.py` | Builds the per-question corpus exactly as LongMemEval's flat index does. Writes generic JSONL with a SHA-1 per text. |
-| `../../crates/ogm-bench` (`bamboo-bench`) | Loads each question into a fresh engine with Cypher `CREATE`, ranks with `memory.keyword`, `memory.vector` or `memory.recall`, and writes the rankings. |
+| `../../crates/bamboo-bench` (`bamboo-bench`) | Loads each question into a fresh engine with Cypher `CREATE`, ranks with `memory.keyword`, `memory.vector` or `memory.recall`, and writes the rankings. |
 | `score.py` | Scores the rankings with LongMemEval's `eval_utils.py`. Re-scoring the reference baseline's own rankings reproduces its metrics exactly (252 of 252 values). |
 | `baseline_bm25.py` | LongMemEval's `flat-bm25`, reproduced without its torch and multi-GPU harness. |
 | `embed_openai.py` | Embedding cache builder (de-duplicates texts, resumable, standard library only). |

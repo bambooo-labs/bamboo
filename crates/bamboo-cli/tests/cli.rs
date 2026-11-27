@@ -32,7 +32,7 @@ grpc_listen = "127.0.0.1:0"
 "#,
         dir.join("data").display()
     );
-    let p = dir.join("ogm.toml");
+    let p = dir.join("bamboo.toml");
     std::fs::write(&p, cfg).unwrap();
     p
 }

@@ -17,15 +17,15 @@ Technical reference for Bamboo (the `bamboo` binary): how it works, the HTTP API
 
 ```text
 crates/
-  ogm-core      UUIDv7 ObjectId, records, key encoders/decoders for all 13 prefixes, config, errors (no I/O)
-  ogm-index     tokenizer, BM25, 772-byte int8 vectors + AVX2/NEON kernels, RRF ranking (no I/O)
-  ogm-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
-  ogm-cypher    hand-written openCypher lexer, parser and planner with guardrails
-  ogm-engine    partition writer, readers, graph transactions, executor, memory.* procedures
-  ogm-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out
+  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 13 prefixes, config, errors (no I/O)
+  bamboo-index     tokenizer, BM25, 772-byte int8 vectors + AVX2/NEON kernels, RRF ranking (no I/O)
+  bamboo-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
+  bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
+  bamboo-engine    partition writer, readers, graph transactions, executor, memory.* procedures
+  bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out
   bamboo-cli    the `bamboo` binary
-  ogm-bench     `bamboo-bench`, the retrieval benchmark harness (LongMemEval); not shipped
-proto/ogm/v1/gateway.proto   gRPC service definition
+  bamboo-bench     `bamboo-bench`, the retrieval benchmark harness (LongMemEval); not shipped
+proto/bamboo/v1/gateway.proto   gRPC service definition
 config/                      local-dev.toml (laptop) and cloudflare-r2.toml (cloud)
 ```
 
@@ -84,7 +84,7 @@ Send `Authorization: Bearer <token>` with each request. Tokens are configured in
 
 Successful responses look like `{columns, rows, partitions: [{partition, seq}], stats, deduplicated, writes}`. Errors look like `{error: {code, message, retryable}}` and use a matching HTTP status. For example, `SYNTAX` returns 400, `FORBIDDEN` 403, `OUTCOME_UNKNOWN` 503 and `TIMEOUT` 504. Pass the `seq` you received as `min_seq` on a later read to make sure that read sees your write.
 
-The gRPC service `ogm.v1.Ogm` (`ExecuteCypher`, which streams results, and `Health`) offers the same operations. See [`proto/ogm/v1/gateway.proto`](../proto/ogm/v1/gateway.proto).
+The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
 
 ## openCypher support
 
@@ -197,29 +197,29 @@ cargo deny check
 
 `cargo deny check` enforces the license policy (no GPL or AGPL) and bans C/C++ storage engines. Every `.rs` file starts with `// SPDX-License-Identifier: Elastic-2.0`, and library code may not use `.unwrap()`, `todo!()` or `unimplemented!()`.
 
-Each phase has its own integration tests: `crates/ogm-storage/tests/gate2.rs`, `crates/ogm-engine/tests/gate{3,4,5}.rs`, `crates/ogm-gateway/tests/gate6.rs` and `crates/bamboo-cli/tests/cli.rs`.
+Each phase has its own integration tests: `crates/bamboo-storage/tests/gate2.rs`, `crates/bamboo-engine/tests/gate{3,4,5}.rs`, `crates/bamboo-gateway/tests/gate6.rs` and `crates/bamboo-cli/tests/cli.rs`.
 
 Beyond the gates:
 
-* `crates/ogm-cypher/tests/robustness.rs`: fuzzing and stack-depth limits for the lexer, parser and planner.
-* `crates/ogm-engine/tests/{expressions,queries,helpers}.rs`: Cypher semantics (null handling, NaN, overflow, every operator and function), aggregates and ordering, and the engine helpers.
-* `crates/ogm-gateway/tests/units.rs`: the HTTP/gRPC transport layer, tested against a mock service.
+* `crates/bamboo-cypher/tests/robustness.rs`: fuzzing and stack-depth limits for the lexer, parser and planner.
+* `crates/bamboo-engine/tests/{expressions,queries,helpers}.rs`: Cypher semantics (null handling, NaN, overflow, every operator and function), aggregates and ordering, and the engine helpers.
+* `crates/bamboo-gateway/tests/units.rs`: the HTTP/gRPC transport layer, tested against a mock service.
 
 ### Coverage
 
-Line coverage is **90.2%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+Line coverage is **90.1%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
 
 | Crate | Line coverage |
 |---|---|
-| `ogm-core` | 95.8% |
-| `ogm-index` | 97.6% |
-| `ogm-storage` | 88.3% |
-| `ogm-cypher` | 92.3% |
-| `ogm-engine` | 88.7% |
-| `ogm-gateway` | 94.8% |
+| `bamboo-core` | 95.6% |
+| `bamboo-index` | 97.6% |
+| `bamboo-storage` | 88.3% |
+| `bamboo-cypher` | 92.3% |
+| `bamboo-engine` | 88.6% |
+| `bamboo-gateway` | 94.5% |
 | `bamboo-cli` | 53.5% |
-| `ogm-bench` | 95.0% |
-| **Total** | **90.2%** |
+| `bamboo-bench` | 95.0% |
+| **Total** | **90.1%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 

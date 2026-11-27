@@ -1,4 +1,4 @@
-# cargo-deny policy for ogm (Elastic-2.0).
+# cargo-deny policy for bamboo (Elastic-2.0).
 # Run: cargo deny check
 
 [graph]

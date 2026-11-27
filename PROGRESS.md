@@ -6,8 +6,8 @@ and `cargo fmt --check` are green.
 
 ## Workspace scaffolding — ✅
 
-* 7-crate workspace (`ogm-core`, `ogm-storage`, `ogm-index`, `ogm-cypher`,
-  `ogm-engine`, `ogm-gateway`, `bamboo-cli` (originally `ogm-cli`)), `resolver = "2"`, edition 2021.
+* 7-crate workspace (`bamboo-core`, `bamboo-storage`, `bamboo-index`, `bamboo-cypher`,
+  `bamboo-engine`, `bamboo-gateway`, `bamboo-cli`), `resolver = "2"`, edition 2021.
 * `LICENSE` is the verbatim Elastic License 2.0 text; every `.rs` file starts
   with `// SPDX-License-Identifier: Elastic-2.0`.
 * `deny.toml` allows only permissive licenses (copyleft fails by omission) and
@@ -16,7 +16,7 @@ and `cargo fmt --check` are green.
 
 ## Gate 1 — Core types, key codecs, SIMD vector math — ✅
 
-**`ogm-core`**
+**`bamboo-core`**
 * `id.rs` — `ObjectId` (UUIDv7 only; rejects `fact_`/`entity_`/`episode_`/`edge_`
   prefixes, non-v7 and non-canonical encodings) and the separate
   `IdempotencyKey` newtype.
@@ -28,10 +28,10 @@ and `cargo fmt --check` are green.
   `SortableValue` (`PI/`), prefix builders, `render_key` for debug dumps.
   Variable-content segments are parsed from fixed-width UUID anchors, never by
   splitting on `/`.
-* `config.rs` — TOML `OgmConfig` (`[storage]`, `[cache.foyer]`, `[engine]`,
+* `config.rs` — TOML `BambooConfig` (`[storage]`, `[cache.foyer]`, `[engine]`,
   `[gateway]`) with validation.
 
-**`ogm-index`**
+**`bamboo-index`**
 * `tokenizer.rs` — Unicode lowercase tokenizer keeping inner `_ - .`,
   Lucene English stopwords.
 * `bm25.rs` — Okapi BM25 (`k1=1.2`, `b=0.75`), `DocTerms`, `diff()` producing
@@ -52,13 +52,13 @@ and `cargo fmt --check` are green.
 
 | Crate | Tests |
 |---|---|
-| ogm-core | 24 |
-| ogm-index | 17 |
+| bamboo-core | 24 |
+| bamboo-index | 17 |
 | **Total** | **41** |
 
 ## Gate 2 — Storage adapter, foyer cache, lease fencing — ✅
 
-**`ogm-storage`**
+**`bamboo-storage`**
 * `backend.rs` — `memory://` → `InMemory`; `file:///abs` → `LocalFileSystem`
   wrapped in `LocalConditionalStore`; `s3://bucket/prefix` → `AmazonS3` with
   `S3ConditionalPut::ETagMatch`, custom endpoint (R2), region, path-style
@@ -66,14 +66,14 @@ and `cargo fmt --check` are green.
   `slatedb::object_store`.
 * `LocalConditionalStore` — object_store's `LocalFileSystem` returns
   `NotImplemented` for `PutMode::Update`; the wrapper implements If-Match via an
-  OS advisory lock (`<root>/.ogm-locks/cas.lock`, cross-process) + ETag compare +
+  OS advisory lock (`<root>/.bamboo-locks/cas.lock`, cross-process) + ETag compare +
   atomic replace. A test documents that the raw `LocalFileSystem` fails the
   `put-if-match` conformance check.
 * `cache.rs` — `nvme_capacity == 0` → memory-only `FoyerCache`;
   otherwise `FoyerHybridCache` (L1 RAM + L2 `FsDevice`, configurable
   `WriteOnEviction` / `WriteOnInsertion`).
 * `db.rs` — writer/reader/compactor/GC wrappers over unmodified SlateDB;
-  `map_slate_err` surfaces `CloseReason::Fenced` as `OgmError::Fenced`.
+  `map_slate_err` surfaces `CloseReason::Fenced` as `BambooError::Fenced`.
 * `lease.rs` — `_catalog/leases/{partition}.json`: create via
   `If-None-Match: *`, takeover of expired leases via `If-Match` with
   `epoch + 1`, renew/release, `LeaseKeeper` background renewal with `check()`
@@ -99,14 +99,14 @@ and `cargo fmt --check` are green.
 
 | Crate | Tests |
 |---|---|
-| ogm-core | 24 |
-| ogm-index | 17 |
-| ogm-storage | 17 |
+| bamboo-core | 24 |
+| bamboo-index | 17 |
+| bamboo-storage | 17 |
 | **Total** | **58** |
 
 ## Gate 3 — Fenced writer, TX dedup, invalidate, reader, compactor — ✅
 
-**`ogm-engine`**
+**`bamboo-engine`**
 * `kv.rs` — `KvRead` over `Db`, `DbSnapshot`, `DbReader` (and `Arc<T>`),
   `ScanBudget` / `Budgeted` for `max_scanned_keys`, `MemKv`.
 * `graph.rs` — graph reads (`get_vertex`, `hops` with 17-byte headers,
@@ -159,15 +159,15 @@ and `cargo fmt --check` are green.
 
 | Crate | Tests |
 |---|---|
-| ogm-core | 24 |
-| ogm-index | 17 |
-| ogm-storage | 17 |
-| ogm-engine | 5 |
+| bamboo-core | 24 |
+| bamboo-index | 17 |
+| bamboo-storage | 17 |
+| bamboo-engine | 5 |
 | **Total** | **63** |
 
 ## Gate 4 — Hybrid recall procedure — ✅
 
-**`ogm-engine/src/recall.rs`**
+**`bamboo-engine/src/recall.rs`**
 * `recall(kv, scope, text, vec?, dims, opts, budget)` over one pinned read
   view (`DbSnapshot` on the writer, `DbReader` on readers):
   1. BM25 (`FT$/` doc-freq, `FT/` postings capped at `max_postings_per_term`,
@@ -207,15 +207,15 @@ private fact of another principal:
 
 | Crate | Tests |
 |---|---|
-| ogm-core | 24 |
-| ogm-index | 17 |
-| ogm-storage | 17 |
-| ogm-engine | 11 |
+| bamboo-core | 24 |
+| bamboo-index | 17 |
+| bamboo-storage | 17 |
+| bamboo-engine | 11 |
 | **Total** | **69** |
 
 ## Gate 5 — openCypher parser, planner, executor, guardrails — ✅
 
-**`ogm-cypher`** (no I/O)
+**`bamboo-cypher`** (no I/O)
 * `lexer.rs` — identifiers, backtick names, ints/floats, `'…'`/`"…"` strings
   with escapes, `$params`, comments, positions (line/column) on every token.
 * `ast.rs` / `parser.rs` — hand-written recursive descent: `MATCH`,
@@ -240,7 +240,7 @@ private fact of another principal:
   `id`; `LiteralPolicy` (string and list literals) when `require_params`;
   `max_hops` cap on variable-length patterns; variable scoping checks.
 
-**`ogm-engine`**
+**`bamboo-engine`**
 * `executor.rs` — pipeline executor over materialised rows; mandatory guard
   checks inside `NodeScan`/`Expand` (scope + temporal, edges filtered on the
   17-byte hop header); relationship uniqueness per `MATCH`; three-valued
@@ -260,7 +260,7 @@ private fact of another principal:
   scope) since supersession is non-destructive.
 
 **Exit criteria evidence**
-* `ogm-cypher` unit tests (15): lexing, positions, clause/pattern/precedence
+* `bamboo-cypher` unit tests (15): lexing, positions, clause/pattern/precedence
   parsing, admin commands, guard on every scan/expand in `explain()`,
   index-seek choice, id guardrails, literal policy, hop caps, scoping errors.
 * `tests/gate5.rs` (15): TCK-style scenarios (create/match/where/return,
@@ -279,21 +279,21 @@ private fact of another principal:
 
 | Crate | Tests |
 |---|---|
-| ogm-core | 24 |
-| ogm-index | 17 |
-| ogm-storage | 17 |
-| ogm-cypher | 15 |
-| ogm-engine | 26 |
+| bamboo-core | 24 |
+| bamboo-index | 17 |
+| bamboo-storage | 17 |
+| bamboo-cypher | 15 |
+| bamboo-engine | 26 |
 | **Total** | **99** |
 
 ## Gate 6 — Stateless gateway, CLI roles, fault injection — ✅
 
-**`proto/ogm/v1/gateway.proto`** — `ogm.v1.Ogm` with server-streaming
+**`proto/bamboo/v1/gateway.proto`** — `bamboo.v1.Bamboo` with server-streaming
 `ExecuteCypher` (columns → JSON row chunks of 256 → summary with per-partition
 seqs, dedup flag, stats) and `Health`. Compiled by `protox` (pure Rust) +
 `tonic-build`; no system `protoc` needed.
 
-**`ogm-gateway`**
+**`bamboo-gateway`**
 * `auth.rs` — `[[gateway.tokens]]` bearer tokens → `ScopeSet` + partition
   allowlist, constant-time compare, optional anonymous local-dev principal
   (`allow_anonymous`, `anonymous_admin`). mTLS principals are deferred to
@@ -306,14 +306,14 @@ seqs, dedup flag, stats) and `Health`. Compiled by `protox` (pure Rust) +
   over authorized partitions and merges (ordered by `score` when present);
   writes must target exactly one partition. Gateway → engine calls carry the
   asserted principal plus the shared `engine_token`; error codes travel in
-  `x-ogm-code` metadata so `OgmError` classes survive the hop.
+  `x-bamboo-code` metadata so `BambooError` classes survive the hop.
 * `grpc.rs` — one tonic service for both SDK-facing (user tokens) and
   engine-facing (engine token + asserted principal) endpoints.
 * `http.rs` — axum `POST /v1/cypher` (JSON body, `Idempotency-Key` header),
   `GET /v1/health`, `GET /v1/metrics` (Prometheus text); HTTP/1.1 and h2c;
   stable error JSON `{code, message, retryable}` with HTTP status mapping.
 
-**`bamboo` CLI** (binary renamed from `ogm`) — `serve` (gateway + writers + snapshot reads + embedded
+**`bamboo` CLI** — `serve` (gateway + writers + snapshot reads + embedded
 compactor in one process), `gateway`, `writer` (advertises its gRPC endpoint in
 the lease), `reader`, `compactor` (standalone compactor + GC loop),
 `conformance [--json]`, `inspect --prefix` (decoded keys/values via a read-only
@@ -321,7 +321,7 @@ the lease), `reader`, `compactor` (standalone compactor + GC loop),
 down gracefully (flush, close, release the lease).
 
 **Exit criteria evidence**
-* `ogm-gateway/tests/gate6.rs` (7):
+* `bamboo-gateway/tests/gate6.rs` (7):
   * `fault_kill_writer_mid_transaction` — writer A (own runtime) commits one
     request, opens a second transaction, then its process is killed; while A's
     lease is live the gateway returns a retryable error; writer B takes over at
@@ -351,25 +351,25 @@ down gracefully (flush, close, release the lease).
 
 | Crate | Tests |
 |---|---|
-| ogm-core | 24 |
-| ogm-index | 17 |
-| ogm-storage | 17 |
-| ogm-cypher | 15 |
-| ogm-engine | 26 |
-| ogm-gateway | 13 |
+| bamboo-core | 24 |
+| bamboo-index | 17 |
+| bamboo-storage | 17 |
+| bamboo-cypher | 15 |
+| bamboo-engine | 26 |
+| bamboo-gateway | 13 |
 | bamboo-cli | 3 |
 | **Total** | **115** |
 
 ## Test hardening — ✅
 
-A coverage review found that `ogm-engine` (~5,400 lines) had no unit tests,
+A coverage review found that `bamboo-engine` (~5,400 lines) had no unit tests,
 that many advertised operators and functions (`XOR`, `IS NOT NULL`,
 `CONTAINS`, `toLower`, `toString`, `toInteger`, `trim`, `round`, …) were never
 exercised, and that the parser had no fuzzing. Writing those tests exposed the
 bugs below, which are fixed with regression tests.
 
 **Bugs fixed**
-* **Stack-overflow crash (DoS)** — `ogm-cypher` only limited parenthesised
+* **Stack-overflow crash (DoS)** — `bamboo-cypher` only limited parenthesised
   nesting. A request of ~10 KB of unary minus signs (`RETURN ------…x`), or a
   flat chain such as `RETURN 1+1+…+1`, `a AND b AND …`, `n.a.a.a…` or
   `x[0][0]…`, overflowed the stack (in the parser, or later when the tree was
@@ -391,7 +391,7 @@ bugs below, which are fixed with regression tests.
 * **Error round-trip over gRPC** — errors forwarded engine → gateway gained a
   second `Display` prefix per hop (`invalid object id: invalid object id: …`),
   syntax errors lost their position and timeouts their duration.
-  `OgmError::detail()` now travels with the code and `from_code` rebuilds the
+  `BambooError::detail()` now travels with the code and `from_code` rebuilds the
   identical error.
 * **Duplicate partitions** (`["p", "p"]`, or the same name in `partition` and
   `partitions`) fanned out twice, returning every row twice, and made a
@@ -406,13 +406,13 @@ bugs below, which are fixed with regression tests.
   non-negative; a non-finite weight turned every score into NaN.
 
 **New tests**
-* `ogm-cypher/tests/robustness.rs` — every degenerate chain shape on a
+* `bamboo-cypher/tests/robustness.rs` — every degenerate chain shape on a
   tokio-worker-sized (2 MiB) stack, the exact depth limit per construct,
   realistic wide queries (200-term filters, 10,000-element `IN` lists),
   lexer edge cases, and proptest fuzzing (arbitrary Unicode and Cypher token
   soup through lexer, parser and planner: never panics, errors are always
   `SYNTAX`, parsing is deterministic).
-* `ogm-engine/tests/expressions.rs` — all 27 `AND`/`OR`/`XOR` truth-table
+* `bamboo-engine/tests/expressions.rs` — all 27 `AND`/`OR`/`XOR` truth-table
   combinations, null propagation through every operator, equality/ordering
   across types, NaN and infinities, integer overflow and division by zero,
   indexing, `CASE` (including lazy branches), every scalar function, value
@@ -420,39 +420,39 @@ bugs below, which are fixed with regression tests.
   against a 128-bit reference, that `order_cmp` is a total order, that equal
   values share a grouping key, and that integer arithmetic matches checked
   `i64` arithmetic.
-* `ogm-engine/tests/queries.rs` — aggregates (`count`, `sum` overflow,
+* `bamboo-engine/tests/queries.rs` — aggregates (`count`, `sum` overflow,
   `avg`, `min`/`max` over mixed types, `collect`, `DISTINCT`), grouping,
   `ORDER BY` with nulls and mixed types, `SKIP`/`LIMIT` validation, `UNWIND`
   and `WITH … WHERE` through the real engine.
-* `ogm-engine/tests/helpers.rs` — read/write classification (routing),
+* `bamboo-engine/tests/helpers.rs` — read/write classification (routing),
   `memory.recall` option parsing and limits, token estimation, recall hit
   rendering, and the system-property guards (`id`, `created_at`, visibility,
   confidence, validity bounds, embeddings).
-* `ogm-gateway/tests/units.rs` — HTTP handler against a recording mock
+* `bamboo-gateway/tests/units.rs` — HTTP handler against a recording mock
   service (field plumbing, header/body precedence, malformed bodies, auth
   before dispatch, error bodies for every error, metrics, routing, body cap),
   HTTP and gRPC status for every error, lossless gRPC error round-trip, wire
   helpers, metrics under concurrency, bearer parsing and token scopes.
-* Unit tests for `OgmError` (unique codes, retryability, round-trip), config
+* Unit tests for `BambooError` (unique codes, retryability, round-trip), config
   (shipped profiles, defaults, every validation branch, unknown fields),
   router partition resolution, gRPC engine-token authentication, and
   `bamboo inspect` decoding (including corrupt entries).
 
 | Crate | Tests |
 |---|---|
-| ogm-core | 46 |
-| ogm-index | 17 |
-| ogm-storage | 17 |
-| ogm-cypher | 32 |
-| ogm-engine | 120 |
-| ogm-gateway | 46 |
+| bamboo-core | 46 |
+| bamboo-index | 17 |
+| bamboo-storage | 17 |
+| bamboo-cypher | 32 |
+| bamboo-engine | 120 |
+| bamboo-gateway | 46 |
 | bamboo-cli | 7 |
 | **Total** | **285** |
 
 ## LongMemEval retrieval benchmark — ✅ (keyword); vectors pending
 
-`crates/ogm-bench` (`bamboo-bench`) and `bench/longmemeval/` run LongMemEval's retrieval
-evaluation against ogm, scored with LongMemEval's own `eval_utils.py` (the
+`crates/bamboo-bench` (`bamboo-bench`) and `bench/longmemeval/` run LongMemEval's retrieval
+evaluation against bamboo, scored with LongMemEval's own `eval_utils.py` (the
 scorer reproduces the reference baseline's metrics exactly). On
 `LongMemEval_S`, `memory.keyword` reaches session Recall_all@5 82.3% /
 NDCG@5 85.6% (reference BM25: 74.2% / 77.1%), on par with a properly

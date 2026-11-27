@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Elastic-2.0
+//! `bamboo-engine`: Partition Writer, Stateless Reader, graph transactions and
+//! memory procedures.
+//!
+//! * [`engine`]     — parse → plan → route → execute facade
+//! * [`executor`]   — Cypher operators and expression evaluation
+//! * [`value`]      — runtime values
+//! * [`kv`]         — `KvRead` over SlateDB handles + scan budgets
+//! * [`graph`]      — graph reads and `GraphTx` (atomic index maintenance)
+//! * [`writer`]     — fenced single writer with `TX/` idempotency
+//! * [`reader`]     — stateless `DbReader` with `min_seq` barrier
+//! * [`compactor`]  — standalone compactor/GC role
+//! * [`procedures`] — `memory.invalidate`
+//! * [`recall`]     — `memory.recall`, `memory.keyword`, `memory.vector`
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::todo,
+    clippy::unimplemented
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod compactor;
+pub mod engine;
+pub mod executor;
+pub mod graph;
+pub mod kv;
+pub mod procedures;
+pub mod reader;
+pub mod recall;
+pub mod value;
+pub mod writer;
+
+pub use engine::{classify, Engine, QueryRequest, QueryResponse};

@@ -1,4 +1,4 @@
-# Graph Memory (`ogm`) — Phase 1 Specification
+# Bamboo — Phase 1 Specification
 
 | Attribute | Specification |
 |---|---|
@@ -33,7 +33,7 @@
 
 ## 2. Workspace
 
-Crate DAG: `ogm-core → ogm-storage → ogm-index → ogm-cypher → ogm-engine → ogm-gateway → bamboo-cli`.
+Crate DAG: `bamboo-core → bamboo-storage → bamboo-index → bamboo-cypher → bamboo-engine → bamboo-gateway → bamboo-cli`.
 
 `object_store` is always imported through `slatedb::object_store` so the whole
 workspace compiles against one `object_store` version.

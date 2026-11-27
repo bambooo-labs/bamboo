@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Elastic-2.0
 //! Human-readable decoding of SlateDB keys/values for `bamboo inspect`.
 
-use ogm_core::keys::{render_key, Key};
-use ogm_core::model::{
+use bamboo_core::keys::{render_key, Key};
+use bamboo_core::model::{
     decode_doc_freq, decode_record, EdgeHopHeader, EdgeRecord, FtPosting, FtsStats, PartitionMeta,
     SchemaEntry, TxOutcomeRecord, VertexRecord,
 };
@@ -50,8 +50,8 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ogm_core::model::{encode_doc_freq, encode_record, Value, Visibility};
-    use ogm_core::{IdempotencyKey, ObjectId};
+    use bamboo_core::model::{encode_doc_freq, encode_record, Value, Visibility};
+    use bamboo_core::{IdempotencyKey, ObjectId};
     use std::collections::BTreeMap;
 
     fn key(k: Key) -> Vec<u8> {

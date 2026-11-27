@@ -6,7 +6,7 @@
 # Credentials come from the standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env vars.
 
 [storage]
-url             = "s3://ogm-memory/prod"
+url             = "s3://bamboo-memory/prod"
 endpoint        = "https://<ACCOUNT_ID>.r2.cloudflarestorage.com" # Empty "" for AWS S3
 region          = "auto"                                          # e.g. "us-east-1" for AWS S3
 path_style      = false
@@ -14,7 +14,7 @@ conditional_put = "etag"
 
 [cache.foyer]
 memory_capacity_mb = 2048                     # 2 GiB L1 RAM hot cache
-nvme_path          = "/var/cache/ogm-foyer"   # Ephemeral local NVMe SSD directory
+nvme_path          = "/var/cache/bamboo-foyer"   # Ephemeral local NVMe SSD directory
 nvme_capacity_gb   = 50                       # 50 GiB L2 warm SST cache
 admission_policy   = "write_on_eviction"      # Use "write_on_insertion" in R2 cache benchmarks
 

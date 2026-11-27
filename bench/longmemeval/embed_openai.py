@@ -14,7 +14,7 @@ reads. Standard library only.
 * --fake writes deterministic hashed bag-of-words vectors without any network
   access. They only exercise the pipeline; do not report them as results.
 
-Cache layout: b"OGMEMB1\\0", u32 dims, u64 count, then count x
+Cache layout: b"BAMBEMB1", u32 dims, u64 count, then count x
 (20-byte SHA-1, dims x f32), little-endian.
 """
 
@@ -30,7 +30,7 @@ import time
 import urllib.error
 import urllib.request
 
-MAGIC = b"OGMEMB1\0"
+MAGIC = b"BAMBEMB1"
 API = "https://api.openai.com/v1/embeddings"
 # The model accepts 8,191 tokens per input. Without a tokenizer, cap by
 # characters and halve on a context-length error.

@@ -12,18 +12,18 @@
 mod inspect;
 
 use anyhow::{bail, Context, Result};
+use bamboo_core::config::BambooConfig;
+use bamboo_engine::writer::WriterIdentity;
+use bamboo_engine::Engine;
+use bamboo_gateway::auth::Authenticator;
+use bamboo_gateway::grpc::{bind, serve_grpc, GrpcAuth, GrpcService};
+use bamboo_gateway::http::{serve_http, AppState};
+use bamboo_gateway::metrics::Metrics;
+use bamboo_gateway::router::Router;
+use bamboo_gateway::service::EngineService;
+use bamboo_storage::backend::{build_object_store, StorageBackend};
+use bamboo_storage::cache::{build_db_cache, BuiltCache};
 use clap::{Parser, Subcommand};
-use ogm_core::config::OgmConfig;
-use ogm_engine::writer::WriterIdentity;
-use ogm_engine::Engine;
-use ogm_gateway::auth::Authenticator;
-use ogm_gateway::grpc::{bind, serve_grpc, GrpcAuth, GrpcService};
-use ogm_gateway::http::{serve_http, AppState};
-use ogm_gateway::metrics::Metrics;
-use ogm_gateway::router::Router;
-use ogm_gateway::service::EngineService;
-use ogm_storage::backend::{build_object_store, StorageBackend};
-use ogm_storage::cache::{build_db_cache, BuiltCache};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -101,21 +101,21 @@ enum Cmd {
     },
 }
 
-fn load(config: &PathBuf) -> Result<OgmConfig> {
-    OgmConfig::load(config).with_context(|| format!("loading {}", config.display()))
+fn load(config: &PathBuf) -> Result<BambooConfig> {
+    BambooConfig::load(config).with_context(|| format!("loading {}", config.display()))
 }
 
-fn storage(cfg: &OgmConfig) -> Result<StorageBackend> {
+fn storage(cfg: &BambooConfig) -> Result<StorageBackend> {
     Ok(build_object_store(&cfg.storage)?)
 }
 
-async fn cache(cfg: &OgmConfig) -> Result<BuiltCache> {
+async fn cache(cfg: &BambooConfig) -> Result<BuiltCache> {
     let c = build_db_cache(&cfg.cache.foyer).await?;
     tracing::info!(tiers = ?c.tiers, "foyer cache ready");
     Ok(c)
 }
 
-fn partitions_or_all(cfg: &OgmConfig, p: &[String]) -> Result<Vec<String>> {
+fn partitions_or_all(cfg: &BambooConfig, p: &[String]) -> Result<Vec<String>> {
     if p.is_empty() {
         return Ok(cfg.engine.partitions.clone());
     }
@@ -175,8 +175,8 @@ fn identity(endpoint: String) -> WriterIdentity {
 }
 
 async fn run_front_ends(
-    cfg: &OgmConfig,
-    svc: Arc<dyn ogm_gateway::QueryService>,
+    cfg: &BambooConfig,
+    svc: Arc<dyn bamboo_gateway::QueryService>,
     role: &str,
     started: Instant,
     rx: watch::Receiver<bool>,
@@ -270,7 +270,7 @@ async fn run(cli: Cli) -> Result<()> {
             } else {
                 cfg.gateway.advertise_endpoint.clone()
             };
-            ogm_storage::lease::ensure_catalog(&backend.store, &cfg.engine.partitions).await?;
+            bamboo_storage::lease::ensure_catalog(&backend.store, &cfg.engine.partitions).await?;
             let engine = Arc::new(
                 Engine::open_writers(
                     backend.store.clone(),
@@ -325,7 +325,7 @@ async fn run(cli: Cli) -> Result<()> {
                 let store = backend.store.clone();
                 let rx = rx.clone();
                 tasks.push(tokio::spawn(async move {
-                    ogm_engine::compactor::run_compactor_until(
+                    bamboo_engine::compactor::run_compactor_until(
                         store,
                         &p,
                         Duration::from_secs(gc_interval_secs.max(1)),
@@ -346,7 +346,7 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Conformance { config, json } => {
             let cfg = load(&config)?;
             let backend = storage(&cfg)?;
-            let report = ogm_storage::conformance::run_conformance(backend.store.clone()).await;
+            let report = bamboo_storage::conformance::run_conformance(backend.store.clone()).await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -374,10 +374,10 @@ async fn run(cli: Cli) -> Result<()> {
                     .cloned()
                     .context("no partitions configured")?,
             };
-            let opts = ogm_storage::db::DbOptions::default();
+            let opts = bamboo_storage::db::DbOptions::default();
             let reader =
-                ogm_storage::db::open_reader(backend.store.clone(), &p, &opts, None).await?;
-            let kv: &dyn ogm_engine::kv::KvRead = &reader;
+                bamboo_storage::db::open_reader(backend.store.clone(), &p, &opts, None).await?;
+            let kv: &dyn bamboo_engine::kv::KvRead = &reader;
             let entries = kv.scan_prefix(prefix.as_bytes(), limit).await?;
             for (k, v) in &entries {
                 println!("{}", inspect::describe(k, v));
@@ -394,7 +394,7 @@ async fn run(cli: Cli) -> Result<()> {
 }
 
 async fn serve_engine(
-    cfg: &OgmConfig,
+    cfg: &BambooConfig,
     engine: Arc<Engine>,
     role: &str,
     listener: tokio::net::TcpListener,
@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn partitions_default_to_all_configured_and_must_exist() {
-        let mut cfg = OgmConfig::in_memory();
+        let mut cfg = BambooConfig::in_memory();
         cfg.engine.partitions = vec!["p1".into(), "p2".into()];
         assert_eq!(partitions_or_all(&cfg, &[]).unwrap(), vec!["p1", "p2"]);
         assert_eq!(partitions_or_all(&cfg, &["p2".into()]).unwrap(), vec!["p2"]);
