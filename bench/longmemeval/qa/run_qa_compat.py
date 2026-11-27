@@ -158,7 +158,7 @@ def main():
             fp = getattr(r, "system_fingerprint", None) or "none"
             meta["served"].setdefault(f"{role}:{r.model}", {})
             meta["served"][f"{role}:{r.model}"][fp] = meta["served"][f"{role}:{r.model}"].get(fp, 0) + 1
-        return (r.choices[0].message.content or "").strip()
+        return (r.choices[0].message.content or "").strip(), r.choices[0].finish_reason
 
     gen_len = 800  # LongMemEval's Chain-of-Note answer budget
     max_retrieval = args.max_context - gen_len - 1000
@@ -171,13 +171,17 @@ def main():
                                         tokenizer=enc, tokenizer_backend="openai",
                                         max_retrieval_length=max_retrieval,
                                         merge_key_expansion_into_value="none")
-            hyp = chat(args.model, prompt, args.reader_max_tokens, "reader")
+            hyp, finish = chat(args.model, prompt, args.reader_max_tokens, "reader")
+            if finish == "length":
+                # The budget ran out (for reasoning models, often before any
+                # answer text): raise --reader-max-tokens.
+                print(f"warning: {qid} hit --reader-max-tokens ({args.reader_max_tokens})", flush=True)
             with lock, open(hyp_file, "a") as f:
-                f.write(json.dumps({"question_id": qid, "hypothesis": hyp}) + "\n")
+                f.write(json.dumps({"question_id": qid, "hypothesis": hyp, "finish_reason": finish}) + "\n")
         if qid not in done_e:
             jp = evq.get_anscheck_prompt(entry["question_type"], entry["question"], entry["answer"],
                                          hyp, abstention="_abs" in qid)
-            verdict = chat(judge_model, jp, args.judge_max_tokens, "judge")
+            verdict, _ = chat(judge_model, jp, args.judge_max_tokens, "judge")
             row = {"question_id": qid, "hypothesis": hyp,
                    "autoeval_label": {"model": judge_model, "label": "yes" in verdict.lower()}}
             with lock, open(eval_file, "a") as f:
