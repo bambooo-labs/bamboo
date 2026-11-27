@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="790" height="430" viewBox="0 0 790 430" role="img" aria-label="Recall at 5 versus conversation length. 7K: Bamboo 99.3%, BM25 99.3%; 15K: Bamboo 97.6%, BM25 96.4%; 31K: Bamboo 87.8%, BM25 84.2%; 63K: Bamboo 85.4%, BM25 78.8%; 127K: Bamboo 80.9%, BM25 72.8%; 255K: Bamboo 78.3%, BM25 69.5%; 511K: Bamboo 75.9%, BM25 64.4%; 1M: Bamboo 70.9%, BM25 57.8%">
+<rect x="0.5" y="0.5" width="789" height="429" rx="12" fill="#191919" stroke="rgba(255,255,255,0.10)"/>
+<g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
+<text x="32" y="44" font-size="20" font-weight="600" fill="#efefef">Bamboo's lead over BM25 grows with conversation length</text>
+<text x="32" y="68" font-size="13" fill="#9c9c9c">Share of questions with all evidence in the top 5 (Recall@5) · LongMemEval_M histories</text>
+<line x1="32" y1="94" x2="50" y2="94" stroke="#338ced" stroke-width="2" stroke-linecap="round"/><circle cx="41" cy="94" r="4" fill="#338ced" stroke="#191919" stroke-width="2"/><text x="58" y="98.5" font-size="13" fill="#9c9c9c">Bamboo</text>
+<line x1="134" y1="94" x2="152" y2="94" stroke="#6e6e6e" stroke-width="2" stroke-linecap="round"/><circle cx="143" cy="94" r="4" fill="#6e6e6e" stroke="#191919" stroke-width="2"/><text x="160" y="98.5" font-size="13" fill="#9c9c9c">LongMemEval BM25 baseline</text>
+<line x1="64" y1="360.0" x2="660" y2="360.0" stroke="#474747" stroke-width="1"/><text x="54" y="364.0" font-size="12" fill="#9c9c9c" text-anchor="end" style="font-variant-numeric: tabular-nums">50%</text>
+<line x1="64" y1="313.6" x2="660" y2="313.6" stroke="#303030" stroke-width="1"/><text x="54" y="317.6" font-size="12" fill="#9c9c9c" text-anchor="end" style="font-variant-numeric: tabular-nums">60%</text>
+<line x1="64" y1="267.2" x2="660" y2="267.2" stroke="#303030" stroke-width="1"/><text x="54" y="271.2" font-size="12" fill="#9c9c9c" text-anchor="end" style="font-variant-numeric: tabular-nums">70%</text>
+<line x1="64" y1="220.8" x2="660" y2="220.8" stroke="#303030" stroke-width="1"/><text x="54" y="224.8" font-size="12" fill="#9c9c9c" text-anchor="end" style="font-variant-numeric: tabular-nums">80%</text>
+<line x1="64" y1="174.4" x2="660" y2="174.4" stroke="#303030" stroke-width="1"/><text x="54" y="178.4" font-size="12" fill="#9c9c9c" text-anchor="end" style="font-variant-numeric: tabular-nums">90%</text>
+<line x1="64" y1="128.0" x2="660" y2="128.0" stroke="#303030" stroke-width="1"/><text x="54" y="132.0" font-size="12" fill="#9c9c9c" text-anchor="end" style="font-variant-numeric: tabular-nums">100%</text>
+<line x1="64.0" y1="360" x2="64.0" y2="365" stroke="#474747" stroke-width="1"/><text x="64.0" y="381" font-size="12" fill="#9c9c9c" text-anchor="middle" style="font-variant-numeric: tabular-nums">7K</text>
+<line x1="147.5" y1="360" x2="147.5" y2="365" stroke="#474747" stroke-width="1"/><text x="147.5" y="381" font-size="12" fill="#9c9c9c" text-anchor="middle" style="font-variant-numeric: tabular-nums">15K</text>
+<line x1="236.8" y1="360" x2="236.8" y2="365" stroke="#474747" stroke-width="1"/><text x="236.8" y="381" font-size="12" fill="#9c9c9c" text-anchor="middle" style="font-variant-numeric: tabular-nums">31K</text>
+<line x1="323.4" y1="360" x2="323.4" y2="365" stroke="#474747" stroke-width="1"/><text x="323.4" y="381" font-size="12" fill="#9c9c9c" text-anchor="middle" style="font-variant-numeric: tabular-nums">63K</text>
+<line x1="408.8" y1="360" x2="408.8" y2="365" stroke="#474747" stroke-width="1"/><text x="408.8" y="381" font-size="12" fill="#9c9c9c" text-anchor="middle" style="font-variant-numeric: tabular-nums">127K</text>
+<line x1="493.6" y1="360" x2="493.6" y2="365" stroke="#474747" stroke-width="1"/><text x="493.6" y="381" font-size="12" fill="#9c9c9c" text-anchor="middle" style="font-variant-numeric: tabular-nums">255K</text>
+<line x1="578.1" y1="360" x2="578.1" y2="365" stroke="#474747" stroke-width="1"/><text x="578.1" y="381" font-size="12" fill="#9c9c9c" text-anchor="middle" style="font-variant-numeric: tabular-nums">511K</text>
+<line x1="660.0" y1="360" x2="660.0" y2="365" stroke="#474747" stroke-width="1"/><text x="660.0" y="381" font-size="12" fill="#9c9c9c" text-anchor="middle" style="font-variant-numeric: tabular-nums">1M</text>
+<text x="362" y="408" font-size="12" fill="#9c9c9c" text-anchor="middle">Conversation history per question, tokens (log scale)</text>
+<path d="M64.0,131.3 L147.5,144.6 L236.8,201.1 L323.4,226.6 L408.8,254.3 L493.6,269.8 L578.1,293.0 L660.0,324.0" fill="none" stroke="#6e6e6e" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="131.3" r="4" fill="#6e6e6e" stroke="#191919" stroke-width="2"/>
+<circle cx="147.5" cy="144.6" r="4" fill="#6e6e6e" stroke="#191919" stroke-width="2"/>
+<circle cx="236.8" cy="201.1" r="4" fill="#6e6e6e" stroke="#191919" stroke-width="2"/>
+<circle cx="323.4" cy="226.6" r="4" fill="#6e6e6e" stroke="#191919" stroke-width="2"/>
+<circle cx="408.8" cy="254.3" r="4" fill="#6e6e6e" stroke="#191919" stroke-width="2"/>
+<circle cx="493.6" cy="269.8" r="4" fill="#6e6e6e" stroke="#191919" stroke-width="2"/>
+<circle cx="578.1" cy="293.0" r="4" fill="#6e6e6e" stroke="#191919" stroke-width="2"/>
+<circle cx="660.0" cy="324.0" r="4" fill="#6e6e6e" stroke="#191919" stroke-width="2"/>
+<path d="M64.0,131.3 L147.5,139.1 L236.8,184.5 L323.4,195.6 L408.8,216.6 L493.6,228.8 L578.1,239.9 L660.0,263.1 L660.0,324.0 L578.1,293.0 L493.6,269.8 L408.8,254.3 L323.4,226.6 L236.8,201.1 L147.5,144.6 L64.0,131.3 Z" fill="#338ced" fill-opacity="0.12" stroke="none"/>
+<path d="M64.0,131.3 L147.5,139.1 L236.8,184.5 L323.4,195.6 L408.8,216.6 L493.6,228.8 L578.1,239.9 L660.0,263.1" fill="none" stroke="#338ced" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="64.0" cy="131.3" r="4" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="147.5" cy="139.1" r="4" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="236.8" cy="184.5" r="4" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="323.4" cy="195.6" r="4" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="408.8" cy="216.6" r="4" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="493.6" cy="228.8" r="4" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="578.1" cy="239.9" r="4" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<circle cx="660.0" cy="263.1" r="4" fill="#338ced" stroke="#191919" stroke-width="2"/>
+<text x="670.0" y="267.1" font-size="13" font-weight="600" fill="#efefef">Bamboo 70.9%</text>
+<text x="670.0" y="328.0" font-size="13" fill="#9c9c9c">BM25 57.8%</text>
+<text x="619.0" y="284.0" font-size="12" font-weight="600" fill="#efefef" text-anchor="middle">+13.1 pts</text>
+</g></svg>

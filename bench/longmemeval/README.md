@@ -17,6 +17,11 @@ Each of the 500 questions comes with its own history of about 48 timestamped cha
 | **Bamboo `memory.keyword`** | **82.3%** | **85.6%** | **89.3%** | **87.2%** | **94.3%** |
 | Bamboo `memory.recall`, no vectors² | 82.3% | 85.6% | 89.3% | 87.2% | 94.3% |
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench-recall-dark.svg">
+  <img alt="Line chart of Recall@k on LongMemEval-S, Bamboo vs BM25: top 1 21.7% vs 17.9%, top 3 76.4% vs 65.4%, top 5 82.3% vs 74.2%, top 10 89.3% vs 82.3%, top 30 97.4% vs 95.7%, top 50 100% vs 100%." src="../../docs/assets/bench-recall-light.svg">
+</picture>
+
 ### One document per user turn
 
 | System | Session R_all@5 | Session NDCG@5 | Session R_all@10 | Turn R_all@5 | Turn NDCG@5 | Turn R_all@10 | Turn R_all@50 |
@@ -202,7 +207,7 @@ venv/bin/python qa/summarize_qa.py out/qa_deepseek/eval-results.jsonl data/longm
 | `lme_common.py` | Shared corpus construction and scoring helpers. |
 | `length_sweep.py` | Rebuilds each history at nested token budgets, always keeping the evidence sessions. |
 | `baseline_bm25_prepared.py` | LongMemEval's `flat-bm25` over any prepared corpus, written as rankings for `score.py`. |
-| `make_charts.py`, `results/` | The README's metric cards and length chart, generated from the measured results. |
+| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. |
 | `qa/run_qa.sh` | Answer accuracy: retrieval log, then LongMemEval's reader and GPT-4o judge, then a summary. `--mock` runs it for free and estimates the cost. |
 | `qa/make_retrieval_log.py` | Converts Bamboo rankings into LongMemEval's retrieval-log format. |
 | `qa/summarize_qa.py` | Overall, task-averaged and per-type accuracy (as `print_qa_metrics.py` computes them), shown next to published results. |

@@ -7,9 +7,11 @@ RESULTS_JSON (written by the commands in README.md) holds:
   "recall_at_k": [{"k": int, "bamboo": float, "bm25": float}, ...]  recall_all@k, 0-1
   "recall_source": str
   "cards": [{"value": str, "label": str, "bench": str}, ...]
-  ("curve"/"curve_source", the LongMemEval_M length sweep, feed the cards.)
+  "curve": [{"tokens": int, "bamboo": float, "bm25": float}, ...]   recall@5, 0-1
+  "curve_source": str
 
-Writes OUT_DIR/bench-recall-{light,dark}.svg and
+Writes OUT_DIR/bench-length-{light,dark}.svg (Recall@5 vs history length,
+shown in the README), OUT_DIR/bench-recall-{light,dark}.svg (Recall@k) and
 OUT_DIR/bench-cards-{light,dark}.svg. Each mode is its own selected palette
 (not an automatic flip), shown on GitHub with <picture> + prefers-color-scheme.
 
@@ -108,6 +110,75 @@ def recall_chart(points, source, t):
     return "\n".join(o)
 
 
+def length_chart(curve, source, t):
+    """Real Recall@5 for Bamboo and LongMemEval's BM25 baseline by history
+    length; the shaded band is Bamboo's lead."""
+    W, H = 790, 430
+    left, right, top, bottom = 64, 660, 128, 360
+    ymin, ymax = 50, 100
+    xs = [math.log(p["tokens"]) for p in curve]
+    x0, x1 = min(xs), max(xs)
+
+    def X(tok):
+        return left + (math.log(tok) - x0) / (x1 - x0) * (right - left)
+
+    def Y(v):
+        return bottom - (v * 100 - ymin) / (ymax - ymin) * (bottom - top)
+
+    gap = (curve[-1]["bamboo"] - curve[-1]["bm25"]) * 100
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
+         f'role="img" aria-label="Recall at 5 versus conversation length. '
+         + escape("; ".join(f"{fmt_tokens(p['tokens'])}: Bamboo {p['bamboo']*100:.1f}%, BM25 {p['bm25']*100:.1f}%" for p in curve)) + '">',
+         f'<rect x="0.5" y="0.5" width="{W-1}" height="{H-1}" rx="12" fill="{t["surface"]}" stroke="{t["border"]}"/>',
+         f'<g font-family="{FONT}">',
+         f'<text x="32" y="44" font-size="20" font-weight="600" fill="{t["ink"]}">Bamboo\'s lead over BM25 grows with conversation length</text>',
+         f'<text x="32" y="68" font-size="13" fill="{t["ink2"]}">Share of questions with all evidence in the top 5 (Recall@5) · {escape(source)}</text>']
+    # legend
+    lx = 32
+    for key, name in (("accent", "Bamboo"), ("muted", "LongMemEval BM25 baseline")):
+        o.append(f'<line x1="{lx}" y1="94" x2="{lx+18}" y2="94" stroke="{t[key]}" stroke-width="2" stroke-linecap="round"/>'
+                 f'<circle cx="{lx+9}" cy="94" r="4" fill="{t[key]}" stroke="{t["surface"]}" stroke-width="2"/>'
+                 f'<text x="{lx+26}" y="98.5" font-size="13" fill="{t["ink2"]}">{name}</text>')
+        lx += 26 + 8 * len(name) + 28
+    # grid + y ticks
+    for v in range(ymin, ymax + 1, 10):
+        y = Y(v / 100)
+        o.append(f'<line x1="{left}" y1="{y:.1f}" x2="{right}" y2="{y:.1f}" stroke="{t["grid"] if v != ymin else t["axis"]}" stroke-width="1"/>'
+                 f'<text x="{left-10}" y="{y+4:.1f}" font-size="12" fill="{t["ink2"]}" text-anchor="end" style="font-variant-numeric: tabular-nums">{v}%</text>')
+    # x ticks at measured history sizes
+    for p in curve:
+        x = X(p["tokens"])
+        o.append(f'<line x1="{x:.1f}" y1="{bottom}" x2="{x:.1f}" y2="{bottom+5}" stroke="{t["axis"]}" stroke-width="1"/>'
+                 f'<text x="{x:.1f}" y="{bottom+21}" font-size="12" fill="{t["ink2"]}" text-anchor="middle" style="font-variant-numeric: tabular-nums">{fmt_tokens(p["tokens"])}</text>')
+    o.append(f'<text x="{(left+right)/2:.0f}" y="{bottom+48}" font-size="12" fill="{t["ink2"]}" text-anchor="middle">Conversation history per question, tokens (log scale)</text>')
+    # series
+    for key, col in (("bm25", "muted"), ("bamboo", "accent")):
+        pts = [(X(p["tokens"]), Y(p[key])) for p in curve]
+        path = " ".join(f"{'M' if i == 0 else 'L'}{x:.1f},{y:.1f}" for i, (x, y) in enumerate(pts))
+        if key == "bamboo":
+            low = [(X(p["tokens"]), Y(p["bm25"])) for p in curve]
+            band = path + " " + " ".join(f"L{x:.1f},{y:.1f}" for x, y in reversed(low)) + " Z"
+            o.append(f'<path d="{band}" fill="{t[col]}" fill-opacity="0.12" stroke="none"/>')
+        o.append(f'<path d="{path}" fill="none" stroke="{t[col]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>')
+        for x, y in pts:
+            o.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="{t[col]}" stroke="{t["surface"]}" stroke-width="2"/>')
+    # direct end labels (text ink), nudged apart only if they would overlap
+    last = curve[-1]
+    yb, ym = Y(last["bamboo"]), Y(last["bm25"])
+    if abs(yb - ym) < 16:
+        yb, ym = (yb - 8, ym + 8) if yb <= ym else (yb + 8, ym - 8)
+    ex = X(last["tokens"]) + 10
+    o.append(f'<text x="{ex:.1f}" y="{yb+4:.1f}" font-size="13" font-weight="600" fill="{t["ink"]}">Bamboo {last["bamboo"]*100:.1f}%</text>')
+    o.append(f'<text x="{ex:.1f}" y="{ym+4:.1f}" font-size="13" fill="{t["ink2"]}">BM25 {last["bm25"]*100:.1f}%</text>')
+    # the lead at the longest history, centred in the band's last segment
+    prev = curve[-2]
+    xm = (X(prev["tokens"]) + X(last["tokens"])) / 2
+    ymid = (Y(prev["bamboo"]) + Y(last["bamboo"]) + Y(prev["bm25"]) + Y(last["bm25"])) / 4
+    o.append(f'<text x="{xm:.1f}" y="{ymid+4:.1f}" font-size="12" font-weight="600" fill="{t["ink"]}" text-anchor="middle">+{gap:.1f} pts</text>')
+    o.append('</g></svg>')
+    return "\n".join(o)
+
+
 def cards_svg(cards, t):
     cols = 3
     rows = math.ceil(len(cards) / cols)
@@ -137,11 +208,13 @@ def main():
     r = json.load(open(results_file))
     os.makedirs(out_dir, exist_ok=True)
     for mode, t in THEMES.items():
+        with open(os.path.join(out_dir, f"bench-length-{mode}.svg"), "w") as f:
+            f.write(length_chart(r["curve"], r["curve_source"], t))
         with open(os.path.join(out_dir, f"bench-recall-{mode}.svg"), "w") as f:
             f.write(recall_chart(r["recall_at_k"], r["recall_source"], t))
         with open(os.path.join(out_dir, f"bench-cards-{mode}.svg"), "w") as f:
             f.write(cards_svg(r["cards"], t))
-    print(f"wrote 4 SVGs to {out_dir}")
+    print(f"wrote 6 SVGs to {out_dir}")
 
 
 if __name__ == "__main__":
