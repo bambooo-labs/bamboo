@@ -12,10 +12,10 @@ Writes OUT_DIR/bench-length-{light,dark}.svg and
 OUT_DIR/bench-cards-{light,dark}.svg. Each mode is its own selected palette
 (not an automatic flip), shown on GitHub with <picture> + prefers-color-scheme.
 
-Design: one series (Bamboo's relative recall gain over BM25) in the accent
-hue, so the title names it and no legend is needed; 2px line, r=4 markers
-with a 2px surface ring, a ~10% area wash, hairline solid grid, direct
-label on the endpoint in text ink.
+Design: emphasis form - Bamboo in the accent hue, the BM25 baseline (flat
+at 0%, since gains are relative to it) in a de-emphasis gray; a legend plus
+direct end labels in text ink; 2px lines, r=4 markers with a 2px surface
+ring, a ~10% wash for the gap between the lines, hairline solid grid.
 """
 
 import json
@@ -47,13 +47,14 @@ def fmt_tokens(n):
 
 
 def lead_chart(curve, source, t):
-    """Bamboo's relative Recall@5 gain over the BM25 baseline, by history length.
+    """Bamboo's Recall@5 relative to the BM25 baseline, by history length.
 
-    One series, so no legend: the title names it. Gain = Bamboo's Recall@5
-    divided by BM25's, minus one, in percent; the zero line is BM25.
+    Two lines: BM25 (the baseline, 0% by definition) and Bamboo (Bamboo's
+    Recall@5 divided by BM25's, minus one, in percent). The band between
+    them is Bamboo's gain.
     """
-    W, H = 790, 400
-    left, right, top, bottom = 64, 662, 104, 330
+    W, H = 790, 430
+    left, right, top, bottom = 64, 662, 128, 360
     leads = [(p["bamboo"] / p["bm25"] - 1) * 100 for p in curve]
     ymax = 5 * math.ceil(max(leads) / 5 + 0.2)
     xs = [math.log(p["tokens"]) for p in curve]
@@ -71,7 +72,13 @@ def lead_chart(curve, source, t):
          f'<rect x="0.5" y="0.5" width="{W-1}" height="{H-1}" rx="12" fill="{t["surface"]}" stroke="{t["border"]}"/>',
          f'<g font-family="{FONT}">',
          f'<text x="32" y="44" font-size="20" font-weight="600" fill="{t["ink"]}">Bamboo vs BM25: recall gain grows with conversation length</text>',
-         f'<text x="32" y="68" font-size="13" fill="{t["ink2"]}">Recall@5 gain over LongMemEval\'s BM25 baseline (Bamboo ÷ BM25 − 1) · {escape(source)}</text>']
+         f'<text x="32" y="68" font-size="13" fill="{t["ink2"]}">Recall@5 relative to LongMemEval\'s BM25 baseline (Bamboo ÷ BM25 − 1) · {escape(source)}</text>']
+    lx = 32
+    for key, name in (("accent", "Bamboo"), ("muted", "BM25 (baseline)")):
+        o.append(f'<line x1="{lx}" y1="94" x2="{lx+18}" y2="94" stroke="{t[key]}" stroke-width="2" stroke-linecap="round"/>'
+                 f'<circle cx="{lx+9}" cy="94" r="4" fill="{t[key]}" stroke="{t["surface"]}" stroke-width="2"/>'
+                 f'<text x="{lx+26}" y="98.5" font-size="13" fill="{t["ink2"]}">{name}</text>')
+        lx += 26 + 8 * len(name) + 28
     for v in range(0, ymax + 1, 5):
         y = Y(v)
         label = "0%" if v == 0 else f"+{v}%"
@@ -86,15 +93,19 @@ def lead_chart(curve, source, t):
     path = " ".join(f"{'M' if i == 0 else 'L'}{x:.1f},{y:.1f}" for i, (x, y) in enumerate(pts))
     area = path + f" L{pts[-1][0]:.1f},{bottom} L{pts[0][0]:.1f},{bottom} Z"
     o.append(f'<path d="{area}" fill="{t["accent"]}" fill-opacity="0.10" stroke="none"/>')
+    # BM25 line: the baseline, drawn on top of the axis.
+    base = [(X(p["tokens"]), Y(0)) for p in curve]
+    bpath = " ".join(f"{'M' if i == 0 else 'L'}{x:.1f},{y:.1f}" for i, (x, y) in enumerate(base))
+    o.append(f'<path d="{bpath}" fill="none" stroke="{t["muted"]}" stroke-width="2" stroke-linecap="round"/>')
+    for x, y in base:
+        o.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="{t["muted"]}" stroke="{t["surface"]}" stroke-width="2"/>')
     o.append(f'<path d="{path}" fill="none" stroke="{t["accent"]}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>')
     for x, y in pts:
         o.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="{t["accent"]}" stroke="{t["surface"]}" stroke-width="2"/>')
-    # The zero line is BM25 itself; label it so the reference is explicit.
-    o.append(f'<text x="{right:.1f}" y="{Y(0)-8:.1f}" font-size="12" fill="{t["ink2"]}" text-anchor="end">BM25 baseline</text>')
-    # Direct label on the endpoint only (text ink, never the series color).
+    # Direct end labels (text ink, never the series color).
     xb, yb = pts[-1]
-    o.append(f'<text x="{xb+10:.1f}" y="{yb+4:.1f}" font-size="13" font-weight="600" fill="{t["ink"]}">{leads[-1]:+.1f}%</text>'
-             f'<text x="{xb+10:.1f}" y="{yb+20:.1f}" font-size="12" fill="{t["ink2"]}">vs BM25</text>')
+    o.append(f'<text x="{xb+10:.1f}" y="{yb+4:.1f}" font-size="13" font-weight="600" fill="{t["ink"]}">Bamboo {leads[-1]:+.1f}%</text>')
+    o.append(f'<text x="{base[-1][0]+10:.1f}" y="{base[-1][1]+4:.1f}" font-size="13" fill="{t["ink2"]}">BM25 0%</text>')
     o.append('</g></svg>')
     return "\n".join(o)
 

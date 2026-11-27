@@ -22,7 +22,7 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-length-dark.svg">
-  <img alt="Line chart: Bamboo's Recall@5 gain over LongMemEval's BM25 baseline grows with conversation length, from +0% at 7K tokens to +4.2% at 31K, +11.2% at 127K, +17.8% at 511K and +22.7% at 1M." src="docs/assets/bench-length-light.svg">
+  <img alt="Line chart with two lines, relative to LongMemEval's BM25 baseline: BM25 stays at 0%, while Bamboo's Recall@5 gain rises with conversation length, from +0% at 7K tokens to +4.2% at 31K, +11.2% at 127K, +17.8% at 511K and +22.7% at 1M." src="docs/assets/bench-length-light.svg">
 </picture>
 
 This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longmemeval): is all the evidence for a question in the top 5 results? It was measured with LongMemEval's own scoring code, against LongMemEval's BM25 baseline. With short histories both find almost everything; as history grows to 1M tokens, Bamboo finds all the evidence for **22.7% more questions** than BM25 (70.9% vs 57.8%).
