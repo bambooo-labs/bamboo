@@ -1,0 +1,77 @@
+{
+  "curve_source": "histories of 7K to 1M tokens from LongMemEval_M",
+  "curve": [
+    {
+      "tokens": 7395,
+      "bamboo": 0.9928,
+      "bm25": 0.9928
+    },
+    {
+      "tokens": 14713,
+      "bamboo": 0.9761,
+      "bm25": 0.9642
+    },
+    {
+      "tokens": 30691,
+      "bamboo": 0.8783,
+      "bm25": 0.8425
+    },
+    {
+      "tokens": 62646,
+      "bamboo": 0.8544,
+      "bm25": 0.7876
+    },
+    {
+      "tokens": 126634,
+      "bamboo": 0.8091,
+      "bm25": 0.7279
+    },
+    {
+      "tokens": 254633,
+      "bamboo": 0.7828,
+      "bm25": 0.6945
+    },
+    {
+      "tokens": 510645,
+      "bamboo": 0.7589,
+      "bm25": 0.6444
+    },
+    {
+      "tokens": 1002959,
+      "bamboo": 0.7088,
+      "bm25": 0.5776
+    }
+  ],
+  "cards": [
+    {
+      "value": "82.3%",
+      "label": "Recall@5, all evidence found",
+      "bench": "LongMemEval-S"
+    },
+    {
+      "value": "89.3%",
+      "label": "Recall@10, all evidence found",
+      "bench": "LongMemEval-S"
+    },
+    {
+      "value": "1.6 ms",
+      "label": "Median query time",
+      "bench": "LongMemEval-S \u00b7 100K tokens"
+    },
+    {
+      "value": "70.9%",
+      "label": "Recall@5 at 1M tokens",
+      "bench": "LongMemEval-M"
+    },
+    {
+      "value": "+13.1 pts",
+      "label": "Ahead of BM25 at 1M tokens",
+      "bench": "LongMemEval-M"
+    },
+    {
+      "value": "45 ms",
+      "label": "Median query time",
+      "bench": "LongMemEval-M \u00b7 1M tokens"
+    }
+  ]
+}

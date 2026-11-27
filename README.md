@@ -15,14 +15,17 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 
 ## Benchmark
 
-Measured on [LongMemEval](https://github.com/xiaowu0162/longmemeval) (`LongMemEval_S`: 500 questions, each with about 48 past chat sessions) using LongMemEval's own scoring code.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-cards-dark.svg">
+  <img alt="Bamboo on LongMemEval: 82.3% Recall@5 and 89.3% Recall@10 on LongMemEval-S with a 1.6 ms median query; 70.9% Recall@5 at 1M tokens on LongMemEval-M, 13.1 points ahead of BM25, with a 45 ms median query" src="docs/assets/bench-cards-light.svg">
+</picture>
 
-**Retrieval:** is all the evidence for a question in the top 5 results?
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-length-dark.svg">
+  <img alt="Line chart of Recall@5 against conversation length. Bamboo: 99.3% at 7K tokens, 87.8% at 31K, 80.9% at 127K, 75.9% at 511K and 70.9% at 1M. LongMemEval BM25 baseline: 99.3%, 84.2%, 72.8%, 64.4% and 57.8%." src="docs/assets/bench-length-light.svg">
+</picture>
 
-| | Recall@5 | NDCG@5 |
-|---|---|---|
-| **Bamboo** | **82.3%** | **85.6%** |
-| LongMemEval's BM25 baseline | 74.2% | 77.1% |
+These are retrieval scores on [LongMemEval](https://github.com/xiaowu0162/longmemeval): is all the evidence for a question in Bamboo's top results? They were measured with LongMemEval's own scoring code, against LongMemEval's BM25 baseline. As conversation history grows from 7K to 1M tokens, Bamboo's lead over BM25 grows from 0 to 13 points.
 
 **Answer accuracy:** an LLM answers from the retrieved memory, and another LLM grades the answer.
 
@@ -34,7 +37,7 @@ Measured on [LongMemEval](https://github.com/xiaowu0162/longmemeval) (`LongMemEv
 | Mem0, independent run | 66.4% | MemOS leaderboard |
 | Full chat history in the prompt | 60.2% | GPT-4o answers, GPT-4o grades ([Zep paper](https://arxiv.org/abs/2501.13956)) |
 
-Each system was measured with different models and settings, so only rows with the same setup compare directly. Bamboo will be measured with LongMemEval's own answer and grading scripts, unmodified, the same setup Zep used. Bamboo ranks 500 questions in about 20 seconds, at 3–10 ms per query. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
+Each system was measured with different models and settings, so only rows with the same setup compare directly. Bamboo will be measured with LongMemEval's own answer and grading scripts, unmodified, the same setup Zep used. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
 
 ## Setup
 
