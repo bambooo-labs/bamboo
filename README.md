@@ -1,5 +1,7 @@
 # Graph Memory (`ogm`)
 
+[![Coverage](https://img.shields.io/badge/coverage-89.9%25-97ca00)](#coverage)
+
 Graph Memory is a property-graph database and hybrid memory store for AI agents. You query it with openCypher only. It is written entirely in Rust and stores everything in object storage through an unmodified [SlateDB](https://slatedb.io), with [foyer](https://github.com/foyer-rs/foyer) as the cache.
 
 The same binary runs in two places:
@@ -214,6 +216,33 @@ Beyond the gates:
 * `crates/ogm-cypher/tests/robustness.rs`: fuzzing and stack-depth limits for the lexer, parser and planner.
 * `crates/ogm-engine/tests/{expressions,queries,helpers}.rs`: Cypher semantics (null handling, NaN, overflow, every operator and function), aggregates and ordering, and the engine helpers.
 * `crates/ogm-gateway/tests/units.rs`: the HTTP/gRPC transport layer, tested against a mock service.
+
+### Coverage
+
+Line coverage is **89.9%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+
+| Crate | Line coverage |
+|---|---|
+| `ogm-core` | 95.8% |
+| `ogm-index` | 97.6% |
+| `ogm-storage` | 88.3% |
+| `ogm-cypher` | 92.3% |
+| `ogm-engine` | 88.7% |
+| `ogm-gateway` | 94.8% |
+| `ogm-cli` | 53.5% |
+| **Total** | **89.9%** |
+
+`ogm-cli` is lower because most of it is `main` and its role loops, which `crates/ogm-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
+
+```bash
+cargo install cargo-llvm-cov
+```
+
+```bash
+cargo llvm-cov --workspace --summary-only
+```
+
+CI runs the same command on every push and pull request. The coverage job fails if line coverage drops below 89%. When coverage changes, update the badge at the top of this file and the table above.
 
 ## Phase 1 scope
 
