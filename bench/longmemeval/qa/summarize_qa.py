@@ -1,17 +1,12 @@
 # SPDX-License-Identifier: Elastic-2.0
 """Summarise a LongMemEval QA evaluation log (written by LongMemEval's
-`evaluate_qa.py`) the same way `print_qa_metrics.py` does, as percentages,
-next to published results for other memory systems.
+`evaluate_qa.py`) the same way `print_qa_metrics.py` does, as percentages.
 
     python summarize_qa.py EVAL_RESULTS DATA_JSON LABEL OUT_JSON [USAGE_JSON [--mock]]
 
 With --mock (a run against `mock_openai.py`) the accuracy is meaningless and
 is not printed; instead the measured prompt tokens are turned into a cost
 estimate for real runs with each reader.
-
-Published numbers below are quoted from their sources for context only: the
-reader model, judge, dataset revision and retrieval settings differ between
-systems, so differences of a few points are not meaningful.
 """
 
 import json
@@ -24,34 +19,6 @@ TYPES = [
     "multi-session",
     "knowledge-update",
     "temporal-reasoning",
-]
-
-# Answer accuracy on LongMemEval_S, GPT-4o reader and GPT-4o judge.
-PUBLISHED = [
-    {
-        "system": "Zep (Graphiti temporal knowledge graph)",
-        "reader": "gpt-4o",
-        "overall": 71.2,
-        "source": "https://arxiv.org/abs/2501.13956",
-    },
-    {
-        "system": "Full chat history in context (no memory system)",
-        "reader": "gpt-4o",
-        "overall": 60.2,
-        "source": "https://arxiv.org/abs/2501.13956",
-    },
-    {
-        "system": "Zep (Graphiti temporal knowledge graph)",
-        "reader": "gpt-4o-mini",
-        "overall": 63.8,
-        "source": "https://arxiv.org/abs/2501.13956",
-    },
-    {
-        "system": "Full chat history in context (no memory system)",
-        "reader": "gpt-4o-mini",
-        "overall": 55.4,
-        "source": "https://arxiv.org/abs/2501.13956",
-    },
 ]
 
 # Per 1M tokens, USD (OpenAI list prices for the pinned snapshots).
@@ -115,7 +82,6 @@ def main():
         "task_averaged_accuracy": round(sum(task_avg) / len(task_avg), 1) if task_avg else None,
         "abstention_accuracy": pct(abstention),
         "by_type": {t: {"n": len(v), "accuracy": pct(v)} for t, v in by_type.items()},
-        "published_for_comparison": PUBLISHED,
     }
     if usage_file:
         summary["cost"] = cost(usage_file)
@@ -143,9 +109,6 @@ def main():
     for t, v in by_type.items():
         if v:
             print(f"    {t:27s} {pct(v):5.1f}%  ({len(v)})")
-    print("published (LongMemEval_S, GPT-4o judge):")
-    for p in PUBLISHED:
-        print(f"  {p['system']:50s} {p['reader']:12s} {p['overall']:5.1f}%")
     if usage_file:
         print(f"API cost of this run: ${summary['cost']['total_usd']}")
 

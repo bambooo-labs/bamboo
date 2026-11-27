@@ -33,11 +33,8 @@ The cards above and this chart are retrieval scores on [LongMemEval](https://git
 |---|---|
 | **Bamboo** (top 10 sessions) | **84.6%** |
 | Perfect memory (only the true evidence) | 91.0% |
-| Zep (built on Graphiti) | 71.2% |
-| Mem0 | 66.4% |
-| Full chat history in the prompt | 60.2% |
 
-Bamboo and perfect memory were measured on all 500 questions with DeepSeek-V4.1-Flash: Bamboo reaches **93% of perfect-memory accuracy**, with a margin of error of about ±3.2 points. The other rows are published results that used other answering models, so they map the field rather than compete head to head. Zep and full history used GPT-4o ([Zep paper](https://arxiv.org/abs/2501.13956)); Mem0 is an independent run from the MemOS leaderboard. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
+Bamboo and perfect memory were measured on all 500 questions with DeepSeek-V4.1-Flash: Bamboo reaches **93% of perfect-memory accuracy**, with a margin of error of about ±3.2 points. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
 
 ## Setup
 

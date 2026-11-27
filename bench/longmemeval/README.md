@@ -92,42 +92,17 @@ Bamboo's answer accuracy was measured on **all 500 questions** of `LongMemEval_S
 - **Every answer finished normally.** No answer hit the token budget; an earlier 200-question sample with a 2,000-token budget had 4 blank answers.
 - **Cost and time:** 14.5M input tokens for Bamboo and 3.3M for perfect memory, about $3 together, each taking a few minutes with 8 parallel requests.
 
-Per-question grades and Bamboo's answers are in `results/qa_deepseek_flash_500.json`. These numbers use a different answering and grading model from Zep's GPT-4o results below, so they are not directly comparable. A newer, stronger answering model raises accuracy on its own.
+Per-question grades and Bamboo's answers are in `results/qa_deepseek_flash_500.json`. Answer accuracy depends on the answering and grading model as well as on retrieval, so only compare results measured with the same model.
 
-## Answer accuracy and other memory systems
+## Answer accuracy with GPT-4o
 
-Graph-memory products report LongMemEval **answer accuracy**. An LLM answers each question from the memory it retrieved, and GPT-4o judges the answer. The tables above are **retrieval** scores instead (did the evidence come back in the top k?), so they can't be compared with those products directly.
-
-To compare like with like, `qa/run_qa.sh` measures Bamboo's answer accuracy the same way:
+`qa/run_qa.sh` measures answer accuracy with LongMemEval's standard setup, using GPT-4o as both the answering and the grading model. It runs LongMemEval's own scripts unmodified:
 
 - **Retrieval:** Bamboo's `memory.keyword` picks the top 10 sessions for each question.
-- **Answers:** LongMemEval's own reader (`run_generation.py`, Chain-of-Note) answers from those sessions with GPT-4o.
-- **Grading:** LongMemEval's own judge (`evaluate_qa.py`, GPT-4o) grades every answer.
+- **Answers:** LongMemEval's reader (`run_generation.py`, Chain-of-Note) answers from those sessions.
+- **Grading:** LongMemEval's judge (`evaluate_qa.py`) grades every answer.
 
-Both LongMemEval scripts run **unmodified**. This is the setup Zep used for its published result.
-
-| System | Reader | `LongMemEval_S` answer accuracy | Source |
-|---|---|---|---|
-| **Bamboo `memory.keyword`, top 10 sessions** | DeepSeek-V4.1-Flash (also judge) | **84.6%** on all 500 | this benchmark (`qa/run_qa_compat.py`) |
-| Perfect memory (true evidence only) | DeepSeek-V4.1-Flash (also judge) | 91.0% on all 500 | this benchmark |
-| Bamboo `memory.keyword`, top 10 sessions | GPT-4o | not run yet: about $38 in OpenAI credits | `qa/run_qa.sh` |
-| Zep (built on Graphiti, a temporal knowledge graph) | GPT-4o | 71.2% | [Zep paper, Rasmussen et al. 2025](https://arxiv.org/abs/2501.13956) |
-| Zep | GPT-4o-mini | 63.8% | [Zep paper](https://arxiv.org/abs/2501.13956) |
-| Full chat history in the prompt (no memory system) | GPT-4o | 60.2% | [Zep paper](https://arxiv.org/abs/2501.13956) |
-| Full chat history in the prompt (no memory system) | GPT-4o-mini | 55.4% | [Zep paper](https://arxiv.org/abs/2501.13956) |
-| Mem0, 2026 "token-efficient" algorithm | not stated | 94.4% (about 6,800 tokens per question), self-reported | [Mem0 research](https://mem0.ai/research), [announcement](https://mem0.ai/blog/mem0-the-token-efficient-memory-algorithm) |
-| Mem0, previous algorithm | not stated | 67.8%, self-reported | [Mem0 announcement](https://mem0.ai/blog/mem0-the-token-efficient-memory-algorithm) |
-| Mem0, independent run | not stated | 66.4% | MemOS leaderboard, as cited in [MemReader (arXiv 2604.07877)](https://arxiv.org/pdf/2604.07877) |
-
-The pipeline has been run end to end on all 500 questions against a local stand-in for the OpenAI API (`qa/mock_openai.py`), with no errors and no prompt truncation. That run measured 14.1M reader prompt tokens, which sets the cost estimates above.
-
-**Caveats when reading the comparison:**
-
-- Zep evaluated the original `LongMemEval_S`; this benchmark uses the 2025 cleaned release.
-- Retrieval depth and prompt format differ between systems, so a gap of a few points is not meaningful.
-- **Mem0's numbers can't be compared directly with Zep's or Bamboo's.** Mem0's 94.4% is self-reported, and the reader and judge models are not stated on Mem0's pages. Independent re-runs of Mem0 land much lower (66.4%), close to Mem0's own figure for its previous algorithm (67.8%). Some of the gap may also come from its retrieval budget: about 6,800 tokens per question, against about 28,000 for Bamboo's top 10 sessions.
-- Other vendors (Supermemory and others) publish self-reported accuracies that independent re-runs do not reproduce. Their reader, judge and retrieval depth all differ ([overview](https://agentsystems.blog/agent-memory-benchmark)), so they are not listed.
-- **A true head-to-head with Mem0** would run Mem0's open-source library through the same LongMemEval reader and judge as Bamboo. Mem0 calls an LLM to extract memories from every session, so ingesting all 500 histories (about 57M tokens) costs roughly $15 with GPT-4o-mini or about $180 with GPT-4o, on top of the answer and grading cost.
+It has been run end to end on all 500 questions against a local stand-in for the OpenAI API (`qa/mock_openai.py`), with no errors and no prompt truncation. That run measured 14.1M reader prompt tokens, so a real run costs about $38 with a GPT-4o reader or about $2.50 with GPT-4o-mini. It needs an OpenAI key with credits.
 
 ## Findings for Bamboo
 
@@ -144,7 +119,7 @@ The pipeline has been run end to end on all 500 questions against a local stand-
 
 - **Vector and hybrid retrieval.** These need embeddings, which Bamboo stores and searches but does not compute. `embed_openai.py` is ready and tested with placeholder vectors (`--fake`). The OpenAI account used in development returned `insufficient_quota`. Embedding `LongMemEval_S` costs about **$0.22**: ~112k distinct texts, ~11M tokens with `text-embedding-3-small` at 768 dimensions.
 - **Graph expansion and `memory.invalidate`.** Raw transcripts contain no entities or supersession links. Measuring these needs an LLM extraction step first.
-- **Answer accuracy with GPT-4o**, which would allow a like-for-like comparison with Zep's published 71.2%. `qa/run_qa.sh` is ready and tested end to end; it needs OpenAI credits. Accuracy with DeepSeek has been measured; see above.
+- **Answer accuracy with GPT-4o**, LongMemEval's standard answering and grading model. `qa/run_qa.sh` is ready and tested end to end; it needs OpenAI credits. Accuracy with DeepSeek has been measured; see above.
 
 ## Reproducing
 

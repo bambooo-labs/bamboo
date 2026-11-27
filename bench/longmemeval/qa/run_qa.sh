@@ -7,7 +7,7 @@
 #
 #   run_qa.sh LONGMEMEVAL_DIR DATA_JSON RANKINGS_JSONL OUT_DIR [READER] [TOPK] [--mock]
 #
-#   READER  gpt-4o (default, comparable with Zep's published 71.2%) or gpt-4o-mini
+#   READER  gpt-4o (default, LongMemEval's standard reader) or gpt-4o-mini
 #   TOPK    retrieved sessions given to the reader (default 10)
 #   --mock  use a local stand-in for the OpenAI API: tests the pipeline and
 #           prints the exact token count and cost of a real run, for free
