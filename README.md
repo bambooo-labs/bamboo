@@ -21,11 +21,11 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 ## Benchmark
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-length-dark.svg">
-  <img alt="Line chart of Recall@5 against conversation length on LongMemEval-M, Bamboo vs BM25. Bamboo: 99.3% at 7K tokens, 87.8% at 31K, 80.9% at 127K, 75.9% at 511K and 70.9% at 1M. BM25: 99.3%, 84.2%, 72.8%, 64.4% and 57.8%." src="docs/assets/bench-length-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-half-dark.svg">
+  <img alt="Smooth line chart of retrieval recall on LongMemEval-S as more sessions are returned. Bamboo: 76.4% in the top 3, 82.3% in the top 5, 89.3% in the top 10. BM25: 65.4%, 74.2% and 82.3%. A dotted line marks that Bamboo's top 5 finds as much evidence as BM25's top 10: half the results." src="docs/assets/bench-half-light.svg">
 </picture>
 
-This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longmemeval): is all the evidence for a question in the top 5 results? Both lines are real measurements, scored with LongMemEval's own code against its BM25 baseline. With short histories both find almost everything. As history grows to 1M tokens, BM25 drops to 57.8% while Bamboo holds 70.9%, a lead of **13.1 points** (22.7% more questions answered with full evidence).
+This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longmemeval): for what share of questions is all the evidence in the top *k* sessions returned? Both lines are real measurements on 419 questions, scored with LongMemEval's own code against its BM25 baseline. **Bamboo finds as much in its top 5 as BM25 does in its top 10 (82.3%): the same recall with half the results.** The lead grows with history length: on 1M-token histories, Bamboo finds all the evidence for 70.9% of questions in the top 5, against 57.8% for BM25.
 
 **Answer accuracy:** an LLM answers each question from the retrieved memory, and an LLM grades the answer, using LongMemEval's own prompts.
 

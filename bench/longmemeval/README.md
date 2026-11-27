@@ -88,6 +88,11 @@ Median query time per question (~48 sessions, in memory): Bamboo `memory.vector`
 
 How does retrieval hold up as history grows? `length_sweep.py` rebuilds every question's history at fixed token budgets. Each budget keeps all evidence sessions and fills the rest with the question's other sessions, in a fixed random order, so each budget is a superset of the smaller ones. The histories are sampled from `LongMemEval_M` (cleaned), whose full histories are about 1M tokens (counted with GPT-4o's tokenizer over every user and assistant message). Results are for one document per session, over the 419 scored questions; raw numbers are in `results/retrieval_results.json`.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/bench-length-dark.svg">
+  <img alt="Line chart of Recall@5 against conversation length on LongMemEval-M, Bamboo vs BM25. Bamboo: 99.3% at 7K tokens, 87.8% at 31K, 80.9% at 127K, 75.9% at 511K and 70.9% at 1M. BM25: 99.3%, 84.2%, 72.8%, 64.4% and 57.8%." src="../../docs/assets/bench-length-light.svg">
+</picture>
+
 | History (mean tokens) | Bamboo Recall@5 | BM25 Recall@5 | Bamboo NDCG@5 | BM25 NDCG@5 | Bamboo median query |
 |---|---|---|---|---|---|
 | 7K | 99.3% | 99.3% | 99.1% | 98.0% | 0.3 ms |

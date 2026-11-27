@@ -10,8 +10,10 @@ RESULTS_JSON (written by the commands in README.md) holds:
   "curve": [{"tokens": int, "bamboo": float, "bm25": float}, ...]   recall@5, 0-1
   "curve_source": str
 
-Writes OUT_DIR/bench-length-{light,dark}.svg (Recall@5 vs history length,
-shown in the README), OUT_DIR/bench-recall-{light,dark}.svg (Recall@k) and
+Writes OUT_DIR/bench-half-{light,dark}.svg (the README chart: smooth Recall@k,
+top 3-10, with the "half the results" callout), OUT_DIR/bench-length-{light,dark}.svg
+(Recall@5 vs history length), OUT_DIR/bench-recall-{light,dark}.svg
+(Recall@k, top 1-50) and
 OUT_DIR/bench-cards-{light,dark}.svg. Each mode is its own selected palette
 (not an automatic flip), shown on GitHub with <picture> + prefers-color-scheme.
 
@@ -179,6 +181,98 @@ def length_chart(curve, source, t):
     return "\n".join(o)
 
 
+def monotone_path(pts):
+    """Smooth SVG path through pts (x ascending) with monotone cubic
+    (Fritsch-Carlson) interpolation: it passes through every measured point
+    and never overshoots between them."""
+    n = len(pts)
+    dx = [pts[i + 1][0] - pts[i][0] for i in range(n - 1)]
+    sl = [(pts[i + 1][1] - pts[i][1]) / dx[i] for i in range(n - 1)]
+    m = [sl[0]] + [0.0 if sl[i - 1] * sl[i] <= 0 else (sl[i - 1] + sl[i]) / 2 for i in range(1, n - 1)] + [sl[-1]]
+    for i in range(n - 1):
+        if sl[i] == 0:
+            m[i] = m[i + 1] = 0.0
+            continue
+        a, b = m[i] / sl[i], m[i + 1] / sl[i]
+        h = a * a + b * b
+        if h > 9:
+            k = 3 / math.sqrt(h)
+            m[i], m[i + 1] = k * a * sl[i], k * b * sl[i]
+    d = f"M{pts[0][0]:.1f},{pts[0][1]:.1f}"
+    for i in range(n - 1):
+        (x0, y0), (x1, y1) = pts[i], pts[i + 1]
+        d += (f" C{x0 + dx[i] / 3:.1f},{y0 + m[i] * dx[i] / 3:.1f}"
+              f" {x1 - dx[i] / 3:.1f},{y1 - m[i + 1] * dx[i] / 3:.1f} {x1:.1f},{y1:.1f}")
+    return d
+
+
+GRADIENT = {"light": ("#0ea5c6", "#2f6fe0", "#7c4ddb"), "dark": ("#38c6f0", "#4f7df3", "#8f63f5")}
+
+
+def half_chart(points, source, mode, t):
+    """Recall@k for k = 3..10 as two smooth curves on a 50-100% axis. A dotted line joins
+    Bamboo's top-5 point to BM25's top-10 point when they reach the same
+    recall: the same evidence found with half the results."""
+    pts = [p for p in points if 3 <= p["k"] <= 10]
+    ymin = 0.5
+    W, H = 790, 580
+    left, right, top, bottom = 70, 660, 120, 500
+    xmax = 10
+
+    def X(k):
+        return left + k / xmax * (right - left)
+
+    def Y(v):
+        return bottom - (v - ymin) / (1 - ymin) * (bottom - top)
+
+    g = GRADIENT[mode]
+    bam = [(X(p["k"]), Y(p["bamboo"])) for p in pts]
+    bm = [(X(p["k"]), Y(p["bm25"])) for p in pts]
+    # The callout: Bamboo's smallest k whose recall reaches BM25's at k=10.
+    last = pts[-1]
+    half = next((p for p in pts if p["bamboo"] >= last["bm25"] - 1e-9), None)
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
+         f'aria-label="Smooth line chart of Recall at k on LongMemEval-S. '
+         + escape("; ".join(f"top {p['k']}: Bamboo {p['bamboo']*100:.1f}%, BM25 {p['bm25']*100:.1f}%" for p in pts))
+         + (f". Bamboo reaches in its top {half['k']} the recall BM25 reaches in its top {last['k']}" if half else "") + '">',
+         f'<defs><linearGradient id="bamboo-{mode}" gradientUnits="userSpaceOnUse" x1="{left}" y1="0" x2="{right}" y2="0">'
+         f'<stop offset="0" stop-color="{g[0]}"/><stop offset="0.45" stop-color="{g[1]}"/><stop offset="1" stop-color="{g[2]}"/>'
+         f'</linearGradient></defs>',
+         f'<rect x="0.5" y="0.5" width="{W-1}" height="{H-1}" rx="12" fill="{t["surface"]}" stroke="{t["border"]}"/>',
+         f'<g font-family="{FONT}">',
+         f'<text x="32" y="56" font-size="30" font-weight="500" fill="{t["ink"]}">Bamboo retrieval</text>',
+         f'<text x="32" y="82" font-size="13" fill="{t["ink2"]}">Questions with all evidence in the top k sessions (Recall@k, top 3 to 10) · {escape(source)}</text>']
+    # axes: thin, no grid, like a keynote slide
+    o.append(f'<line x1="{left}" y1="{top-10}" x2="{left}" y2="{bottom}" stroke="{t["axis"]}" stroke-width="1.5"/>'
+             f'<line x1="{left}" y1="{bottom}" x2="{right+40}" y2="{bottom}" stroke="{t["axis"]}" stroke-width="1.5"/>')
+    for v in range(50, 101, 10):
+        o.append(f'<text x="{left-10}" y="{Y(v/100)+4:.1f}" font-size="11" fill="{t["ink2"]}" text-anchor="end" style="font-variant-numeric: tabular-nums">{v}%</text>')
+    for k in range(0, xmax + 1, 2):
+        o.append(f'<text x="{X(k):.1f}" y="{bottom+20}" font-size="11" fill="{t["ink2"]}" text-anchor="middle" style="font-variant-numeric: tabular-nums">{k}</text>')
+    o.append(f'<text x="{(left+right)/2:.0f}" y="{bottom+44}" font-size="12" fill="{t["ink2"]}" text-anchor="middle">Sessions returned per question</text>')
+    o.append(f'<text transform="translate(24 {(top+bottom)/2:.0f}) rotate(-90)" font-size="12" fill="{t["ink2"]}" text-anchor="middle">Evidence found</text>')
+    # curves
+    o.append(f'<path d="{monotone_path(bm)}" fill="none" stroke="{t["muted"]}" stroke-width="4" stroke-linecap="round"/>')
+    o.append(f'<path d="{monotone_path(bam)}" fill="none" stroke="url(#bamboo-{mode})" stroke-width="4" stroke-linecap="round"/>')
+    # measured points, small
+    for (x, y) in bm:
+        o.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.5" fill="{t["surface"]}" stroke="{t["muted"]}" stroke-width="1.5"/>')
+    for i, (x, y) in enumerate(bam):
+        o.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.5" fill="{t["surface"]}" stroke="{g[0] if i == 0 else g[1] if i < len(bam) - 1 else g[2]}" stroke-width="1.5"/>')
+    # callout
+    if half:
+        y = Y(last["bm25"])
+        x0, x1 = X(half["k"]), X(last["k"])
+        o.append(f'<line x1="{x0+6:.1f}" y1="{y:.1f}" x2="{x1-6:.1f}" y2="{y:.1f}" stroke="{t["ink"]}" stroke-width="2" stroke-dasharray="0.1 5" stroke-linecap="round"/>')
+        o.append(f'<text x="{x0+12:.1f}" y="{y+19:.1f}" font-size="15" fill="{t["ink"]}">½ the results</text>')
+    # series names at line ends
+    (xb, yb), (xm, ym) = bam[-1], bm[-1]
+    o.append(f'<text x="{xb+14:.1f}" y="{yb+6:.1f}" font-size="16" font-weight="600" fill="{t["ink"]}">Bamboo</text>')
+    o.append(f'<text x="{xm+14:.1f}" y="{ym+6:.1f}" font-size="16" font-weight="600" fill="{t["ink2"]}">BM25</text>')
+    o.append('</g></svg>')
+    return "\n".join(o)
+
+
 def cards_svg(cards, t):
     cols = 3
     rows = math.ceil(len(cards) / cols)
@@ -210,11 +304,13 @@ def main():
     for mode, t in THEMES.items():
         with open(os.path.join(out_dir, f"bench-length-{mode}.svg"), "w") as f:
             f.write(length_chart(r["curve"], r["curve_source"], t))
+        with open(os.path.join(out_dir, f"bench-half-{mode}.svg"), "w") as f:
+            f.write(half_chart(r["recall_at_k"], r["recall_source"], mode, t))
         with open(os.path.join(out_dir, f"bench-recall-{mode}.svg"), "w") as f:
             f.write(recall_chart(r["recall_at_k"], r["recall_source"], t))
         with open(os.path.join(out_dir, f"bench-cards-{mode}.svg"), "w") as f:
             f.write(cards_svg(r["cards"], t))
-    print(f"wrote 6 SVGs to {out_dir}")
+    print(f"wrote 8 SVGs to {out_dir}")
 
 
 if __name__ == "__main__":
