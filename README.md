@@ -5,6 +5,11 @@
 
 Bamboo gives your agents a long-term memory: facts, entities and their links, searchable by keyword, vector and graph through openCypher. Everything is stored in object storage, so a single bucket is the whole database.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-cards-dark.svg">
+  <img alt="Bamboo on LongMemEval: 82.3% Recall@5 and 89.3% Recall@10 on LongMemEval-S with a 1.6 ms median query; 70.9% Recall@5 at 1M tokens on LongMemEval-M, 13.1 points ahead of BM25, with a 45 ms median query" src="docs/assets/bench-cards-light.svg">
+</picture>
+
 ## Why Bamboo
 
 1. **Low cost.** Memory lives in object storage at object-storage prices. RAM and local disk are only a cache, so there is no database cluster or replicated disk to run.
@@ -16,16 +21,11 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 ## Benchmark
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-cards-dark.svg">
-  <img alt="Bamboo on LongMemEval: 82.3% Recall@5 and 89.3% Recall@10 on LongMemEval-S with a 1.6 ms median query; 70.9% Recall@5 at 1M tokens on LongMemEval-M, 13.1 points ahead of BM25, with a 45 ms median query" src="docs/assets/bench-cards-light.svg">
-</picture>
-
-<picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-length-dark.svg">
   <img alt="Line chart of Recall@5 against conversation length. Bamboo: 99.3% at 7K tokens, 87.8% at 31K, 80.9% at 127K, 75.9% at 511K and 70.9% at 1M. LongMemEval BM25 baseline: 99.3%, 84.2%, 72.8%, 64.4% and 57.8%." src="docs/assets/bench-length-light.svg">
 </picture>
 
-These are retrieval scores on [LongMemEval](https://github.com/xiaowu0162/longmemeval): is all the evidence for a question in Bamboo's top results? They were measured with LongMemEval's own scoring code, against LongMemEval's BM25 baseline. As conversation history grows from 7K to 1M tokens, Bamboo's lead over BM25 grows from 0 to 13 points.
+The cards above and this chart are retrieval scores on [LongMemEval](https://github.com/xiaowu0162/longmemeval): is all the evidence for a question in Bamboo's top results? They were measured with LongMemEval's own scoring code, against LongMemEval's BM25 baseline. As conversation history grows from 7K to 1M tokens, Bamboo's lead over BM25 grows from 0 to 13 points.
 
 **Answer accuracy:** an LLM answers from the retrieved memory, and another LLM grades the answer.
 
