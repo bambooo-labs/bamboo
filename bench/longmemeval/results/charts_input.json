@@ -49,8 +49,8 @@
       "bench": "LongMemEval-S \u00b7 DeepSeek"
     },
     {
-      "value": "93%",
-      "label": "Of perfect-memory accuracy",
+      "value": "91.0%",
+      "label": "Perfect-memory accuracy",
       "bench": "LongMemEval-S \u00b7 same model"
     },
     {

@@ -125,7 +125,7 @@ Bamboo's answer accuracy was measured on **all 500 questions** of `LongMemEval_S
 
 **What it shows:**
 
-- **Bamboo reaches 93% of perfect-memory accuracy** with the same model. It was right on 17 questions where perfect memory was wrong, and wrong on 49 where perfect memory was right.
+- **Bamboo is 6.4 points below perfect memory** (84.6% vs 91.0%) with the same model. It was right on 17 questions where perfect memory was wrong, and wrong on 49 where perfect memory was right.
 - **The gap is in multi-session and temporal-reasoning questions.** These need every related session, and keyword search misses sessions that describe the same thing in other words: for "order of my trips", two of three trip sessions can rank outside the top 10. Hybrid (keyword + vector) retrieval targets exactly this.
 - **Preference questions** score higher with Bamboo than with perfect memory (60.0% vs 53.3%), and the model finds them hard either way.
 - **The margin of error** on 500 questions is about ±3.2 points for Bamboo and ±2.5 for perfect memory.

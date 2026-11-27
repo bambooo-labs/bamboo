@@ -1,12 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="790" height="304" viewBox="0 0 790 304" role="img" aria-label="Bamboo benchmark results: 84.6% Answer accuracy (LongMemEval-S · DeepSeek); 93% Of perfect-memory accuracy (LongMemEval-S · same model); 82.3% Recall@5, all evidence found (LongMemEval-S); 70.9% Recall@5 at 1M tokens (LongMemEval-M); +22.7% Recall gain over BM25 (LongMemEval-M · 1M tokens); 1.6 ms Median query time (LongMemEval-S · 100K tokens)">
+<svg xmlns="http://www.w3.org/2000/svg" width="790" height="304" viewBox="0 0 790 304" role="img" aria-label="Bamboo benchmark results: 84.6% Answer accuracy (LongMemEval-S · DeepSeek); 91.0% Perfect-memory accuracy (LongMemEval-S · same model); 82.3% Recall@5, all evidence found (LongMemEval-S); 70.9% Recall@5 at 1M tokens (LongMemEval-M); +22.7% Recall gain over BM25 (LongMemEval-M · 1M tokens); 1.6 ms Median query time (LongMemEval-S · 100K tokens)">
 <rect x="0.5" y="0.5" width="789" height="303" rx="12" fill="#191919" stroke="rgba(255,255,255,0.10)"/>
 <g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
 <text x="40" y="72" font-size="38" font-weight="600" fill="#efefef">84.6%</text>
 <text x="40" y="100" font-size="14" fill="#9c9c9c">Answer accuracy</text>
 <text x="40" y="128" font-size="11" letter-spacing="1.2" fill="#9c9c9c">LONGMEMEVAL-S · DEEPSEEK</text>
 <line x1="270" y1="32" x2="270" y2="140" stroke="#303030" stroke-width="1"/>
-<text x="290" y="72" font-size="38" font-weight="600" fill="#efefef">93%</text>
-<text x="290" y="100" font-size="14" fill="#9c9c9c">Of perfect-memory accuracy</text>
+<text x="290" y="72" font-size="38" font-weight="600" fill="#efefef">91.0%</text>
+<text x="290" y="100" font-size="14" fill="#9c9c9c">Perfect-memory accuracy</text>
 <text x="290" y="128" font-size="11" letter-spacing="1.2" fill="#9c9c9c">LONGMEMEVAL-S · SAME MODEL</text>
 <line x1="520" y1="32" x2="520" y2="140" stroke="#303030" stroke-width="1"/>
 <text x="540" y="72" font-size="38" font-weight="600" fill="#efefef">82.3%</text>
