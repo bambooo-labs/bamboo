@@ -111,6 +111,19 @@ def main():
     client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY") or "proxy-injected",
                     base_url=args.base_url, max_retries=8, timeout=600)
 
+    # Provenance: which model the endpoint says it is serving.
+    meta_file = os.path.join(args.out, "run_meta.json")
+    meta = json.load(open(meta_file)) if os.path.exists(meta_file) else {}
+    try:
+        names = {m.id: (m.model_extra or {}).get("name", m.id) for m in client.models.list().data}
+    except Exception:  # e.g. a mock server without /models
+        names = {}
+    meta.update({"base_url": args.base_url, "reader_model_id": args.model, "judge_model_id": judge_model,
+                 "reader_model_name": names.get(args.model), "judge_model_name": names.get(judge_model),
+                 "effort": args.effort, "retriever_type": args.retriever_type, "topk": args.topk})
+    meta.setdefault("served", {})
+    print(f"model {args.model} = {names.get(args.model, 'unknown name')}", flush=True)
+
     with open(args.retrieval_log) as f:
         head = f.read(1)
         f.seek(0)
@@ -141,6 +154,10 @@ def main():
             model=model, messages=[{"role": "user", "content": prompt}], temperature=0,
             max_tokens=max_tokens, n=1, extra_body={"reasoning_effort": args.effort})
         account(role, model, r.usage)
+        with lock:
+            fp = getattr(r, "system_fingerprint", None) or "none"
+            meta["served"].setdefault(f"{role}:{r.model}", {})
+            meta["served"][f"{role}:{r.model}"][fp] = meta["served"][f"{role}:{r.model}"].get(fp, 0) + 1
         return (r.choices[0].message.content or "").strip()
 
     gen_len = 800  # LongMemEval's Chain-of-Note answer budget
@@ -185,6 +202,7 @@ def main():
                     json.dump(usage, open(usage_file, "w"), indent=2)
                 print(f"{n}/{len(todo)} done ({time.time() - t0:.0f}s), {len(errors)} errors", flush=True)
     json.dump(usage, open(usage_file, "w"), indent=2)
+    json.dump(meta, open(meta_file, "w"), indent=2)
     if errors:
         print("errors:", json.dumps(errors[:5], indent=1))
         sys.exit(1)

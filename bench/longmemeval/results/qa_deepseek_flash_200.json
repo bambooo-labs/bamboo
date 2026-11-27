@@ -1300,5 +1300,20 @@
    "oracle_correct": true,
    "bamboo_answer": "Relevant information from the chat history:\n- In Session 3, I advised that tea tree oil should not be applied directly to the skin.\n- It should be diluted with a carrier oil such as coconut oil, jojoba oil, or almond oil.\n- The recommended dilution ratio given was **1:10**.\n\nAnswer: The recommended ratio is **1 part tea tree oil to 10 parts carrier oil (1:10)**."
   }
- ]
+ ],
+ "model": {
+  "api_model_id": "deepseek-flash",
+  "model_name": "DeepSeek-V4.1-Flash",
+  "how_verified": "DeepSeek's /models endpoint on 2026-11-27 lists deepseek-flash as DeepSeek-V4.1-Flash, the only Flash model offered (the other is deepseek-v4-pro). Requests that day were served as deepseek-flash with system_fingerprint bc19ba97cbe016479903222bb1578db6. The 200-question runs predate per-response fingerprint logging; run_qa_compat.py now records the served model and fingerprint in run_meta.json.",
+  "used_for": [
+   "answering",
+   "grading"
+  ],
+  "settings": {
+   "temperature": 0,
+   "reasoning_effort": "low",
+   "reader_max_tokens": 2000,
+   "judge_max_tokens": 200
+  }
+ }
 }
