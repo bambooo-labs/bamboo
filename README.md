@@ -24,15 +24,17 @@ Measured on [LongMemEval](https://github.com/xiaowu0162/longmemeval) (`LongMemEv
 | **Bamboo** | **82.3%** | **85.6%** |
 | LongMemEval's BM25 baseline | 74.2% | 77.1% |
 
-**Answer accuracy:** GPT-4o answers from the retrieved memory, and GPT-4o grades the answer.
+**Answer accuracy:** an LLM answers from the retrieved memory, and another LLM grades the answer.
 
-| | Accuracy |
-|---|---|
-| **Bamboo** (top 10 sessions) | ready to run, waiting for API credits |
-| Zep (built on Graphiti) | 71.2% |
-| Full chat history in the prompt | 60.2% |
+| | Accuracy | How it was measured |
+|---|---|---|
+| **Bamboo** (top 10 sessions) | ready to run, waiting for API credits | GPT-4o answers, GPT-4o grades |
+| Zep (built on Graphiti) | 71.2% | GPT-4o answers, GPT-4o grades ([Zep paper](https://arxiv.org/abs/2501.13956)) |
+| Mem0, 2026 algorithm | 94.4% | self-reported by Mem0; answer and grading models not stated |
+| Mem0, independent run | 66.4% | MemOS leaderboard |
+| Full chat history in the prompt | 60.2% | GPT-4o answers, GPT-4o grades ([Zep paper](https://arxiv.org/abs/2501.13956)) |
 
-Bamboo ranks 500 questions in about 20 seconds, at 3–10 ms per query. The Zep and full-history numbers come from the [Zep paper](https://arxiv.org/abs/2501.13956). Bamboo's answer accuracy will be measured with LongMemEval's own reader and judge, unmodified. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
+Each system was measured with different models and settings, so only rows with the same setup compare directly. Bamboo will be measured with LongMemEval's own answer and grading scripts, unmodified, the same setup Zep used. Bamboo ranks 500 questions in about 20 seconds, at 3–10 ms per query. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
 
 ## Setup
 

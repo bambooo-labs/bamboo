@@ -64,6 +64,9 @@ Both LongMemEval scripts run **unmodified**. This is the setup Zep used for its 
 | Zep | GPT-4o-mini | 63.8% | [Zep paper](https://arxiv.org/abs/2501.13956) |
 | Full chat history in the prompt (no memory system) | GPT-4o | 60.2% | [Zep paper](https://arxiv.org/abs/2501.13956) |
 | Full chat history in the prompt (no memory system) | GPT-4o-mini | 55.4% | [Zep paper](https://arxiv.org/abs/2501.13956) |
+| Mem0, 2026 "token-efficient" algorithm | not stated | 94.4% (about 6,800 tokens per question), self-reported | [Mem0 research](https://mem0.ai/research), [announcement](https://mem0.ai/blog/mem0-the-token-efficient-memory-algorithm) |
+| Mem0, previous algorithm | not stated | 67.8%, self-reported | [Mem0 announcement](https://mem0.ai/blog/mem0-the-token-efficient-memory-algorithm) |
+| Mem0, independent run | not stated | 66.4% | MemOS leaderboard, as cited in [MemReader (arXiv 2604.07877)](https://arxiv.org/pdf/2604.07877) |
 
 The pipeline has been run end to end on all 500 questions against a local stand-in for the OpenAI API (`qa/mock_openai.py`), with no errors and no prompt truncation. That run measured 14.1M reader prompt tokens, which sets the cost estimates above.
 
@@ -71,7 +74,9 @@ The pipeline has been run end to end on all 500 questions against a local stand-
 
 - Zep evaluated the original `LongMemEval_S`; this benchmark uses the 2025 cleaned release.
 - Retrieval depth and prompt format differ between systems, so a gap of a few points is not meaningful.
-- Other vendors (Mem0, Supermemory and others) publish self-reported accuracies that independent re-runs do not reproduce. Their reader, judge and retrieval depth all differ ([overview](https://agentsystems.blog/agent-memory-benchmark)), so they are not listed.
+- **Mem0's numbers can't be compared directly with Zep's or Bamboo's.** Mem0's 94.4% is self-reported, and the reader and judge models are not stated on Mem0's pages. Independent re-runs of Mem0 land much lower (66.4%), close to Mem0's own figure for its previous algorithm (67.8%). Some of the gap may also come from its retrieval budget: about 6,800 tokens per question, against about 28,000 for Bamboo's top 10 sessions.
+- Other vendors (Supermemory and others) publish self-reported accuracies that independent re-runs do not reproduce. Their reader, judge and retrieval depth all differ ([overview](https://agentsystems.blog/agent-memory-benchmark)), so they are not listed.
+- **A true head-to-head with Mem0** would run Mem0's open-source library through the same LongMemEval reader and judge as Bamboo. Mem0 calls an LLM to extract memories from every session, so ingesting all 500 histories (about 57M tokens) costs roughly $15 with GPT-4o-mini or about $180 with GPT-4o, on top of the answer and grading cost.
 
 ## Findings for Bamboo
 
