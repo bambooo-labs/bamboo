@@ -1,4 +1,4 @@
-# LongMemEval retrieval benchmark
+# LongMemEval retrieval benchmark for Bamboo
 
 This measures how well `ogm`'s memory procedures find the evidence for [LongMemEval](https://github.com/xiaowu0162/longmemeval) questions (ICLR 2025, MIT licence). It covers the **retrieval** half of the benchmark: no LLM is involved, and the metrics come from LongMemEval's own `eval_utils.py`.
 
@@ -43,6 +43,19 @@ Each of the 500 questions comes with its own history of about 48 timestamped cha
 ² Without vectors, entity edges or differing confidence, and with recency measured from today (every 2023 session is equally old), `memory.recall` produces exactly the same ranking as `memory.keyword`.
 
 ³ The `memory.recall` option `as_of` is set to the question date. See findings 1 and 2.
+
+## How this compares with other memory systems
+
+Graph-memory products report LongMemEval **answer accuracy**. An LLM answers each question from the memory it retrieved, and GPT-4o judges the answer. The scores above are **retrieval** scores instead: did the evidence come back in the top k? The two measure different things and should not be compared directly.
+
+| System | Metric | `LongMemEval_S` result | Source |
+|---|---|---|---|
+| Zep (built on Graphiti, a temporal knowledge graph) | Answer accuracy, GPT-4o reader | 71.2% (full-context baseline: 60.2%) | [Zep paper, Rasmussen et al. 2025](https://arxiv.org/abs/2501.13956) |
+| Zep | Answer accuracy, GPT-4o-mini reader | 63.8% (full-context baseline: 55.4%) | [Zep paper](https://arxiv.org/abs/2501.13956) |
+| Bamboo `memory.keyword` | Retrieval Recall_all@5 / NDCG@5 (session level) | 82.3% / 85.6% | this benchmark |
+| LongMemEval reference BM25 | Retrieval Recall_all@5 / NDCG@5 (session level) | 74.2% / 77.1% | this benchmark |
+
+Other vendors (Mem0, Supermemory and others) publish self-reported LongMemEval accuracies. Independent re-runs disagree with them substantially, and with each other, because the reader model, judge and retrieval depth all differ ([overview](https://agentsystems.blog/agent-memory-benchmark)). To put Bamboo in the same table, the next step is LongMemEval's own QA evaluation (`evaluate_qa.py`) with a GPT-4o reader over Bamboo's retrieved memories. That needs an OpenAI key with credits.
 
 ## Findings for ogm
 

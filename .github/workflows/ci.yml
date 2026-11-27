@@ -15,7 +15,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Keep in sync with the coverage badge and table in README.md.
+  # Keep in sync with the README.md badge and the docs/REFERENCE.md table.
   MIN_LINE_COVERAGE: 89
 
 jobs:
