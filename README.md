@@ -7,7 +7,7 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-cards-dark.svg">
-  <img alt="Bamboo on LongMemEval: 86.5% answer accuracy on LongMemEval-S with DeepSeek, 96% of perfect-memory accuracy with the same model, 82.3% Recall@5, 70.9% Recall@5 at 1M tokens on LongMemEval-M (13.1 points ahead of BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
+  <img alt="Bamboo on LongMemEval: 84.6% answer accuracy on LongMemEval-S with DeepSeek, 93% of perfect-memory accuracy with the same model, 82.3% Recall@5, 70.9% Recall@5 at 1M tokens on LongMemEval-M (13.1 points ahead of BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
 </picture>
 
 ## Why Bamboo
@@ -31,13 +31,13 @@ The cards above and this chart are retrieval scores on [LongMemEval](https://git
 
 | | Accuracy |
 |---|---|
-| **Bamboo** (top 10 sessions) | **86.5%** |
-| Perfect memory (only the true evidence) | 90.0% |
+| **Bamboo** (top 10 sessions) | **84.6%** |
+| Perfect memory (only the true evidence) | 91.0% |
 | Zep (built on Graphiti) | 71.2% |
 | Mem0 | 66.4% |
 | Full chat history in the prompt | 60.2% |
 
-Bamboo and perfect memory were measured on the same 200 questions with DeepSeek-V4.1-Flash: Bamboo reaches **96% of perfect-memory accuracy**, with a margin of error of about ±4.7 points. The other rows are published results that used other answering models, so they map the field rather than compete head to head. Zep and full history used GPT-4o ([Zep paper](https://arxiv.org/abs/2501.13956)); Mem0 is an independent run from the MemOS leaderboard. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
+Bamboo and perfect memory were measured on all 500 questions with DeepSeek-V4.1-Flash: Bamboo reaches **93% of perfect-memory accuracy**, with a margin of error of about ±3.2 points. The other rows are published results that used other answering models, so they map the field rather than compete head to head. Zep and full history used GPT-4o ([Zep paper](https://arxiv.org/abs/2501.13956)); Mem0 is an independent run from the MemOS leaderboard. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
 
 ## Setup
 
