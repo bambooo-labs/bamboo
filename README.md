@@ -27,6 +27,17 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 
 This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longmemeval): is all the evidence for a question in the top 5 results? Both lines are real measurements, scored with LongMemEval's own code against its BM25 baseline. With short histories both find almost everything. As history grows to 1M tokens, BM25 drops to 57.8% while Bamboo holds 70.9%, a lead of **13.1 points** (22.7% more questions answered with full evidence).
 
+**Against plain vector search** (LongMemEval-S, 419 questions, everyone using the same local `bge-base-en-v1.5` embeddings):
+
+| Evidence found in the top … | 1 | 3 | 5 | 10 |
+|---|---|---|---|---|
+| BM25 (LongMemEval baseline) | 17.9% | 65.4% | 74.2% | 82.3% |
+| Plain vector search (exact cosine) | 23.2% | 80.7% | 90.5% | 95.5% |
+| **Bamboo vector** (`memory.vector`) | 23.2% | 80.7% | **90.9%** | **95.9%** |
+| **Bamboo hybrid** (`memory.recall`) | **23.9%** | **81.9%** | 88.5% | 94.5% |
+
+Bamboo's vector search matches exact vector search, even though it stores vectors as int8. Its hybrid search puts the right session first more often, but at top 5 and 10 plain vectors still lead; [details](bench/longmemeval/README.md#with-embeddings-plain-vector-search-vs-bamboo).
+
 **Answer accuracy:** an LLM answers each question from the retrieved memory, and an LLM grades the answer, using LongMemEval's own prompts.
 
 | | Accuracy |
