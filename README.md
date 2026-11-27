@@ -24,7 +24,15 @@ On the [LongMemEval](https://github.com/xiaowu0162/longmemeval) retrieval benchm
 
 A 500-question run takes about 20 seconds, at 3–10 ms per query. Vector and hybrid scores are next.
 
-Other memory systems such as Zep, which is built on Graphiti, publish *answer accuracy* instead: an LLM answers from the retrieved memory and GPT-4o grades it. Zep reports 71.2% with GPT-4o. That is a different metric from the retrieval scores above, so the two can't be compared directly. Details, per-question-type results, comparisons and how to reproduce them are in [`bench/longmemeval`](bench/longmemeval/README.md).
+Other memory systems publish *answer accuracy* instead: an LLM answers from the retrieved memory and GPT-4o grades the answer.
+
+| `LongMemEval_S` answer accuracy, GPT-4o reader | Accuracy |
+|---|---|
+| Bamboo (`memory.keyword`, top 10 sessions) | run ready, waiting for API credits |
+| Zep (built on Graphiti) | 71.2% |
+| Full chat history in the prompt, no memory system | 60.2% |
+
+Bamboo's answer-accuracy run uses LongMemEval's own reader and judge, unmodified. The Zep and full-history numbers are from the [Zep paper](https://arxiv.org/abs/2501.13956). Details, per-question-type results and how to reproduce everything are in [`bench/longmemeval`](bench/longmemeval/README.md).
 
 ## Setup
 

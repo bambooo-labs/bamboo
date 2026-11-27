@@ -44,18 +44,34 @@ Each of the 500 questions comes with its own history of about 48 timestamped cha
 
 ³ The `memory.recall` option `as_of` is set to the question date. See findings 1 and 2.
 
-## How this compares with other memory systems
+## Answer accuracy and other memory systems
 
-Graph-memory products report LongMemEval **answer accuracy**. An LLM answers each question from the memory it retrieved, and GPT-4o judges the answer. The scores above are **retrieval** scores instead: did the evidence come back in the top k? The two measure different things and should not be compared directly.
+Graph-memory products report LongMemEval **answer accuracy**. An LLM answers each question from the memory it retrieved, and GPT-4o judges the answer. The tables above are **retrieval** scores instead (did the evidence come back in the top k?), so they can't be compared with those products directly.
 
-| System | Metric | `LongMemEval_S` result | Source |
+To compare like with like, `qa/run_qa.sh` measures Bamboo's answer accuracy the same way:
+
+- **Retrieval:** Bamboo's `memory.keyword` picks the top 10 sessions for each question.
+- **Answers:** LongMemEval's own reader (`run_generation.py`, Chain-of-Note) answers from those sessions with GPT-4o.
+- **Grading:** LongMemEval's own judge (`evaluate_qa.py`, GPT-4o) grades every answer.
+
+Both LongMemEval scripts run **unmodified**. This is the setup Zep used for its published result.
+
+| System | Reader | `LongMemEval_S` answer accuracy | Source |
 |---|---|---|---|
-| Zep (built on Graphiti, a temporal knowledge graph) | Answer accuracy, GPT-4o reader | 71.2% (full-context baseline: 60.2%) | [Zep paper, Rasmussen et al. 2025](https://arxiv.org/abs/2501.13956) |
-| Zep | Answer accuracy, GPT-4o-mini reader | 63.8% (full-context baseline: 55.4%) | [Zep paper](https://arxiv.org/abs/2501.13956) |
-| Bamboo `memory.keyword` | Retrieval Recall_all@5 / NDCG@5 (session level) | 82.3% / 85.6% | this benchmark |
-| LongMemEval reference BM25 | Retrieval Recall_all@5 / NDCG@5 (session level) | 74.2% / 77.1% | this benchmark |
+| **Bamboo `memory.keyword`, top 10 sessions** | GPT-4o | **pending: needs OpenAI credits (about $38)** | `qa/run_qa.sh` |
+| **Bamboo `memory.keyword`, top 10 sessions** | GPT-4o-mini | **pending: needs OpenAI credits (about $2.50)** | `qa/run_qa.sh` |
+| Zep (built on Graphiti, a temporal knowledge graph) | GPT-4o | 71.2% | [Zep paper, Rasmussen et al. 2025](https://arxiv.org/abs/2501.13956) |
+| Zep | GPT-4o-mini | 63.8% | [Zep paper](https://arxiv.org/abs/2501.13956) |
+| Full chat history in the prompt (no memory system) | GPT-4o | 60.2% | [Zep paper](https://arxiv.org/abs/2501.13956) |
+| Full chat history in the prompt (no memory system) | GPT-4o-mini | 55.4% | [Zep paper](https://arxiv.org/abs/2501.13956) |
 
-Other vendors (Mem0, Supermemory and others) publish self-reported LongMemEval accuracies. Independent re-runs disagree with them substantially, and with each other, because the reader model, judge and retrieval depth all differ ([overview](https://agentsystems.blog/agent-memory-benchmark)). To put Bamboo in the same table, the next step is LongMemEval's own QA evaluation (`evaluate_qa.py`) with a GPT-4o reader over Bamboo's retrieved memories. That needs an OpenAI key with credits.
+The pipeline has been run end to end on all 500 questions against a local stand-in for the OpenAI API (`qa/mock_openai.py`), with no errors and no prompt truncation. That run measured 14.1M reader prompt tokens, which sets the cost estimates above.
+
+**Caveats when reading the comparison:**
+
+- Zep evaluated the original `LongMemEval_S`; this benchmark uses the 2025 cleaned release.
+- Retrieval depth and prompt format differ between systems, so a gap of a few points is not meaningful.
+- Other vendors (Mem0, Supermemory and others) publish self-reported accuracies that independent re-runs do not reproduce. Their reader, judge and retrieval depth all differ ([overview](https://agentsystems.blog/agent-memory-benchmark)), so they are not listed.
 
 ## Findings for Bamboo
 
@@ -72,7 +88,7 @@ Other vendors (Mem0, Supermemory and others) publish self-reported LongMemEval a
 
 - **Vector and hybrid retrieval.** These need embeddings, which Bamboo stores and searches but does not compute. `embed_openai.py` is ready and tested with placeholder vectors (`--fake`). The OpenAI account used in development returned `insufficient_quota`. Embedding `LongMemEval_S` costs about **$0.22**: ~112k distinct texts, ~11M tokens with `text-embedding-3-small` at 768 dimensions.
 - **Graph expansion and `memory.invalidate`.** Raw transcripts contain no entities or supersession links. Measuring these needs an LLM extraction step first.
-- **Answer accuracy** (LongMemEval's GPT-4o-judged QA). This needs a reader LLM and an OpenAI key.
+- **Answer accuracy.** `qa/run_qa.sh` is ready and tested end to end; it needs OpenAI credits. See the section above.
 
 ## Reproducing
 
@@ -107,6 +123,14 @@ python embed_openai.py out/emb.bin out/corpus_turn.jsonl out/corpus_session.json
 
 `memory.recall` options under test can be set with `--hops`, `--as-of-query-time`, `--w-recency` and `--half-life-days`.
 
+Answer accuracy (LongMemEval's reader and GPT-4o judge, run on Bamboo's session rankings):
+
+```bash
+pip install 'openai==1.35.1' 'httpx<0.28' backoff tiktoken transformers
+qa/run_qa.sh /path/to/longmemeval data/longmemeval_s_cleaned.json out/bamboo_keyword_session.ranks.jsonl out/qa_gpt4o gpt-4o 10
+qa/run_qa.sh /path/to/longmemeval data/longmemeval_s_cleaned.json out/bamboo_keyword_session.ranks.jsonl out/qa_mock gpt-4o 10 --mock   # free dry run + cost estimate
+```
+
 ## Files
 
 | File | Purpose |
@@ -117,3 +141,7 @@ python embed_openai.py out/emb.bin out/corpus_turn.jsonl out/corpus_session.json
 | `baseline_bm25.py` | LongMemEval's `flat-bm25`, reproduced without its torch and multi-GPU harness. |
 | `embed_openai.py` | Embedding cache builder (de-duplicates texts, resumable, standard library only). |
 | `lme_common.py` | Shared corpus construction and scoring helpers. |
+| `qa/run_qa.sh` | Answer accuracy: retrieval log, then LongMemEval's reader and GPT-4o judge, then a summary. `--mock` runs it for free and estimates the cost. |
+| `qa/make_retrieval_log.py` | Converts Bamboo rankings into LongMemEval's retrieval-log format. |
+| `qa/summarize_qa.py` | Overall, task-averaged and per-type accuracy (as `print_qa_metrics.py` computes them), shown next to published results. |
+| `qa/mock_openai.py` | Local stand-in for the OpenAI API, used to test the pipeline and count tokens. |
