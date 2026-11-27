@@ -1853,6 +1853,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ogm-bench"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures",
+ "ogm-core",
+ "ogm-engine",
+ "serde",
+ "serde_json",
+ "slatedb",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ogm-cli"
 version = "0.2.0"
 dependencies = [

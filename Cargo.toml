@@ -8,6 +8,7 @@ members = [
   "crates/ogm-engine",
   "crates/ogm-gateway",
   "crates/ogm-cli",
+  "crates/ogm-bench",
 ]
 
 [workspace.package]

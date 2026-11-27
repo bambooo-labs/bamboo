@@ -1,6 +1,6 @@
 # Graph Memory (`ogm`)
 
-[![Coverage](https://img.shields.io/badge/coverage-89.9%25-97ca00)](#coverage)
+[![Coverage](https://img.shields.io/badge/coverage-90.2%25-97ca00)](#coverage)
 
 Graph Memory is a property-graph database and hybrid memory store for AI agents. You query it with openCypher only. It is written entirely in Rust and stores everything in object storage through an unmodified [SlateDB](https://slatedb.io), with [foyer](https://github.com/foyer-rs/foyer) as the cache.
 
@@ -37,6 +37,7 @@ crates/
   ogm-engine    partition writer, readers, graph transactions, executor, memory.* procedures
   ogm-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out
   ogm-cli       the `ogm` binary
+  ogm-bench     retrieval benchmark harness (LongMemEval); not shipped
 proto/ogm/v1/gateway.proto   gRPC service definition
 config/                      local-dev.toml (laptop) and cloudflare-r2.toml (cloud)
 ```
@@ -219,7 +220,7 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **89.9%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+Line coverage is **90.2%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
 
 | Crate | Line coverage |
 |---|---|
@@ -230,7 +231,8 @@ Line coverage is **89.9%** (measured with [`cargo-llvm-cov`](https://github.com/
 | `ogm-engine` | 88.7% |
 | `ogm-gateway` | 94.8% |
 | `ogm-cli` | 53.5% |
-| **Total** | **89.9%** |
+| `ogm-bench` | 95.0% |
+| **Total** | **90.2%** |
 
 `ogm-cli` is lower because most of it is `main` and its role loops, which `crates/ogm-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 
@@ -243,6 +245,10 @@ cargo llvm-cov --workspace --summary-only
 ```
 
 CI runs the same command on every push and pull request. The coverage job fails if line coverage drops below 89%. When coverage changes, update the badge at the top of this file and the table above.
+
+## Benchmarks
+
+On the [LongMemEval](https://github.com/xiaowu0162/longmemeval) retrieval benchmark (`LongMemEval_S`, one document per session), `memory.keyword` gets **Recall_all@5 0.823 and NDCG@5 0.856**. LongMemEval's reference BM25 gets 0.742 and 0.771. Each 500-question run takes about 20 seconds. Vector and hybrid retrieval have not been measured yet. Methodology, per-question-type results, findings and reproduction steps are in [`bench/longmemeval/README.md`](bench/longmemeval/README.md).
 
 ## Phase 1 scope
 

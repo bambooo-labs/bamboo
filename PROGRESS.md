@@ -449,6 +449,17 @@ bugs below, which are fixed with regression tests.
 | ogm-cli | 7 |
 | **Total** | **285** |
 
+## LongMemEval retrieval benchmark — ✅ (keyword); vectors pending
+
+`crates/ogm-bench` and `bench/longmemeval/` run LongMemEval's retrieval
+evaluation against ogm, scored with LongMemEval's own `eval_utils.py` (the
+scorer reproduces the reference baseline's metrics exactly). On
+`LongMemEval_S`, `memory.keyword` reaches session Recall_all@5 0.823 /
+NDCG@5 0.856 (reference BM25: 0.742 / 0.771), on par with a properly
+tokenised BM25. Vector and hybrid runs are wired up and tested with fake
+embeddings but await OpenAI credits. Results and findings:
+`bench/longmemeval/README.md`.
+
 ## Known limitations / Phase 2 candidates
 
 * mTLS client principals (bearer tokens only today).
@@ -469,3 +480,9 @@ bugs below, which are fixed with regression tests.
   `toString()` / list literals); `toInteger('4.2')` returns `null`.
 * `-9223372036854775808` (`i64::MIN`) cannot be written as a literal; pass it
   as a parameter.
+* `memory.recall`: the recency term (`w_recency` 0.20, 30-day half-life) can
+  outweigh relevance because RRF compresses relevance into ranks (LongMemEval
+  knowledge-update Recall_all@5 0.972 → 0.569 with `as_of` at question time);
+  `as_of` also couples the time-travel filter with the recency reference.
+  Candidates: lower default weight / longer half-life, score-aware fusion, a
+  separate `recency_at` option.
