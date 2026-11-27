@@ -168,7 +168,7 @@ pub struct ScopeSet {
     pub principal: String,
     pub teams: BTreeSet<String>,
     pub company: bool,
-    /// Administrative callers bypass visibility (used by `ogm inspect`).
+    /// Administrative callers bypass visibility (used by `bamboo inspect`).
     pub admin: bool,
 }
 

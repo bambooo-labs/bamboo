@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Elastic-2.0
 """Embed every distinct document and question text in prepared corpora with
-the OpenAI embeddings API and write the binary cache `ogm-bench --embeddings`
+the OpenAI embeddings API and write the binary cache `bamboo-bench --embeddings`
 reads. Standard library only.
 
     python embed_openai.py OUT_CACHE PREPARED_JSONL [PREPARED_JSONL ...]

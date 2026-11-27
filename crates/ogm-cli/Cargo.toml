@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [[bin]]
-name = "ogm"
+name = "bamboo"
 path = "src/main.rs"
 
 [dependencies]

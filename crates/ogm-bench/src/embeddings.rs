@@ -72,7 +72,7 @@ impl Embeddings {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic).context("reading header")?;
         if &magic != MAGIC {
-            bail!("not an ogm embedding cache (bad magic)");
+            bail!("not a Bamboo embedding cache (bad magic)");
         }
         let mut b4 = [0u8; 4];
         r.read_exact(&mut b4)?;

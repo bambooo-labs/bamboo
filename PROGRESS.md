@@ -313,7 +313,7 @@ seqs, dedup flag, stats) and `Health`. Compiled by `protox` (pure Rust) +
   `GET /v1/health`, `GET /v1/metrics` (Prometheus text); HTTP/1.1 and h2c;
   stable error JSON `{code, message, retryable}` with HTTP status mapping.
 
-**`ogm` CLI** — `serve` (gateway + writers + snapshot reads + embedded
+**`bamboo` CLI** (binary renamed from `ogm`) — `serve` (gateway + writers + snapshot reads + embedded
 compactor in one process), `gateway`, `writer` (advertises its gRPC endpoint in
 the lease), `reader`, `compactor` (standalone compactor + GC loop),
 `conformance [--json]`, `inspect --prefix` (decoded keys/values via a read-only
@@ -342,7 +342,7 @@ down gracefully (flush, close, release the lease).
     rejected.
   * HTTP end-to-end (auth, idempotency header, errors, health, metrics) and
     gRPC chunked streaming (600 rows → 3 chunks) with error-code mapping.
-* `ogm-cli/tests/cli.rs` (3): the real `ogm serve` binary on a `file://`
+* `ogm-cli/tests/cli.rs` (3): the real `bamboo serve` binary on a `file://`
   directory becomes ready and answers a create + hybrid recall (BM25 + vector,
   with `jira://` provenance) in **< 2 s** total (startup itself ≈ 20 ms);
   restart on the same directory keeps data and idempotency; `inspect` decodes
@@ -436,7 +436,7 @@ bugs below, which are fixed with regression tests.
 * Unit tests for `OgmError` (unique codes, retryability, round-trip), config
   (shipped profiles, defaults, every validation branch, unknown fields),
   router partition resolution, gRPC engine-token authentication, and
-  `ogm inspect` decoding (including corrupt entries).
+  `bamboo inspect` decoding (including corrupt entries).
 
 | Crate | Tests |
 |---|---|
@@ -451,7 +451,7 @@ bugs below, which are fixed with regression tests.
 
 ## LongMemEval retrieval benchmark — ✅ (keyword); vectors pending
 
-`crates/ogm-bench` and `bench/longmemeval/` run LongMemEval's retrieval
+`crates/ogm-bench` (`bamboo-bench`) and `bench/longmemeval/` run LongMemEval's retrieval
 evaluation against ogm, scored with LongMemEval's own `eval_utils.py` (the
 scorer reproduces the reference baseline's metrics exactly). On
 `LongMemEval_S`, `memory.keyword` reaches session Recall_all@5 82.3% /

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Elastic-2.0
-"""Turn a LongMemEval data file into the generic JSONL that `ogm-bench`
+"""Turn a LongMemEval data file into the generic JSONL that `bamboo-bench`
 loads: one line per question with its timestamped documents (user turns or
 concatenated user sessions, built exactly like LongMemEval's flat index).
 
     python prepare.py DATA_JSON {turn,session} OUT_JSONL
 
 Each document carries `h`, the SHA-1 of its text, so embeddings can be cached
-once per distinct text (`embed_openai.py`) and looked up by `ogm-bench`.
+once per distinct text (`embed_openai.py`) and looked up by `bamboo-bench`.
 """
 
 import hashlib

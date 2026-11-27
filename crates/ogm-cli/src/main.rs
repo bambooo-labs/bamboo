@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! `ogm` — the single unified binary.
+//! `bamboo` — the single unified binary (crate `ogm-cli`).
 //!
-//! * `ogm serve`       — Gateway + Writer + Reader + Compactor in one process (Tier 1)
-//! * `ogm gateway`     — stateless HTTP/2 + gRPC gateway (Tier 2)
-//! * `ogm writer`      — fenced partition writer (Tier 2)
-//! * `ogm reader`      — stateless reader (Tier 2)
-//! * `ogm compactor`   — standalone compactor + GC (Tier 2)
-//! * `ogm conformance` — 8-check storage conformance suite
-//! * `ogm inspect`     — dump decoded SlateDB keys/values
+//! * `bamboo serve`       — Gateway + Writer + Reader + Compactor in one process (Tier 1)
+//! * `bamboo gateway`     — stateless HTTP/2 + gRPC gateway (Tier 2)
+//! * `bamboo writer`      — fenced partition writer (Tier 2)
+//! * `bamboo reader`      — stateless reader (Tier 2)
+//! * `bamboo compactor`   — standalone compactor + GC (Tier 2)
+//! * `bamboo conformance` — 8-check storage conformance suite
+//! * `bamboo inspect`     — dump decoded SlateDB keys/values
 
 mod inspect;
 
@@ -31,9 +31,9 @@ use tokio::sync::watch;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "ogm",
+    name = "bamboo",
     version,
-    about = "Graph Memory: object-native openCypher agent memory on SlateDB"
+    about = "Bamboo: graph memory for AI agents, running on object storage"
 )]
 struct Cli {
     #[command(subcommand)]

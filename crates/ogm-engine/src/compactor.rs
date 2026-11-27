@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Elastic-2.0
 //! Standalone Compactor/GC role for disaggregated deployments.
 //!
-//! In single-binary mode (`ogm serve`) the writer runs SlateDB's embedded
+//! In single-binary mode (`bamboo serve`) the writer runs SlateDB's embedded
 //! compactor instead (`engine.embedded_compactor = true`).
 
 use ogm_core::error::Result;

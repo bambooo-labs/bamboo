@@ -5,10 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Retrieval benchmark harness for ogm (LongMemEval and similar corpora)"
+description = "Retrieval benchmark harness for Bamboo (LongMemEval and similar corpora)"
 
 [[bin]]
-name = "ogm-bench"
+name = "bamboo-bench"
 path = "src/main.rs"
 
 [dependencies]

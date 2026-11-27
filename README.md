@@ -39,7 +39,7 @@ cargo build --release
 ### 2. Run locally
 
 ```bash
-./target/release/ogm serve --config config/local-dev.toml
+./target/release/bamboo serve --config config/local-dev.toml
 ```
 
 This serves HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`, and stores data in `/tmp/ogm-local-dev`.
@@ -75,16 +75,16 @@ Export credentials and check the bucket supports everything Bamboo needs:
 ```bash
 export AWS_ACCESS_KEY_ID=...
 export AWS_SECRET_ACCESS_KEY=...
-ogm conformance --config my-team.toml
+bamboo conformance --config my-team.toml
 ```
 
 Start the services:
 
 ```bash
-ogm writer    --config my-team.toml --partition part-01 --listen 0.0.0.0:9092
-ogm reader    --config my-team.toml --listen 0.0.0.0:9091
-ogm compactor --config my-team.toml --partition part-01
-ogm gateway   --config my-team.toml
+bamboo writer    --config my-team.toml --partition part-01 --listen 0.0.0.0:9092
+bamboo reader    --config my-team.toml --listen 0.0.0.0:9091
+bamboo compactor --config my-team.toml --partition part-01
+bamboo gateway   --config my-team.toml
 ```
 
 Clients call the gateway with `Authorization: Bearer <token>`.

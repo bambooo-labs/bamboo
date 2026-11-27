@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! Human-readable decoding of SlateDB keys/values for `ogm inspect`.
+//! Human-readable decoding of SlateDB keys/values for `bamboo inspect`.
 
 use ogm_core::keys::{render_key, Key};
 use ogm_core::model::{

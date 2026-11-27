@@ -1,6 +1,6 @@
 # Bamboo reference
 
-Technical reference for Bamboo (the `ogm` binary): how it works, the HTTP API, supported openCypher, configuration, on-disk layout and development workflow. For setup, see the [README](../README.md).
+Technical reference for Bamboo (the `bamboo` binary): how it works, the HTTP API, supported openCypher, configuration, on-disk layout and development workflow. For setup, see the [README](../README.md).
 
 ## How it works
 
@@ -23,8 +23,8 @@ crates/
   ogm-cypher    hand-written openCypher lexer, parser and planner with guardrails
   ogm-engine    partition writer, readers, graph transactions, executor, memory.* procedures
   ogm-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out
-  ogm-cli       the `ogm` binary
-  ogm-bench     retrieval benchmark harness (LongMemEval); not shipped
+  ogm-cli       the `bamboo` binary
+  ogm-bench     `bamboo-bench`, the retrieval benchmark harness (LongMemEval); not shipped
 proto/ogm/v1/gateway.proto   gRPC service definition
 config/                      local-dev.toml (laptop) and cloudflare-r2.toml (cloud)
 ```
@@ -38,7 +38,7 @@ cargo build --release
 ```
 
 ```bash
-./target/release/ogm serve --config config/local-dev.toml
+./target/release/bamboo serve --config config/local-dev.toml
 ```
 
 The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`:
@@ -121,31 +121,31 @@ export AWS_SECRET_ACCESS_KEY=...
 Check the bucket first:
 
 ```bash
-ogm conformance --config config/cloudflare-r2.toml
+bamboo conformance --config config/cloudflare-r2.toml
 ```
 
 Then start each role:
 
 ```bash
-ogm writer    --config config/cloudflare-r2.toml --partition part-01 --listen 0.0.0.0:9092
+bamboo writer    --config config/cloudflare-r2.toml --partition part-01 --listen 0.0.0.0:9092
 ```
 
 ```bash
-ogm reader    --config config/cloudflare-r2.toml --listen 0.0.0.0:9091
+bamboo reader    --config config/cloudflare-r2.toml --listen 0.0.0.0:9091
 ```
 
 ```bash
-ogm compactor --config config/cloudflare-r2.toml --partition part-01
+bamboo compactor --config config/cloudflare-r2.toml --partition part-01
 ```
 
 ```bash
-ogm gateway   --config config/cloudflare-r2.toml
+bamboo gateway   --config config/cloudflare-r2.toml
 ```
 
 * **Writers** advertise their gRPC endpoint (`gateway.advertise_endpoint`) in `_catalog/leases/<partition>.json`. Gateways read the lease to find the current writer.
 * **Readers** are listed in `gateway.reader_endpoints`.
 * **The gateway** asserts the caller's identity to the writers and readers it forwards to, and authenticates itself with `gateway.engine_token`. Always set this token in production.
-* **`ogm inspect --config … --prefix V/`** prints the decoded SlateDB keys and values of a partition without modifying anything.
+* **`bamboo inspect --config … --prefix V/`** prints the decoded SlateDB keys and values of a partition without modifying anything.
 
 ## Configuration
 

@@ -1,8 +1,8 @@
 # Tier 2: Cloudflare R2 / AWS S3 disaggregated profile.
-#   ogm writer    --config config/cloudflare-r2.toml --partition part-01
-#   ogm reader    --config config/cloudflare-r2.toml
-#   ogm compactor --config config/cloudflare-r2.toml --partition part-01
-#   ogm gateway   --config config/cloudflare-r2.toml
+#   bamboo writer    --config config/cloudflare-r2.toml --partition part-01
+#   bamboo reader    --config config/cloudflare-r2.toml
+#   bamboo compactor --config config/cloudflare-r2.toml --partition part-01
+#   bamboo gateway   --config config/cloudflare-r2.toml
 # Credentials come from the standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env vars.
 
 [storage]
@@ -24,7 +24,7 @@ wal_flush_ms      = 100                       # Batches concurrent writes into f
 lease_ttl_ms      = 15000
 require_params    = true
 default_vec_dims  = 768
-embedded_compactor = false                    # run `ogm compactor` as its own role
+embedded_compactor = false                    # run `bamboo compactor` as its own role
 
 [gateway]
 http_listen        = "0.0.0.0:8080"

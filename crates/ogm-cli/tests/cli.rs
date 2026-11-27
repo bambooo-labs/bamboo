@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! Single-binary smoke tests: `ogm serve` must start and answer a recall in
+//! Single-binary smoke tests: `bamboo serve` must start and answer a recall in
 //! under two seconds on local disk; `conformance` and `inspect` work offline.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_ogm")
+    env!("CARGO_BIN_EXE_bamboo")
 }
 
 fn write_config(dir: &std::path::Path) -> std::path::PathBuf {

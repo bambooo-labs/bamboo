@@ -1,10 +1,10 @@
 # LongMemEval retrieval benchmark for Bamboo
 
-This measures how well `ogm`'s memory procedures find the evidence for [LongMemEval](https://github.com/xiaowu0162/longmemeval) questions (ICLR 2025, MIT licence). It covers the **retrieval** half of the benchmark: no LLM is involved, and the metrics come from LongMemEval's own `eval_utils.py`.
+This measures how well Bamboo's memory procedures find the evidence for [LongMemEval](https://github.com/xiaowu0162/longmemeval) questions (ICLR 2025, MIT licence). It covers the **retrieval** half of the benchmark: no LLM is involved, and the metrics come from LongMemEval's own `eval_utils.py`.
 
 ## Results: `LongMemEval_S` (cleaned), keyword retrieval
 
-Each of the 500 questions comes with its own history of about 48 timestamped chat sessions. Every history is loaded into a fresh in-memory `ogm` engine through ordinary Cypher writes, and the question is asked through a memory procedure. As in LongMemEval's own retrieval script, the corpus is the user turns only, and averages cover the **419** scored questions. The 30 abstention questions and 51 questions whose evidence exists only on the assistant side are excluded.
+Each of the 500 questions comes with its own history of about 48 timestamped chat sessions. Every history is loaded into a fresh in-memory Bamboo engine through ordinary Cypher writes, and the question is asked through a memory procedure. As in LongMemEval's own retrieval script, the corpus is the user turns only, and averages cover the **419** scored questions. The 30 abstention questions and 51 questions whose evidence exists only on the assistant side are excluded.
 
 `Recall_all@k` is the share of questions where every evidence session (or turn) is in the top k. `NDCG@k` also rewards ranking the evidence higher; it is a 0–1 score, shown here on the same 0–100% scale. LongMemEval's tools report both as fractions (0.823 = 82.3%).
 
@@ -14,20 +14,20 @@ Each of the 500 questions comes with its own history of about 48 timestamped cha
 |---|---|---|---|---|---|
 | LongMemEval `flat-bm25` (reference) | 74.2% | 77.1% | 82.3% | 79.4% | 88.8% |
 | `rank_bm25` with normalised tokens¹ | 83.1% | 86.7% | 89.7% | – | – |
-| **ogm `memory.keyword`** | **82.3%** | **85.6%** | **89.3%** | **87.2%** | **94.3%** |
-| ogm `memory.recall`, no vectors² | 82.3% | 85.6% | 89.3% | 87.2% | 94.3% |
+| **Bamboo `memory.keyword`** | **82.3%** | **85.6%** | **89.3%** | **87.2%** | **94.3%** |
+| Bamboo `memory.recall`, no vectors² | 82.3% | 85.6% | 89.3% | 87.2% | 94.3% |
 
 ### One document per user turn
 
 | System | Session R_all@5 | Session NDCG@5 | Session R_all@10 | Turn R_all@5 | Turn NDCG@5 | Turn R_all@10 | Turn R_all@50 |
 |---|---|---|---|---|---|---|---|
 | LongMemEval `flat-bm25` (reference) | 52.7% | 54.0% | 64.4% | 48.9% | 53.1% | 59.2% | 76.8% |
-| **ogm `memory.keyword`** | **66.6%** | **65.4%** | **76.4%** | **58.2%** | **63.7%** | **71.8%** | **85.7%** |
-| ogm `memory.recall`, no vectors² | 66.6% | 65.4% | 76.4% | 58.2% | 63.7% | 71.8% | 85.7% |
+| **Bamboo `memory.keyword`** | **66.6%** | **65.4%** | **76.4%** | **58.2%** | **63.7%** | **71.8%** | **85.7%** |
+| Bamboo `memory.recall`, no vectors² | 66.6% | 65.4% | 76.4% | 58.2% | 63.7% | 71.8% | 85.7% |
 
 ### By question type (session corpus, Recall_all@5)
 
-| Question type | n | `flat-bm25` | ogm `memory.keyword` | ogm `memory.recall` + `as_of`³ |
+| Question type | n | `flat-bm25` | Bamboo `memory.keyword` | Bamboo `memory.recall` + `as_of`³ |
 |---|---|---|---|---|
 | single-session-user | 64 | 93.8% | 100.0% | 100.0% |
 | single-session-assistant | 5 | 80.0% | 100.0% | 100.0% |
@@ -38,7 +38,7 @@ Each of the 500 questions comes with its own history of about 48 timestamped cha
 
 **Speed** (release build, 4 vCPUs, 4 questions in parallel): loading a question's history takes about 60 ms for ~48 sessions and about 80 ms for ~245 turns. A `memory.keyword` query takes about 3 ms on sessions and about 10 ms on turns. All 500 questions run in about 20 seconds.
 
-¹ LongMemEval's reference BM25 splits text on spaces only, so `Car`, `car` and `car?` count as different words. Re-running the same `rank_bm25` with lowercase, punctuation-stripped tokens scores about the same as `ogm`. **So `ogm`'s keyword search is on par with a standard BM25; its lead over the reference baseline comes from proper tokenisation**, not from anything unique to `ogm`.
+¹ LongMemEval's reference BM25 splits text on spaces only, so `Car`, `car` and `car?` count as different words. Re-running the same `rank_bm25` with lowercase, punctuation-stripped tokens scores about the same as Bamboo. **So Bamboo's keyword search is on par with a standard BM25; its lead over the reference baseline comes from proper tokenisation**, not from anything unique to Bamboo.
 
 ² Without vectors, entity edges or differing confidence, and with recency measured from today (every 2023 session is equally old), `memory.recall` produces exactly the same ranking as `memory.keyword`.
 
@@ -57,7 +57,7 @@ Graph-memory products report LongMemEval **answer accuracy**. An LLM answers eac
 
 Other vendors (Mem0, Supermemory and others) publish self-reported LongMemEval accuracies. Independent re-runs disagree with them substantially, and with each other, because the reader model, judge and retrieval depth all differ ([overview](https://agentsystems.blog/agent-memory-benchmark)). To put Bamboo in the same table, the next step is LongMemEval's own QA evaluation (`evaluate_qa.py`) with a GPT-4o reader over Bamboo's retrieved memories. That needs an OpenAI key with credits.
 
-## Findings for ogm
+## Findings for Bamboo
 
 1. **Recency weighting overrides relevance in `memory.recall`.** With recency anchored at the question date (`as_of`), knowledge-update Recall_all@5 drops from 97.2% to 56.9%.
    - **Cause:** RRF turns scores into ranks, so `0.65 × rrf_norm` separates the top 20 candidates by only about 0.16. Meanwhile `0.20 × recency` with a 30-day half-life moves a 20-day-old session by about 0.07. Recency therefore reorders the top results.
@@ -70,7 +70,7 @@ Other vendors (Mem0, Supermemory and others) publish self-reported LongMemEval a
 
 ## Not yet measured
 
-- **Vector and hybrid retrieval.** These need embeddings, which `ogm` stores and searches but does not compute. `embed_openai.py` is ready and tested with placeholder vectors (`--fake`). The OpenAI account used in development returned `insufficient_quota`. Embedding `LongMemEval_S` costs about **$0.22**: ~112k distinct texts, ~11M tokens with `text-embedding-3-small` at 768 dimensions.
+- **Vector and hybrid retrieval.** These need embeddings, which Bamboo stores and searches but does not compute. `embed_openai.py` is ready and tested with placeholder vectors (`--fake`). The OpenAI account used in development returned `insufficient_quota`. Embedding `LongMemEval_S` costs about **$0.22**: ~112k distinct texts, ~11M tokens with `text-embedding-3-small` at 768 dimensions.
 - **Graph expansion and `memory.invalidate`.** Raw transcripts contain no entities or supersession links. Measuring these needs an LLM extraction step first.
 - **Answer accuracy** (LongMemEval's GPT-4o-judged QA). This needs a reader LLM and an OpenAI key.
 
@@ -82,15 +82,15 @@ mkdir -p data out
 curl -L -o data/longmemeval_s_cleaned.json \
   https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json
 python -m venv venv && venv/bin/pip install 'numpy<2' rank_bm25
-cargo build --release -p ogm-bench
+cargo build --release -p ogm-bench   # builds target/release/bamboo-bench
 ```
 
 ```bash
 cd bench/longmemeval
 G=session   # or: turn
 venv/bin/python prepare.py data/longmemeval_s_cleaned.json $G out/corpus_$G.jsonl
-../../target/release/ogm-bench --input out/corpus_$G.jsonl --output out/ogm_keyword_$G.ranks.jsonl --mode keyword --k 1000
-venv/bin/python score.py /path/to/longmemeval out/corpus_$G.jsonl out/ogm_keyword_$G.ranks.jsonl $G out/ogm_keyword_$G
+../../target/release/bamboo-bench --input out/corpus_$G.jsonl --output out/bamboo_keyword_$G.ranks.jsonl --mode keyword --k 1000
+venv/bin/python score.py /path/to/longmemeval out/corpus_$G.jsonl out/bamboo_keyword_$G.ranks.jsonl $G out/bamboo_keyword_$G
 venv/bin/python baseline_bm25.py /path/to/longmemeval data/longmemeval_s_cleaned.json $G out/baseline_bm25_$G
 ```
 
@@ -101,8 +101,8 @@ With embeddings (needs an OpenAI key with credits):
 ```bash
 python embed_openai.py out/emb.bin out/corpus_turn.jsonl out/corpus_session.jsonl --dry-run   # cost estimate
 python embed_openai.py out/emb.bin out/corpus_turn.jsonl out/corpus_session.jsonl
-../../target/release/ogm-bench --input out/corpus_$G.jsonl --output out/ogm_vector_$G.ranks.jsonl --mode vector --embeddings out/emb.bin --k 1000
-../../target/release/ogm-bench --input out/corpus_$G.jsonl --output out/ogm_hybrid_$G.ranks.jsonl --mode recall --embeddings out/emb.bin --k 1000
+../../target/release/bamboo-bench --input out/corpus_$G.jsonl --output out/bamboo_vector_$G.ranks.jsonl --mode vector --embeddings out/emb.bin --k 1000
+../../target/release/bamboo-bench --input out/corpus_$G.jsonl --output out/bamboo_hybrid_$G.ranks.jsonl --mode recall --embeddings out/emb.bin --k 1000
 ```
 
 `memory.recall` options under test can be set with `--hops`, `--as-of-query-time`, `--w-recency` and `--half-life-days`.
@@ -112,7 +112,7 @@ python embed_openai.py out/emb.bin out/corpus_turn.jsonl out/corpus_session.json
 | File | Purpose |
 |---|---|
 | `prepare.py` | Builds the per-question corpus exactly as LongMemEval's flat index does. Writes generic JSONL with a SHA-1 per text. |
-| `../../crates/ogm-bench` | Loads each question into a fresh engine with Cypher `CREATE`, ranks with `memory.keyword`, `memory.vector` or `memory.recall`, and writes the rankings. |
+| `../../crates/ogm-bench` (`bamboo-bench`) | Loads each question into a fresh engine with Cypher `CREATE`, ranks with `memory.keyword`, `memory.vector` or `memory.recall`, and writes the rankings. |
 | `score.py` | Scores the rankings with LongMemEval's `eval_utils.py`. Re-scoring the reference baseline's own rankings reproduces its metrics exactly (252 of 252 values). |
 | `baseline_bm25.py` | LongMemEval's `flat-bm25`, reproduced without its torch and multi-GPU harness. |
 | `embed_openai.py` | Embedding cache builder (de-duplicates texts, resumable, standard library only). |

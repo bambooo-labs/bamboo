@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! `ogm-bench`: retrieval benchmark harness.
+//! `bamboo-bench`: retrieval benchmark harness (crate `ogm-bench`).
 //!
 //! Reads one JSON object per line (a question plus its timestamped documents,
 //! as written by `bench/longmemeval/prepare.py`), loads the documents into a
@@ -9,8 +9,8 @@
 //! uses LongMemEval's `eval_utils.py`).
 //!
 //! ```text
-//! ogm-bench --input corpus_turn.jsonl --output ranks.jsonl --mode keyword
-//! ogm-bench --input corpus_turn.jsonl --output ranks.jsonl --mode recall \
+//! bamboo-bench --input corpus_turn.jsonl --output ranks.jsonl --mode keyword
+//! bamboo-bench --input corpus_turn.jsonl --output ranks.jsonl --mode recall \
 //!           --embeddings emb.bin --hops 1 --as-of-query-time
 //! ```
 
@@ -48,7 +48,7 @@ enum Mode {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "ogm-bench",
+    name = "bamboo-bench",
     about = "Rank benchmark documents with ogm's memory procedures"
 )]
 struct Args {
@@ -214,7 +214,7 @@ async fn open_engine(cfg: &OgmConfig) -> Result<Engine> {
         cfg,
         None,
         WriterIdentity {
-            holder: "ogm-bench".into(),
+            holder: "bamboo-bench".into(),
             endpoint: String::new(),
             lease_wait: Duration::from_secs(5),
         },

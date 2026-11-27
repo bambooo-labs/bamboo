@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Elastic-2.0
-"""Score `ogm-bench` rankings with LongMemEval's own `eval_utils.py`.
+"""Score `bamboo-bench` rankings with LongMemEval's own `eval_utils.py`.
 
     python score.py LONGMEMEVAL_DIR PREPARED_JSONL RANKINGS_JSONL {turn,session} OUT_PREFIX [LABEL]
 
@@ -16,7 +16,7 @@ import lme_common as lc
 
 def main():
     lme_dir, prepared, rankings, granularity, out_prefix = sys.argv[1:6]
-    label = sys.argv[6] if len(sys.argv) > 6 else "ogm"
+    label = sys.argv[6] if len(sys.argv) > 6 else "bamboo"
     eu = lc.load_eval_utils(lme_dir)
     ranked = {}
     timing = {"ingest_ms": 0.0, "query_ms": 0.0}

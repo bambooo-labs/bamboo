@@ -1,5 +1,5 @@
 # Tier 1: native macOS (APFS) / Linux (ext4/XFS) single-binary profile.
-#   ogm serve --config config/local-dev.toml
+#   bamboo serve --config config/local-dev.toml
 
 [storage]
 url = "file:///tmp/ogm-local-dev"

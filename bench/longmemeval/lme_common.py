@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Elastic-2.0
-"""Shared helpers for running LongMemEval retrieval against ogm.
+"""Shared helpers for running LongMemEval retrieval against Bamboo.
 
 The corpus construction (`flat_index`) is a verbatim port of
 `process_item_flat_index` from LongMemEval's `src/retrieval/run_retrieval.py`

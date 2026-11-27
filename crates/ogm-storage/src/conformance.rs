@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! Storage conformance suite (`ogm conformance --config ...`).
+//! Storage conformance suite (`bamboo conformance --config ...`).
 //!
 //! Validates that a backend provides the semantics `ogm` relies on:
 //!
