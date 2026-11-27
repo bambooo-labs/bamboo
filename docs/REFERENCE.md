@@ -23,7 +23,7 @@ crates/
   bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
   bamboo-engine    partition writer, readers, graph transactions, executor, memory.* procedures
   bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out
-  bamboo-cli    the `bamboo` binary
+  bamboo-cli       the `bamboo` binary
   bamboo-bench     `bamboo-bench`, the retrieval benchmark harness (LongMemEval); not shipped
 proto/bamboo/v1/gateway.proto   gRPC service definition
 config/                      local-dev.toml (laptop) and cloudflare-r2.toml (cloud)
@@ -173,7 +173,41 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` (772 bytes at D = 768) |
 | `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta` | Idempotency records, schema, and format version / writer epoch |
 
-The full table is in [`SPEC.md`](../SPEC.md) §3.
+Key encoding rules:
+
+* `V/` holds labels, temporal bounds, visibility and properties (never `embedding`); `E/` holds `src`, `dst`, `rel_type`, temporal bounds and properties. Both are `bincode`, as are `TX/`, `SC/` and `CAT/` values.
+* Tokens embedded in keys (`label`, `rel_type`, index name, `term`) must not contain `/` or NUL.
+* `PI/` values use an order-preserving binary encoding: sign-flipped big-endian `i64`, IEEE-754 total-order `f64`, and escaped NUL-terminated strings.
+* The adjacency header (`EdgeHopHeader`) is `valid_from_micros: i64` + `has_valid_to: u8` + `valid_to_micros: i64`.
+* `FT/` values are `tf: u32, field_len: u32`; `FT$/` is `doc_freq: u32`; `FTS/stats` is `doc_count: u64, total_tokens: u64`.
+
+The physical layout is identical on `file://` and `s3://`:
+
+```text
+<root_prefix>/
+├── _catalog/
+│   ├── databases.json
+│   └── leases/<partition>.json     # If-None-Match: * / If-Match: <etag>
+└── <partition>/                    # managed by unmodified SlateDB
+```
+
+## Algorithms
+
+* **Vector quantization:** embeddings are L2-normalised, then `scale = max|v_i| / 127` and `q_i = clamp(round(v_i / scale), -127, 127)`. The dot product accumulates in `i32` and is multiplied by `scale_q · scale_d` once (AVX2, NEON and 32-lane portable kernels), so it approximates cosine similarity.
+* **BM25:** `k1 = 1.2`, `b = 0.75`, `idf = ln(1 + (N − n_t + 0.5) / (n_t + 0.5))`.
+* **Reciprocal rank fusion:** `rrf(u) = Σ 1 / (60 + rank)`, with 1-based ranks.
+* **Final `memory.recall` score:** `0.65 · rrf̂ + 0.20 · exp(−λ · Δt_days) + 0.15 · confidence`, with `λ = ln 2 / 30`.
+* **Token budget:** a fact costs `⌈bytes / 4⌉` tokens; results are packed greedily (default budget 2,000).
+
+## Dependency notes
+
+| Choice | Reason |
+|---|---|
+| `slatedb = 0.18.1`, `foyer = 0.22.6` | Needed for `DbReader`, `WriteHandle::await_durable` and the `FoyerHybridCache` `DbCache`. `foyer` must match SlateDB's own `foyer` version. |
+| `rust-version = 1.89` | SlateDB and `object_store` need ≥ 1.85; `std::fs::File::lock` (used for local `If-Match`) needs 1.89. |
+| `object_store` via `slatedb::object_store` | The whole workspace compiles against one `object_store` version. |
+| `LocalConditionalStore` wrapper | `object_store`'s `LocalFileSystem` returns `NotImplemented` for `PutMode::Update`; the wrapper adds it with an OS file lock and ETag compare, so lease takeover works on `file://`. |
+| `protox` + `tonic-build` | Protobuf compiled in pure Rust; no system `protoc`. |
 
 ## Development
 
@@ -235,4 +269,17 @@ CI runs the same command on every push and pull request. The coverage job fails 
 
 ## Phase 1 scope
 
-Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion connectors, consolidation daemons and org hierarchies. Vector search scans `VEC/` directly. Known limitations, such as mTLS and some Cypher constructs, are listed at the end of [`PROGRESS.md`](../PROGRESS.md).
+Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion connectors, consolidation daemons and org hierarchies. Vector search scans `VEC/` directly.
+
+### Known limitations
+
+* mTLS client principals (bearer tokens only today).
+* Vector recall is an exact SIMD scan of `VEC/` (no `VI/` clustering); scans are materialised per call and bounded by `max_scanned_keys`.
+* Fulltext indexing covers the `text` property; vector indexing covers `embedding`, with the dimension fixed per deployment by `default_vec_dims`.
+* Cypher subset: no `UNION`, named paths, list comprehensions or pattern predicates in `WHERE`; aggregates must be top-level projection items.
+* `DbReader` reads follow the reader's latest manifest/WAL view rather than an explicitly pinned checkpoint.
+* Cross-partition fan-out (`partitions: ["*"]`) concatenates per-partition results and re-sorts only by a `score` column: `ORDER BY`, `LIMIT`/`SKIP` and aggregates apply per partition, not globally.
+* `temporal: "current"` admits facts whose `valid_from` is in the future, and `valid_to` may be set earlier than `valid_from`.
+* No implicit conversions: `'a' + 1` and `1 + [2]` are type errors (use `toString()` or list literals); `toInteger('4.2')` returns `null`.
+* `-9223372036854775808` (`i64::MIN`) cannot be written as a literal; pass it as a parameter.
+* `memory.recall`: the recency term (`w_recency` 0.20, 30-day half-life) can outweigh relevance because RRF compresses relevance into ranks, and `as_of` couples the time-travel filter with the recency reference. See the findings in [`bench/longmemeval`](../bench/longmemeval/README.md#findings-for-bamboo). Candidates: a lower default weight or longer half-life, score-aware fusion, and a separate `recency_at` option.

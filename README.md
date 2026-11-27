@@ -105,7 +105,6 @@ Clients call the gateway with `Authorization: Bearer <token>`.
 
 - [`docs/REFERENCE.md`](docs/REFERENCE.md): how it works, the HTTP and gRPC API, supported Cypher, configuration, storage layout and development.
 - [`bench/longmemeval`](bench/longmemeval/README.md): benchmark method, full results and reproduction steps.
-- [`SPEC.md`](SPEC.md) and [`PROGRESS.md`](PROGRESS.md): specification, build log and known limitations.
 
 ## License
 
