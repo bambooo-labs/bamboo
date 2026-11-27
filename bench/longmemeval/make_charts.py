@@ -182,7 +182,7 @@ def length_chart(curve, source, t):
 def cards_svg(cards, t):
     cols = 3
     rows = math.ceil(len(cards) / cols)
-    cw, ch, pad = 250, 132, 20
+    cw, ch, pad = 270, 132, 20
     W = cols * cw + 2 * pad
     H = rows * ch + 2 * pad
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '

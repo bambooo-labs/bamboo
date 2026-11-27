@@ -7,7 +7,7 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-cards-dark.svg">
-  <img alt="Bamboo on LongMemEval: 84.6% answer accuracy on LongMemEval-S with DeepSeek, 91.0% perfect-memory accuracy with the same model, 82.3% Recall@5, 70.9% Recall@5 at 1M tokens on LongMemEval-M (22.7% more than BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
+  <img alt="Bamboo on LongMemEval: 84.6% answer accuracy on LongMemEval-S with DeepSeek reading Bamboo's top 10 sessions, 91.0% with perfect memory (the same model given only the true evidence), 82.3% Recall@5, 70.9% Recall@5 at 1M tokens on LongMemEval-M (22.7% more than BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
 </picture>
 
 ## Why Bamboo
@@ -34,7 +34,7 @@ This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longme
 | **Bamboo** (top 10 sessions) | **84.6%** |
 | Perfect memory (only the true evidence) | 91.0% |
 
-Bamboo and perfect memory were measured on all 500 questions with DeepSeek-V4.1-Flash: Bamboo is **6.4 points below perfect memory**, with a margin of error of about ±3.2 points. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
+For Bamboo, the model reads the **top 10 sessions** Bamboo retrieves. For **perfect memory**, the same model reads only the sessions that hold the answer: a memory that never misses and adds nothing irrelevant, so it is the best score any memory can reach. Both were measured on all 500 questions with DeepSeek-V4.1-Flash. Bamboo is **6.4 points below perfect memory**, with a margin of error of about ±3.2 points. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
 
 ## Setup
 
