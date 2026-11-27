@@ -1,5 +1,5 @@
 {
-  "curve_source": "histories of 7K to 1M tokens from LongMemEval_M",
+  "curve_source": "LongMemEval_M histories",
   "curve": [
     {
       "tokens": 7395,
@@ -64,9 +64,9 @@
       "bench": "LongMemEval-M"
     },
     {
-      "value": "+13.1 pts",
-      "label": "Ahead of BM25 at 1M tokens",
-      "bench": "LongMemEval-M"
+      "value": "+22.7%",
+      "label": "Recall gain over BM25",
+      "bench": "LongMemEval-M \u00b7 1M tokens"
     },
     {
       "value": "1.6 ms",

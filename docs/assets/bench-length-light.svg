@@ -1,30 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="790" height="400" viewBox="0 0 790 400" role="img" aria-label="Bamboo's lead over the LongMemEval BM25 baseline in Recall at 5 grows with conversation length, from 0.0 points at 7K tokens to 13.1 points at 1M">
+<svg xmlns="http://www.w3.org/2000/svg" width="790" height="400" viewBox="0 0 790 400" role="img" aria-label="Bamboo's Recall at 5 gain over the LongMemEval BM25 baseline grows with conversation length, from +0.0% at 7K tokens to +22.7% at 1M">
 <rect x="0.5" y="0.5" width="789" height="399" rx="12" fill="#ffffff" stroke="rgba(11,11,11,0.10)"/>
 <g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
-<text x="32" y="44" font-size="20" font-weight="600" fill="#191919">Bamboo's lead grows with conversation length</text>
-<text x="32" y="68" font-size="13" fill="#666666">Recall@5 points ahead of LongMemEval's BM25 baseline · histories of 7K to 1M tokens from LongMemEval_M</text>
-<line x1="64" y1="330.0" x2="700" y2="330.0" stroke="#c2c2c2" stroke-width="1"/><text x="54" y="334.0" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">0</text>
-<line x1="64" y1="254.7" x2="700" y2="254.7" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="258.7" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">+5 pts</text>
-<line x1="64" y1="179.3" x2="700" y2="179.3" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="183.3" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">+10 pts</text>
-<line x1="64" y1="104.0" x2="700" y2="104.0" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="108.0" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">+15 pts</text>
+<text x="32" y="44" font-size="20" font-weight="600" fill="#191919">Bamboo vs BM25: recall gain grows with conversation length</text>
+<text x="32" y="68" font-size="13" fill="#666666">Recall@5 gain over LongMemEval's BM25 baseline (Bamboo ÷ BM25 − 1) · LongMemEval_M histories</text>
+<line x1="64" y1="330.0" x2="662" y2="330.0" stroke="#c2c2c2" stroke-width="1"/><text x="54" y="334.0" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">0%</text>
+<line x1="64" y1="284.8" x2="662" y2="284.8" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="288.8" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">+5%</text>
+<line x1="64" y1="239.6" x2="662" y2="239.6" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="243.6" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">+10%</text>
+<line x1="64" y1="194.4" x2="662" y2="194.4" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="198.4" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">+15%</text>
+<line x1="64" y1="149.2" x2="662" y2="149.2" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="153.2" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">+20%</text>
+<line x1="64" y1="104.0" x2="662" y2="104.0" stroke="#e7e7e7" stroke-width="1"/><text x="54" y="108.0" font-size="12" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">+25%</text>
 <line x1="64.0" y1="330" x2="64.0" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="64.0" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">7K</text>
-<line x1="153.1" y1="330" x2="153.1" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="153.1" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">15K</text>
-<line x1="248.3" y1="330" x2="248.3" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="248.3" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">31K</text>
-<line x1="340.8" y1="330" x2="340.8" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="340.8" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">63K</text>
-<line x1="431.9" y1="330" x2="431.9" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="431.9" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">127K</text>
-<line x1="522.4" y1="330" x2="522.4" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="522.4" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">255K</text>
-<line x1="612.6" y1="330" x2="612.6" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="612.6" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">511K</text>
-<line x1="700.0" y1="330" x2="700.0" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="700.0" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">1M</text>
-<text x="382" y="378" font-size="12" fill="#666666" text-anchor="middle">Conversation history per question, tokens (log scale)</text>
-<path d="M64.0,330.0 L153.1,312.1 L248.3,276.1 L340.8,229.4 L431.9,207.7 L522.4,197.0 L612.6,157.5 L700.0,132.3 L700.0,330 L64.0,330 Z" fill="#257de0" fill-opacity="0.10" stroke="none"/>
-<path d="M64.0,330.0 L153.1,312.1 L248.3,276.1 L340.8,229.4 L431.9,207.7 L522.4,197.0 L612.6,157.5 L700.0,132.3" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<line x1="147.8" y1="330" x2="147.8" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="147.8" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">15K</text>
+<line x1="237.3" y1="330" x2="237.3" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="237.3" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">31K</text>
+<line x1="324.2" y1="330" x2="324.2" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="324.2" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">63K</text>
+<line x1="410.0" y1="330" x2="410.0" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="410.0" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">127K</text>
+<line x1="495.0" y1="330" x2="495.0" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="495.0" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">255K</text>
+<line x1="579.8" y1="330" x2="579.8" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="579.8" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">511K</text>
+<line x1="662.0" y1="330" x2="662.0" y2="335" stroke="#c2c2c2" stroke-width="1"/><text x="662.0" y="351" font-size="12" fill="#666666" text-anchor="middle" style="font-variant-numeric: tabular-nums">1M</text>
+<text x="363" y="378" font-size="12" fill="#666666" text-anchor="middle">Conversation history per question, tokens (log scale)</text>
+<path d="M64.0,330.0 L147.8,318.8 L237.3,291.6 L324.2,253.3 L410.0,229.2 L495.0,215.1 L579.8,169.4 L662.0,124.7 L662.0,330 L64.0,330 Z" fill="#257de0" fill-opacity="0.10" stroke="none"/>
+<path d="M64.0,330.0 L147.8,318.8 L237.3,291.6 L324.2,253.3 L410.0,229.2 L495.0,215.1 L579.8,169.4 L662.0,124.7" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
 <circle cx="64.0" cy="330.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<circle cx="153.1" cy="312.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<circle cx="248.3" cy="276.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<circle cx="340.8" cy="229.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<circle cx="431.9" cy="207.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<circle cx="522.4" cy="197.0" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<circle cx="612.6" cy="157.5" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<circle cx="700.0" cy="132.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
-<text x="710.0" y="136.3" font-size="13" font-weight="600" fill="#191919">+13.1 pts</text>
+<circle cx="147.8" cy="318.8" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="237.3" cy="291.6" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="324.2" cy="253.3" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="410.0" cy="229.2" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="495.0" cy="215.1" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="579.8" cy="169.4" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<circle cx="662.0" cy="124.7" r="4" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="662.0" y="322.0" font-size="12" fill="#666666" text-anchor="end">BM25 baseline</text>
+<text x="672.0" y="128.7" font-size="13" font-weight="600" fill="#191919">+22.7%</text><text x="672.0" y="144.7" font-size="12" fill="#666666">vs BM25</text>
 </g></svg>
