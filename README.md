@@ -97,13 +97,13 @@ With OpenAI instead, use `BAMBOO_EMBEDDING_URL=openai` and put your key in `BAMB
 
 ### 4. Give your AI apps the memory
 
-Bamboo speaks the Model Context Protocol, so Claude Desktop, Claude Code, Cursor and other MCP apps get two tools, `recall` and `remember`. For Claude Code:
+Bamboo speaks the Model Context Protocol, so Claude Desktop, Claude Code, Cursor and other MCP apps get two tools, `recall` and `remember`. One command finds the apps on this machine and registers Bamboo with each:
 
 ```bash
-claude mcp add bamboo -- bamboo mcp
+bamboo connect            # --list to see what it found, --remove to undo
 ```
 
-For apps configured with JSON (Claude Desktop, Cursor), add:
+Or add it by hand, for example with `claude mcp add bamboo -- bamboo mcp`, or in an app's JSON config:
 
 ```json
 {"mcpServers": {"bamboo": {"command": "bamboo", "args": ["mcp"]}}}

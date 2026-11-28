@@ -172,6 +172,24 @@ Bamboo is an MCP server with two tools:
 
 `<base>` is `--public-url` (`BAMBOO_PUBLIC_URL`, `gateway.public_url`), or the request's own host. Clients and codes are stored in `_catalog/oauth/` (codes hashed), so every gateway shares them. The issued tokens do not expire; there are no refresh tokens. Revoke them like any other token. With anonymous access on, the sign-in endpoints return 404 (there is nothing to sign in to).
 
+### Connecting apps
+
+`bamboo connect` registers `bamboo mcp` with the AI apps it finds on this machine (by their config folder):
+
+| App (`--app`) | Config file (macOS / Linux) | Key |
+|---|---|---|
+| `claude-desktop` | `~/Library/Application Support/Claude/claude_desktop_config.json` / `~/.config/Claude/claude_desktop_config.json` | `mcpServers` |
+| `claude-code` | `~/.claude.json` | `mcpServers` (`type: stdio`) |
+| `cursor` | `~/.cursor/mcp.json` | `mcpServers` |
+| `windsurf` | `~/.codeium/windsurf/mcp_config.json` | `mcpServers` |
+| `vscode` | `~/Library/Application Support/Code/User/mcp.json` / `~/.config/Code/User/mcp.json` | `servers` (`type: stdio`) |
+
+* The entry is named `bamboo` and runs this `bamboo` binary by absolute path (desktop apps start without the shell's `PATH`) with `args: ["mcp"]` and `env: {BAMBOO_URL, BAMBOO_TOKEN}`. `--url` overrides the URL, which otherwise comes from the HTTP listen address.
+* `--tokens auto` (default) issues a token per app, named after it, when the server requires tokens; `always` and `never` force the choice. Tokens act as `--principal` (default `gateway.anonymous_principal`, `local`, so they see the memory written in single-user mode), with `--team` and `--company` scopes and never admin rights. Reconnecting revokes the app's previous token.
+* Files are rewritten atomically, other settings are kept in their order, the original is backed up once to `<file>.bamboo-backup`, and a file holding a token gets mode 0600. A file that is not valid JSON is left alone with an error.
+* `--list` shows each app, whether it is installed and connected, and its config path; `--dry-run` prints the entries without writing or issuing anything; `--remove` deletes the entries and revokes the tokens.
+* Restart an app after connecting it. Claude Code rewrites `~/.claude.json` while it runs, so quit it first (or use `claude mcp add bamboo -- bamboo mcp`).
+
 ### Memory proxy
 
 `bamboo proxy` gives an existing app memory by changing only its API base URL (for example `OPENAI_BASE_URL=http://127.0.0.1:8787/v1`, or `ANTHROPIC_BASE_URL=http://127.0.0.1:8787`).

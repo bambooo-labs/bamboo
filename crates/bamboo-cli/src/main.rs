@@ -12,10 +12,12 @@
 //! * `bamboo token`       — issue, list and revoke access tokens
 //! * `bamboo mcp`         — MCP server on stdio for desktop AI apps
 //! * `bamboo proxy`       — add memory to an OpenAI/Anthropic app via its base URL
+//! * `bamboo connect`     — register Bamboo with the AI apps on this machine
 //!
 //! A config file is optional: see [`settings`] for how flags, `BAMBOO_*`
 //! environment variables, the file and defaults combine.
 
+mod connect;
 mod inspect;
 mod mcp_bridge;
 mod proxy;
@@ -157,6 +159,39 @@ enum Cmd {
         /// Listen on a non-loopback address (anyone who can reach it uses your memory).
         #[arg(long)]
         allow_remote: bool,
+    },
+    /// Connect the AI apps on this machine (Claude Desktop, Claude Code,
+    /// Cursor, Windsurf, VS Code): register `bamboo mcp` in each.
+    Connect {
+        #[command(flatten)]
+        src: Source,
+        /// Only this app (repeatable): claude-desktop, claude-code, cursor, windsurf, vscode.
+        #[arg(long = "app", value_name = "APP")]
+        apps: Vec<String>,
+        /// Bamboo's URL for the apps (default: from the HTTP listen address).
+        #[arg(long)]
+        url: Option<String>,
+        /// Issue a token per app: auto (when the server requires tokens), always, never.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "always", "never"])]
+        tokens: String,
+        /// Principal the app tokens act as (default: gateway.anonymous_principal, `local`).
+        #[arg(long)]
+        principal: Option<String>,
+        /// Team whose memory the app tokens may read (repeatable).
+        #[arg(long = "team", value_name = "TEAM")]
+        teams: Vec<String>,
+        /// App tokens may read and publish company memory.
+        #[arg(long)]
+        company: bool,
+        /// Show what would change without writing files or issuing tokens.
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove Bamboo from the apps and revoke their tokens.
+        #[arg(long, conflicts_with = "list")]
+        remove: bool,
+        /// Show which apps are installed and connected.
+        #[arg(long)]
+        list: bool,
     },
     /// Issue, list and revoke access tokens (stored hashed in the bucket).
     Token {
@@ -627,6 +662,32 @@ async fn run(cli: Cli) -> Result<()> {
                 .await?;
             Ok(())
         }
+        Cmd::Connect {
+            src,
+            apps,
+            url,
+            tokens,
+            principal,
+            teams,
+            company,
+            dry_run,
+            remove,
+            list,
+        } => {
+            connect_apps(ConnectArgs {
+                src,
+                apps,
+                url,
+                tokens,
+                principal,
+                teams,
+                company,
+                dry_run,
+                remove,
+                list,
+            })
+            .await
+        }
         Cmd::Mcp { url, token } => {
             let bridge = mcp_bridge::Bridge::new(&url, token)?;
             bridge
@@ -645,6 +706,164 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+
+struct ConnectArgs {
+    src: Source,
+    apps: Vec<String>,
+    url: Option<String>,
+    tokens: String,
+    principal: Option<String>,
+    teams: Vec<String>,
+    company: bool,
+    dry_run: bool,
+    remove: bool,
+    list: bool,
+}
+
+async fn connect_apps(a: ConnectArgs) -> Result<()> {
+    use bamboo_storage::tokens::{NewToken, TokenStore};
+    use connect::{App, APPS};
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .context("HOME is not set")?;
+    let macos = cfg!(target_os = "macos");
+    let chosen: Vec<App> = if a.apps.is_empty() {
+        APPS.iter()
+            .copied()
+            .filter(|app| a.list || app.installed(&home, macos))
+            .collect()
+    } else {
+        a.apps
+            .iter()
+            .map(|id| {
+                App::by_id(id).with_context(|| {
+                    let ids: Vec<&str> = APPS.iter().map(|x| x.id).collect();
+                    format!("unknown app `{id}`; choose from {}", ids.join(", "))
+                })
+            })
+            .collect::<Result<_>>()?
+    };
+    if a.list {
+        println!(
+            "{:<16}  {:<10}  {:<10}  CONFIG",
+            "APP", "INSTALLED", "CONNECTED"
+        );
+        for app in &chosen {
+            let (_, file) = app.paths(&home, macos);
+            let yes = |b: bool| if b { "yes" } else { "no" };
+            println!(
+                "{:<16}  {:<10}  {:<10}  {}",
+                app.id,
+                yes(app.installed(&home, macos)),
+                yes(connect::current(app, &home, macos).is_some()),
+                file.display()
+            );
+        }
+        return Ok(());
+    }
+    if chosen.is_empty() {
+        eprintln!(
+            "No supported AI apps found. Name one with --app, or add Bamboo by hand: \
+             {{\"mcpServers\": {{\"bamboo\": {{\"command\": \"bamboo\", \"args\": [\"mcp\"]}}}}}}"
+        );
+        return Ok(());
+    }
+    let cfg = load(&a.src, &Listen::default())?;
+    let store =
+        || -> Result<TokenStore> { Ok(TokenStore::new(build_object_store(&cfg.storage)?.store)) };
+    if a.remove {
+        for app in &chosen {
+            if a.dry_run {
+                println!("would remove Bamboo from {} and revoke its token", app.name);
+                continue;
+            }
+            let removed = connect::remove(app, &home, macos)?;
+            let revoked = match store()?.revoke(app.id).await {
+                Ok(_) => true,
+                Err(bamboo_core::error::BambooError::NotFound(_)) => false,
+                Err(e) => return Err(e.into()),
+            };
+            println!(
+                "{}: {}{}",
+                app.name,
+                if removed {
+                    "removed"
+                } else {
+                    "was not connected"
+                },
+                if revoked { ", token revoked" } else { "" }
+            );
+        }
+        return Ok(());
+    }
+    let url = a
+        .url
+        .clone()
+        .unwrap_or_else(|| connect::url_for(&cfg.gateway.http_listen, cfg.gateway.tls()));
+    let want_token = match a.tokens.as_str() {
+        "always" => true,
+        "never" => false,
+        _ => !cfg.gateway.allow_anonymous,
+    };
+    let principal = a
+        .principal
+        .clone()
+        .unwrap_or_else(|| cfg.gateway.anonymous_principal.clone());
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .context("finding the bamboo executable")?
+        .display()
+        .to_string();
+    for app in &chosen {
+        if a.dry_run {
+            let entry = app.entry(&exe, &url, want_token.then_some("<new token>"));
+            println!(
+                "{} → {}\n{}",
+                app.name,
+                app.paths(&home, macos).1.display(),
+                serde_json::to_string_pretty(&entry)?
+            );
+            continue;
+        }
+        let token = if want_token {
+            let ts = store()?;
+            // Reconnecting replaces the app's previous token.
+            match ts.revoke(app.id).await {
+                Ok(_) | Err(bamboo_core::error::BambooError::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let issued = ts
+                .create(NewToken {
+                    name: app.id.to_string(),
+                    principal: Some(principal.clone()),
+                    teams: a.teams.clone(),
+                    company: a.company,
+                    admin: false,
+                    partitions: Vec::new(),
+                })
+                .await?;
+            Some(issued.token)
+        } else {
+            None
+        };
+        let file = connect::add(app, &home, macos, &app.entry(&exe, &url, token.as_deref()))?;
+        let with = if token.is_some() {
+            format!(
+                " with its own token (revoke: bamboo token revoke {})",
+                app.id
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "{}: connected{with}. Restart it to load Bamboo. ({})",
+            app.name,
+            file.display()
+        );
+    }
+    eprintln!("Bamboo must be running for the apps to use it: `bamboo serve` (at {url}).");
+    Ok(())
 }
 
 async fn token(cmd: TokenCmd) -> Result<()> {

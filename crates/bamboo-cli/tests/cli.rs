@@ -752,3 +752,127 @@ fn proxy_adds_memory_to_an_existing_app() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-remote"));
 }
+
+#[test]
+fn connect_registers_apps_that_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let desktop_dir = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Claude")
+    } else {
+        home.join(".config/Claude")
+    };
+    std::fs::create_dir_all(&desktop_dir).unwrap();
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    std::fs::write(
+        home.join(".cursor/mcp.json"),
+        r#"{"mcpServers": {"git": {"command": "git-mcp"}}}"#,
+    )
+    .unwrap();
+    let storage = format!("file://{}", dir.path().join("d").display());
+    let run = |args: &[&str]| {
+        let out = clean_cmd(args)
+            .args(["--storage", &storage])
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let listed = run(&["connect", "--list"]);
+    assert!(
+        listed.contains("cursor") && listed.contains("windsurf"),
+        "{listed}"
+    );
+    let dry = run(&["connect", "--dry-run", "--tokens", "always"]);
+    assert!(dry.contains("<new token>"), "{dry}");
+    assert!(
+        !home.join(".cursor/mcp.json.bamboo-backup").exists(),
+        "dry run writes nothing"
+    );
+
+    let out = run(&[
+        "connect",
+        "--tokens",
+        "always",
+        "--url",
+        "http://127.0.0.1:1",
+    ]);
+    assert!(
+        out.contains("Claude Desktop: connected") && out.contains("Cursor: connected"),
+        "{out}"
+    );
+    assert!(!out.contains("Windsurf"), "only installed apps");
+    let cursor: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(cursor["mcpServers"]["git"]["command"], "git-mcp");
+    let entry = &cursor["mcpServers"]["bamboo"];
+    assert!(entry["command"].as_str().unwrap().ends_with("bamboo"));
+    let first = entry["env"]["BAMBOO_TOKEN"].as_str().unwrap().to_string();
+
+    // Reconnecting replaces the token; the old one is revoked.
+    run(&[
+        "connect",
+        "--app",
+        "cursor",
+        "--tokens",
+        "always",
+        "--url",
+        "http://127.0.0.1:1",
+    ]);
+    let tokens = run(&["token", "list"]);
+    assert_eq!(tokens.matches("cursor").count(), 1, "{tokens}");
+    let cursor: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap())
+            .unwrap();
+    let token = cursor["mcpServers"]["bamboo"]["env"]["BAMBOO_TOKEN"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(token, first);
+
+    // The registered command and environment work against a token-only server.
+    let mut cmd = clean_cmd(&[
+        "serve",
+        "--require-token",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    cmd.args(["--storage", &storage]);
+    let serve = start_ready(cmd);
+    let mut mcp = Command::new(cursor["mcpServers"]["bamboo"]["command"].as_str().unwrap())
+        .arg("mcp")
+        .env("BAMBOO_URL", format!("http://{}", serve.http))
+        .env("BAMBOO_TOKEN", &token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"remember","arguments":{{"text":"connected from cursor"}}}}}}"#).unwrap();
+    let mut line = String::new();
+    BufReader::new(mcp.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("Saved memory"), "{line}");
+    drop(stdin);
+    let _ = mcp.wait();
+    drop(serve);
+
+    let out = run(&["connect", "--remove"]);
+    assert!(out.contains("Cursor: removed, token revoked"), "{out}");
+    let cursor: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap())
+            .unwrap();
+    assert!(cursor["mcpServers"].get("bamboo").is_none());
+    assert!(!run(&["token", "list"]).contains("cursor"));
+}
