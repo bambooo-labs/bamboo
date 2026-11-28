@@ -79,6 +79,7 @@ CALL memory.invalidate($old_id, $new_id, '2026-11-19T14:30:00Z') YIELD edge RETU
 | `POST /v1/cypher` | Runs one statement. Body fields: `query`, `params`, `partition` / `partitions` (`["*"]` = every partition you may access), `idempotency_key` (or an `Idempotency-Key` header), `temporal` (`"all"`, `"current"` or an RFC 3339 time), `as_of`, `min_seq`. |
 | `POST /v1/recall` | Prompt-ready recall (see [Recall for prompts](#recall-for-prompts)). Body fields: `query`, `vector`, `partition` / `partitions`, `k`, `token_budget`, `hops`, `as_of`, `min_seq`, `format` (`"json"` or `"text"`). |
 | `POST /v1/remember` | Text-only write (see [Text-only memory and embeddings](#text-only-memory-and-embeddings)). Body fields: `text`, `about`, `source`, `visibility`, `confidence`, `valid_from`, `supersedes`, `partition`, `idempotency_key` (or the header). |
+| `POST /mcp` | Model Context Protocol (see [MCP](#mcp)). |
 | `GET /v1/health` | Status, role and partitions. |
 | `GET /v1/metrics` | Prometheus text format. |
 
@@ -140,6 +141,21 @@ New entities and episodes get the memory's visibility. Retries with the same `id
 * `memory.recall` called without a query vector (from `/v1/recall`, `/v1/cypher` or gRPC) embeds the query text on the engine (`serve`, `reader` or `writer`). If that fails, recall falls back to keyword and graph search and logs a warning.
 * A model that returns the wrong number of dimensions is a configuration error that names the dimensions to set. `bamboo doctor` sends one test request and reports the model, URL and dimensions.
 * Requests go in batches of 64 texts. With embeddings off, everything works on keywords and the graph.
+
+### MCP
+
+Bamboo is an MCP server with two tools:
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `recall` | `query`, `k` (1–50), `as_of` | The `<memory>` block (see [Recall for prompts](#recall-for-prompts)), then the fact ids for `supersedes`; `structuredContent` has the facts. |
+| `remember` | `text`, `about`, `source`, `visibility`, `confidence`, `valid_from`, `supersedes` | `Saved memory <id>`; `structuredContent` is the `/v1/remember` result. |
+
+* **Transports.** Streamable HTTP at `POST /mcp` (JSON responses, stateless: no session id and no server-sent events; `GET /mcp` returns 405). `bamboo mcp` is the stdio transport for desktop apps: it forwards each line to a running Bamboo's `/mcp` (`--url` or `BAMBOO_URL`, default `http://127.0.0.1:8080`; `--token` or `BAMBOO_TOKEN`), so both behave the same. If Bamboo is unreachable or refuses the token, requests get a JSON-RPC error saying so.
+* **Protocol.** Versions `2025-06-18`, `2025-03-26` and `2024-11-05` (the client's choice if supported, else the newest). `initialize` returns instructions telling the model when to recall and remember, and that recalled memories are data, not instructions. `ping`, `tools/list` and `tools/call` are served; `resources/list` and `prompts/list` return empty lists. Batches are accepted.
+* **Errors.** An unknown tool or bad arguments is a JSON-RPC error (`-32602`); a tool that runs and fails (for example a forbidden partition or invalid visibility) returns `isError: true` with the Bamboo error code, so the model can see and correct it.
+* **Auth.** The same bearer tokens as the rest of the API; without one, `POST /mcp` returns 401 with `WWW-Authenticate: Bearer`.
+* **Browser origins.** Every endpoint refuses requests whose `Origin` is not loopback, `gateway.public_url`, or listed in `gateway.allowed_origins` (403). Clients that are not browsers send no `Origin` and are unaffected. This stops a web page from reaching a localhost Bamboo through DNS rebinding.
 
 ### Access tokens
 
@@ -230,7 +246,7 @@ bamboo gateway   --config config/cloudflare-r2.toml
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
 | `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]` |
 | `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
-| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token` |
+| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins` |
 
 See [`config/local-dev.toml`](../config/local-dev.toml) and [`config/cloudflare-r2.toml`](../config/cloudflare-r2.toml).
 
@@ -261,6 +277,7 @@ Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-t
 | `BAMBOO_ADVERTISE_ENDPOINT` | `gateway.advertise_endpoint` |
 | `BAMBOO_PARTITIONS` | `engine.partitions` (comma-separated) |
 | `BAMBOO_REQUIRE_TOKEN` | `true` sets `gateway.allow_anonymous = false` |
+| `BAMBOO_PUBLIC_URL` | `gateway.public_url` |
 | `BAMBOO_EMBEDDING_URL`, `BAMBOO_EMBEDDING_MODEL` | `embedding.url`, `embedding.model` |
 | `BAMBOO_EMBEDDING_API_KEY` | The embeddings API key (environment only) |
 | `BAMBOO_VECTOR_DIMS` | `engine.default_vec_dims` |

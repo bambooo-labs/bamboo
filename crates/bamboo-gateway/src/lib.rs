@@ -9,6 +9,7 @@
 //! * [`http`]   — axum `POST /v1/cypher`, `POST /v1/recall`, `GET /v1/health`, `GET /v1/metrics`
 //! * [`context`] — prompt-ready recall: one cited `<memory>` block
 //! * [`remember`] — text-only writes, embedded on the server
+//! * [`mcp`]    — Model Context Protocol tools `recall` and `remember`
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -21,6 +22,7 @@ pub mod auth;
 pub mod context;
 pub mod grpc;
 pub mod http;
+pub mod mcp;
 pub mod metrics;
 pub mod remember;
 pub mod router;

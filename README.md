@@ -95,7 +95,23 @@ BAMBOO_EMBEDDING_URL=ollama bamboo serve
 
 With OpenAI instead, use `BAMBOO_EMBEDDING_URL=openai` and put your key in `BAMBOO_EMBEDDING_API_KEY`. Any OpenAI-compatible server works too: set its base URL and `BAMBOO_EMBEDDING_MODEL`.
 
-### 4. Keep memory in S3 or R2
+### 4. Give your AI apps the memory
+
+Bamboo speaks the Model Context Protocol, so Claude Desktop, Claude Code, Cursor and other MCP apps get two tools, `recall` and `remember`. For Claude Code:
+
+```bash
+claude mcp add bamboo -- bamboo mcp
+```
+
+For apps configured with JSON (Claude Desktop, Cursor), add:
+
+```json
+{"mcpServers": {"bamboo": {"command": "bamboo", "args": ["mcp"]}}}
+```
+
+`bamboo mcp` talks to the running `bamboo serve`. Remote MCP clients can use `http://<host>:8080/mcp` directly.
+
+### 5. Keep memory in S3 or R2
 
 One connection string moves the memory into a bucket:
 
@@ -107,7 +123,7 @@ bamboo serve --storage r2://ACCOUNT_ID/my-bucket/memory
 
 For AWS S3 use `s3://my-bucket/memory?region=us-east-1`; for SeaweedFS or RustFS add `?endpoint=http://host:8333&path_style=true`. `bamboo doctor --storage …` checks the bucket before you start.
 
-### 5. Share it with your team
+### 6. Share it with your team
 
 Copy [`config/cloudflare-r2.toml`](config/cloudflare-r2.toml) to `my-team.toml`, set `[storage] url` to your bucket and keep `allow_anonymous = false`.
 

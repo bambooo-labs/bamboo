@@ -4,7 +4,7 @@ Guidance for Claude Code when working in this repository.
 
 ## What this is
 
-Bamboo is graph memory for AI agents, stored in object storage (S3, R2, SeaweedFS, RustFS or a local folder). It is a Rust workspace queried with openCypher over HTTP/2 JSON and gRPC. The CLI binary is `bamboo` (`serve`, `gateway`, `writer`, `reader`, `compactor`, `conformance`, `inspect`, `doctor`, `token`). A config file is optional: flags, then `BAMBOO_*` environment variables, then the file, then defaults (`crates/bamboo-cli/src/settings.rs`); storage is one connection string (`crates/bamboo-core/src/storage_url.rs`).
+Bamboo is graph memory for AI agents, stored in object storage (S3, R2, SeaweedFS, RustFS or a local folder). It is a Rust workspace queried with openCypher over HTTP/2 JSON and gRPC. The CLI binary is `bamboo` (`serve`, `gateway`, `writer`, `reader`, `compactor`, `conformance`, `inspect`, `doctor`, `token`, `mcp`). A config file is optional: flags, then `BAMBOO_*` environment variables, then the file, then defaults (`crates/bamboo-cli/src/settings.rs`); storage is one connection string (`crates/bamboo-core/src/storage_url.rs`).
 
 Everything is named **Bamboo / `bamboo`**: crates, types (`BambooError`, `BambooConfig`), gRPC `bamboo.v1.Bamboo`, metrics `bamboo_*`. The old name `ogm` must not come back anywhere, except in the "Upgrading from `ogm`" notes in `docs/REFERENCE.md`.
 

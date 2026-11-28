@@ -530,3 +530,55 @@ fn text_only_memory_with_server_side_embeddings() {
     );
     assert_eq!(r["facts"][0]["via"], serde_json::json!(["vector"]));
 }
+
+#[test]
+fn mcp_over_stdio_like_a_desktop_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = clean_cmd(&["serve", "--http", "127.0.0.1:0", "--grpc", "127.0.0.1:0"]);
+    cmd.args([
+        "--storage",
+        &format!("file://{}", dir.path().join("d").display()),
+    ]);
+    let serve = start_ready(cmd);
+    let mut mcp = clean_cmd(&["mcp", "--url", &format!("http://{}", serve.http)])
+        .env_remove("BAMBOO_URL")
+        .env_remove("BAMBOO_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut out = BufReader::new(mcp.stdout.take().unwrap()).lines();
+    let mut ask = |msg: serde_json::Value| -> serde_json::Value {
+        writeln!(stdin, "{msg}").unwrap();
+        serde_json::from_str(&out.next().unwrap().unwrap()).unwrap()
+    };
+    let init = ask(
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "bamboo", "{init}");
+    let saved = ask(
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "remember", "arguments": {"text": "Release trains leave every Tuesday", "about": ["releases"]}}}),
+    );
+    assert!(
+        saved["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Saved memory"),
+        "{saved}"
+    );
+    let found = ask(
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "when do release trains leave?"}}}),
+    );
+    let text = found["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("[1] Release trains leave every Tuesday"),
+        "{text}"
+    );
+    drop(stdin);
+    assert!(
+        mcp.wait().unwrap().success(),
+        "bamboo mcp exits cleanly on EOF"
+    );
+}

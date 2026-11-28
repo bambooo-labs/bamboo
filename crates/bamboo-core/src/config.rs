@@ -206,6 +206,9 @@ impl BambooConfig {
                 .filter(|p| !p.is_empty())
                 .collect();
         }
+        if let Some(v) = take("BAMBOO_PUBLIC_URL") {
+            self.gateway.public_url = v;
+        }
         if let Some(v) = take("BAMBOO_EMBEDDING_URL") {
             self.embedding.url = v;
         }
@@ -362,7 +365,7 @@ impl BambooConfig {
 pub const DEFAULT_CACHE_GB: u64 = 10;
 
 /// Environment variables understood by [`BambooConfig::apply_env`].
-pub const ENV_VARS: [(&str, &str); 14] = [
+pub const ENV_VARS: [(&str, &str); 15] = [
     ("BAMBOO_CONFIG", "path of the TOML config file (optional)"),
     (
         "BAMBOO_STORAGE_URL",
@@ -390,6 +393,10 @@ pub const ENV_VARS: [(&str, &str); 14] = [
         "local disk cache folder (enables a 10 GB cache)",
     ),
     ("BAMBOO_CACHE_GB", "disk cache size in GB"),
+    (
+        "BAMBOO_PUBLIC_URL",
+        "public base URL, e.g. https://memory.example.com",
+    ),
     (
         "BAMBOO_EMBEDDING_URL",
         "embeddings endpoint: openai, ollama, or an OpenAI-compatible base URL",
@@ -755,6 +762,15 @@ pub struct GatewayConfig {
     /// Shared secret the gateway presents to engine roles.
     #[serde(default)]
     pub engine_token: String,
+    /// Public base URL (e.g. `https://memory.example.com`), used in OAuth
+    /// metadata and allowed as a browser `Origin`.
+    #[serde(default)]
+    pub public_url: String,
+    /// Extra browser origins allowed to call the API (`https://app.example.com`).
+    /// Requests with any other non-loopback `Origin` are refused, which stops
+    /// DNS-rebinding attacks on a localhost server.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
 }
 
 fn default_http() -> String {
@@ -780,6 +796,8 @@ impl Default for GatewayConfig {
             reader_endpoints: Vec::new(),
             advertise_endpoint: String::new(),
             engine_token: String::new(),
+            public_url: String::new(),
+            allowed_origins: Vec::new(),
         }
     }
 }

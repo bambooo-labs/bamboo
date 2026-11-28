@@ -10,11 +10,13 @@
 //! * `bamboo inspect`     — dump decoded SlateDB keys/values
 //! * `bamboo doctor`      — check configuration, storage and ports
 //! * `bamboo token`       — issue, list and revoke access tokens
+//! * `bamboo mcp`         — MCP server on stdio for desktop AI apps
 //!
 //! A config file is optional: see [`settings`] for how flags, `BAMBOO_*`
 //! environment variables, the file and defaults combine.
 
 mod inspect;
+mod mcp_bridge;
 mod settings;
 
 use anyhow::{bail, Context, Result};
@@ -115,6 +117,16 @@ enum Cmd {
         src: Source,
         #[command(flatten)]
         listen: Listen,
+    },
+    /// MCP server on stdin/stdout for Claude Desktop, Cursor and other apps.
+    /// Forwards to a running Bamboo (`bamboo serve`).
+    Mcp {
+        /// Bamboo's HTTP address. Also BAMBOO_URL.
+        #[arg(long, env = "BAMBOO_URL", default_value = mcp_bridge::DEFAULT_URL)]
+        url: String,
+        /// Bearer token from `bamboo token create`. Also BAMBOO_TOKEN.
+        #[arg(long, env = "BAMBOO_TOKEN", hide_env_values = true)]
+        token: Option<String>,
     },
     /// Issue, list and revoke access tokens (stored hashed in the bucket).
     Token {
@@ -522,6 +534,15 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Token { cmd } => token(cmd).await,
+        Cmd::Mcp { url, token } => {
+            let bridge = mcp_bridge::Bridge::new(&url, token)?;
+            bridge
+                .run(
+                    tokio::io::BufReader::new(tokio::io::stdin()),
+                    tokio::io::stdout(),
+                )
+                .await
+        }
         Cmd::Doctor { src, listen } => {
             let (report, healthy) = settings::doctor(&src, &listen).await;
             print!("{report}");

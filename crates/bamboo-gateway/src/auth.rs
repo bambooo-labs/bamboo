@@ -38,6 +38,34 @@ pub struct Authenticator {
     tokens: Vec<TokenConfig>,
     anonymous: Option<Caller>,
     issued: Option<Arc<IssuedTokens>>,
+    /// Allowed non-loopback browser origins (`scheme://host[:port]`, lowercase).
+    origins: Vec<String>,
+}
+
+/// `scheme://host[:port]` of a URL, lowercased, without a trailing slash or path.
+pub fn origin_of(url: &str) -> Option<String> {
+    let u = url.trim().to_ascii_lowercase();
+    let (scheme, rest) = u.split_once("://")?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    (!host.is_empty() && !scheme.is_empty()).then(|| format!("{scheme}://{host}"))
+}
+
+/// Is the host of an origin loopback (`localhost`, `127.x`, `[::1]`)?
+fn loopback_origin(origin: &str) -> bool {
+    let Some((_, hostport)) = origin.split_once("://") else {
+        return false;
+    };
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        hostport.rsplit_once(':').map_or(hostport, |(h, _)| h)
+    };
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Issued tokens, read from the bucket with a short cache.
@@ -158,11 +186,32 @@ impl Authenticator {
             },
             partitions: None,
         });
+        let mut origins: Vec<String> = cfg
+            .allowed_origins
+            .iter()
+            .chain(std::iter::once(&cfg.public_url))
+            .filter_map(|o| origin_of(o))
+            .collect();
+        origins.sort();
+        origins.dedup();
         Authenticator {
             tokens: cfg.tokens.clone(),
             anonymous,
             issued: None,
+            origins,
         }
+    }
+
+    /// May a browser page from `origin` call the API? Requests without an
+    /// `Origin` header (every non-browser client) are always allowed.
+    pub fn origin_allowed(&self, origin: Option<&str>) -> bool {
+        let Some(o) = origin else {
+            return true;
+        };
+        let Some(o) = origin_of(o) else {
+            return false; // includes the opaque origin `null`
+        };
+        loopback_origin(&o) || self.origins.contains(&o)
     }
 
     /// Also accept tokens issued with `bamboo token create` in this bucket.
@@ -343,5 +392,39 @@ mod tests {
         assert!(ct_eq(b"abc", b"abc"));
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn origins_stop_dns_rebinding() {
+        let a = Authenticator::from_config(&GatewayConfig {
+            public_url: "https://Memory.Example.com/".into(),
+            allowed_origins: vec!["https://app.example.com".into(), "junk".into()],
+            ..GatewayConfig::default()
+        });
+        for ok in [
+            None,
+            Some("http://localhost:3000"),
+            Some("http://127.0.0.1:8080"),
+            Some("http://[::1]:8080"),
+            Some("http://app.localhost"),
+            Some("https://memory.example.com"),
+            Some("https://app.example.com"),
+        ] {
+            assert!(a.origin_allowed(ok), "{ok:?}");
+        }
+        for bad in [
+            Some("http://rebind.attacker.example:8080"),
+            Some("null"),
+            Some("http://localhost.attacker.example"),
+            Some("http://127.0.0.1.attacker.example"),
+            Some("https://app.example.com.evil"),
+        ] {
+            assert!(!a.origin_allowed(bad), "{bad:?}");
+        }
+        assert_eq!(
+            origin_of("HTTPS://X.io:8443/path?q"),
+            Some("https://x.io:8443".into())
+        );
+        assert_eq!(origin_of("nope"), None);
     }
 }

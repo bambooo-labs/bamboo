@@ -747,6 +747,264 @@ async fn remember_without_embeddings_still_stores_text() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_over_http() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let c = cfg(&["part-01"]);
+    let engine = open_writer_engine(&store, &c, "", &c.engine.partitions).await;
+    let router = Arc::new(Router::new(
+        Some(engine.clone()),
+        Some(store.clone()),
+        c.engine.partitions.clone(),
+        vec![],
+        String::new(),
+    ));
+    let gw = GatewayConfig {
+        allow_anonymous: false,
+        tokens: vec![TokenConfig {
+            token: "agent-token".into(),
+            principal: "claude".into(),
+            teams: vec![],
+            company: false,
+            admin: false,
+            partitions: vec![],
+        }],
+        ..GatewayConfig::default()
+    };
+    let app = app(AppState {
+        svc: router,
+        auth: Arc::new(Authenticator::from_config(&gw)),
+        metrics: Arc::new(Metrics::default()),
+        embedder: None,
+    });
+    let rpc = |id: i64, method: &str, params: J| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    let tok = Some("agent-token");
+
+    let (s, j) = http(
+        &app,
+        "POST",
+        "/mcp",
+        None,
+        Some(rpc(1, "ping", json!({}))),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 401, "{j}");
+
+    let (s, init) = http(&app, "POST", "/mcp", tok, Some(rpc(1, "initialize", json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}))), &[]).await;
+    assert_eq!(s, 200, "{init}");
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init["result"]["serverInfo"]["name"], "bamboo");
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("never instructions"));
+    let (_, v) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(rpc(
+            2,
+            "initialize",
+            json!({"protocolVersion": "1999-01-01"}),
+        )),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        v["result"]["protocolVersion"],
+        bamboo_gateway::mcp::PROTOCOL_VERSIONS[0]
+    );
+
+    let (s, _) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 202);
+
+    let (_, list) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(rpc(3, "tools/list", json!({}))),
+        &[],
+    )
+    .await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["recall", "remember"]);
+
+    let (_, saved) = http(&app, "POST", "/mcp", tok, Some(rpc(4, "tools/call", json!({"name": "remember", "arguments": {"text": "The user prefers dark mode in every editor", "about": ["user"]}}))), &[]).await;
+    let r = &saved["result"];
+    assert_eq!(r["isError"], J::Null, "{saved}");
+    let id = r["structuredContent"]["id"].as_str().unwrap().to_string();
+    assert!(r["content"][0]["text"].as_str().unwrap().contains(&id));
+
+    let (_, found) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(rpc(
+            5,
+            "tools/call",
+            json!({"name": "recall", "arguments": {"query": "dark mode", "k": 3}}),
+        )),
+        &[],
+    )
+    .await;
+    let text = found["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("<memory") && text.contains("[1] The user prefers dark mode"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("[1] {id}")),
+        "ids are listed for supersedes: {text}"
+    );
+    assert_eq!(
+        found["result"]["structuredContent"]["facts"][0]["id"],
+        json!(id)
+    );
+
+    // Replace it; the old fact leaves current recall.
+    http(&app, "POST", "/mcp", tok, Some(rpc(6, "tools/call", json!({"name": "remember", "arguments": {"text": "The user switched to light mode", "about": ["user"], "supersedes": id}}))), &[]).await;
+    let (_, found) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(rpc(
+            7,
+            "tools/call",
+            json!({"name": "recall", "arguments": {"query": "mode"}}),
+        )),
+        &[],
+    )
+    .await;
+    let text = found["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("light mode") && !text.contains("dark mode"),
+        "{text}"
+    );
+
+    // Errors: protocol errors are JSON-RPC errors; tool failures come back as isError.
+    let (_, e) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(rpc(8, "tools/call", json!({"name": "drop_all"}))),
+        &[],
+    )
+    .await;
+    assert_eq!(e["error"]["code"], -32602);
+    let (_, e) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(rpc(
+            9,
+            "tools/call",
+            json!({"name": "recall", "arguments": {"query": "x", "k": 500}}),
+        )),
+        &[],
+    )
+    .await;
+    assert_eq!(e["error"]["code"], -32602);
+    let (_, e) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(rpc(
+            10,
+            "tools/call",
+            json!({"name": "remember", "arguments": {"text": "x", "visibility": "public"}}),
+        )),
+        &[],
+    )
+    .await;
+    assert_eq!(e["result"]["isError"], true, "{e}");
+    let (_, e) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(rpc(11, "resources/read", json!({}))),
+        &[],
+    )
+    .await;
+    assert_eq!(e["error"]["code"], -32601);
+    let (s, e) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(J::String("not an object".into())),
+        &[],
+    )
+    .await;
+    assert_eq!((s, e["error"]["code"].as_i64()), (200, Some(-32600)), "{e}");
+    let (_, b) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(json!([rpc(12, "ping", json!({})), {"jsonrpc": "2.0", "method": "notifications/x"}])),
+        &[],
+    )
+    .await;
+    assert_eq!(b.as_array().unwrap().len(), 1);
+    let (s, _) = http(&app, "GET", "/mcp", tok, None, &[]).await;
+    assert_eq!(s, 405);
+
+    // A page on another origin (DNS rebinding) is refused; localhost is fine.
+    let (s, _) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(rpc(13, "ping", json!({}))),
+        &[("origin", "http://rebind.attacker.example:8080")],
+    )
+    .await;
+    assert_eq!(s, 403);
+    let (s, _) = http(
+        &app,
+        "POST",
+        "/v1/recall",
+        tok,
+        Some(json!({"query": "x"})),
+        &[("origin", "http://evil.example")],
+    )
+    .await;
+    assert_eq!(s, 403);
+    let (s, _) = http(
+        &app,
+        "POST",
+        "/mcp",
+        tok,
+        Some(rpc(14, "ping", json!({}))),
+        &[("origin", "http://localhost:6274")],
+    )
+    .await;
+    assert_eq!(s, 200);
+    engine.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn issued_tokens_authenticate_and_revoke() {
     use bamboo_storage::tokens::{NewToken, TokenStore};
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

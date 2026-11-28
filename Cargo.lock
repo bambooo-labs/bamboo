@@ -276,11 +276,13 @@ name = "bamboo-cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bamboo-core",
  "bamboo-engine",
  "bamboo-gateway",
  "bamboo-storage",
  "clap",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

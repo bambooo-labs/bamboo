@@ -11,6 +11,8 @@
 //! * `POST /v1/remember` — `{text, about?, source?, visibility?, confidence?,
 //!   valid_from?, supersedes?, partition?, idempotency_key?}` → `{id,
 //!   partition, seq, deduplicated, embedded}` (see [`crate::remember`])
+//! * `POST /mcp` — Model Context Protocol (Streamable HTTP, JSON responses;
+//!   see [`crate::mcp`])
 //! * `GET /v1/health`
 //! * `GET /v1/metrics` — Prometheus text format
 
@@ -326,6 +328,72 @@ async fn remember(
     }
 }
 
+/// `WWW-Authenticate` value for MCP clients that must sign in.
+pub fn www_authenticate(_st: &AppState) -> String {
+    "Bearer realm=\"bamboo\"".to_string()
+}
+
+async fn mcp(State(st): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let caller = match st.auth.resolve(auth).await {
+        Ok(c) => c,
+        Err(e @ BambooError::Unauthenticated(_)) => {
+            let mut r = error_response(&e);
+            if let Ok(v) = www_authenticate(&st).parse() {
+                r.headers_mut()
+                    .insert(axum::http::header::WWW_AUTHENTICATE, v);
+            }
+            return r;
+        }
+        Err(e) => return error_response(&e),
+    };
+    let msg: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(crate::mcp::parse_error(&e.to_string())),
+            )
+                .into_response()
+        }
+    };
+    match crate::mcp::handle(st.svc.as_ref(), st.embedder.as_deref(), &caller, msg).await {
+        Some(r) => (StatusCode::OK, Json(r)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn mcp_get() -> Response {
+    // No server-initiated stream: this server only answers requests.
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(axum::http::header::ALLOW, "POST")],
+    )
+        .into_response()
+}
+
+/// Refuse browser requests from origins that are neither loopback nor
+/// allowed (DNS-rebinding protection for a localhost server).
+async fn check_origin(
+    State(st): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let origin = req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .map(|v| v.to_str().unwrap_or("null"));
+    if !st.auth.origin_allowed(origin) {
+        return error_response(&BambooError::Forbidden(format!(
+            "origin `{}` is not allowed; add it to gateway.allowed_origins",
+            origin.unwrap_or_default()
+        )));
+    }
+    next.run(req).await
+}
+
 async fn health(State(st): State<AppState>) -> Response {
     Json(st.svc.health().await).into_response()
 }
@@ -347,9 +415,14 @@ pub fn app(state: AppState) -> axum::Router {
         .route("/v1/cypher", post(cypher))
         .route("/v1/recall", post(recall))
         .route("/v1/remember", post(remember))
+        .route("/mcp", post(mcp).get(mcp_get).delete(mcp_get))
         .route("/v1/health", get(health))
         .route("/v1/metrics", get(metrics))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            check_origin,
+        ))
         .with_state(state)
 }
 
