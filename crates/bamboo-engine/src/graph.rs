@@ -314,10 +314,19 @@ pub async fn pi_seek(
     if let Some(sv) = SortableValue::from_value(value) {
         probes.push(sv);
     }
+    // The other numeric encoding, only when it is exactly equal: `=` is exact
+    // across the whole i64 range, so the seek must be too.
     match value {
-        Value::Int(i) => probes.push(SortableValue::Float(*i as f64)),
-        Value::Float(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => {
-            probes.push(SortableValue::Int(*f as i64))
+        Value::Int(i) => {
+            let f = *i as f64;
+            if crate::value::float_as_exact_int(f) == Some(*i) {
+                probes.push(SortableValue::Float(f));
+            }
+        }
+        Value::Float(f) => {
+            if let Some(i) = crate::value::float_as_exact_int(*f) {
+                probes.push(SortableValue::Int(i));
+            }
         }
         _ => {}
     }

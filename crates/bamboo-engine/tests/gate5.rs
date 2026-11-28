@@ -971,3 +971,67 @@ async fn syntax_and_type_errors_surface_cleanly() {
     let r = q(&e, &alice(), "MATCH (n) RETURN count(*) AS c", json!({})).await;
     assert_eq!(col(&r, "c"), vec![json!(0)]);
 }
+
+#[tokio::test]
+async fn index_seek_matches_large_integers_queried_as_equal_floats() {
+    // `=` is exact across the whole i64 range, so an index seek must find an
+    // Int stored above 2^53 when it is queried with the equal Float, and MERGE
+    // must not create a duplicate.
+    let e = engine().await;
+    q(
+        &e,
+        &root(),
+        "CREATE INDEX fact_n IF NOT EXISTS FOR (f:Fact) ON (f.n)",
+        json!({}),
+    )
+    .await;
+    q(
+        &e,
+        &alice(),
+        "CREATE (:Fact {n: $n})",
+        json!({"n": 10_000_000_000_000_000_i64}),
+    )
+    .await;
+    let r = q(
+        &e,
+        &alice(),
+        "MATCH (f:Fact {n: $v}) RETURN count(f) AS c",
+        json!({"v": 1.0e16}),
+    )
+    .await;
+    assert_eq!(col(&r, "c"), vec![json!(1)]);
+    q(&e, &alice(), "MERGE (f:Fact {n: $v})", json!({"v": 1.0e16})).await;
+    let r = q(
+        &e,
+        &alice(),
+        "MATCH (f:Fact) RETURN count(f) AS c",
+        json!({}),
+    )
+    .await;
+    assert_eq!(col(&r, "c"), vec![json!(1)], "MERGE created a duplicate");
+
+    // Near-equal values above 2^53 are distinct: 2^53 + 1 is not 2^53.
+    q(
+        &e,
+        &alice(),
+        "CREATE (:Fact {n: $n})",
+        json!({"n": 9_007_199_254_740_993_i64}),
+    )
+    .await;
+    let r = q(
+        &e,
+        &alice(),
+        "MATCH (f:Fact {n: $v}) RETURN count(f) AS c",
+        json!({"v": 9_007_199_254_740_992.0}),
+    )
+    .await;
+    assert_eq!(col(&r, "c"), vec![json!(0)]);
+    let r = q(
+        &e,
+        &alice(),
+        "MATCH (f:Fact {n: $v}) RETURN count(f) AS c",
+        json!({"v": 9_007_199_254_740_993_i64}),
+    )
+    .await;
+    assert_eq!(col(&r, "c"), vec![json!(1)]);
+}
