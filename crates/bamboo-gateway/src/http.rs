@@ -4,6 +4,10 @@
 //! * `POST /v1/cypher` — `{query, params?, partition?, partitions?,
 //!   idempotency_key?, temporal?, as_of?, min_seq?}`; the idempotency key may
 //!   also be sent as an `Idempotency-Key` header.
+//! * `POST /v1/recall` — `{query, vector?, partition?, partitions?, k?,
+//!   token_budget?, hops?, as_of?, min_seq?, format?}` → `{context, facts,
+//!   tokens, partitions}`, or the bare block as `text/plain` with
+//!   `format: "text"` (see [`crate::context`])
 //! * `GET /v1/health`
 //! * `GET /v1/metrics` — Prometheus text format
 
@@ -50,6 +54,32 @@ pub struct CypherBody {
     pub as_of: Option<String>,
     #[serde(default)]
     pub min_seq: u64,
+}
+
+/// JSON request body of `POST /v1/recall`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecallBody {
+    pub query: String,
+    #[serde(default)]
+    pub vector: Option<Vec<f32>>,
+    #[serde(default)]
+    pub partition: Option<String>,
+    #[serde(default)]
+    pub partitions: Vec<String>,
+    #[serde(default)]
+    pub k: Option<usize>,
+    #[serde(default)]
+    pub token_budget: Option<usize>,
+    #[serde(default)]
+    pub hops: Option<u32>,
+    #[serde(default)]
+    pub as_of: Option<String>,
+    #[serde(default)]
+    pub min_seq: u64,
+    /// `"json"` (default) or `"text"` (the block alone, as `text/plain`).
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// HTTP status for an error.
@@ -101,13 +131,7 @@ async fn cypher(
         .and_then(|v| v.to_str().ok());
     let body = match body {
         Ok(Json(b)) => b,
-        // An oversized body is not malformed: say so, with a 413.
-        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            let mut r = error_response(&BambooError::ResourceLimit(e.body_text()));
-            *r.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
-            return r;
-        }
-        Err(e) => return error_response(&BambooError::InvalidArgument(e.body_text())),
+        Err(e) => return body_error(e),
     };
     let write = bamboo_engine::classify(&body.query).unwrap_or(false);
     let result: Result<crate::service::GatewayResponse> = async {
@@ -149,6 +173,80 @@ async fn cypher(
     }
 }
 
+fn body_error(e: axum::extract::rejection::JsonRejection) -> Response {
+    // An oversized body is not malformed: say so, with a 413.
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        let mut r = error_response(&BambooError::ResourceLimit(e.body_text()));
+        *r.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+        return r;
+    }
+    error_response(&BambooError::InvalidArgument(e.body_text()))
+}
+
+async fn recall(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: std::result::Result<Json<RecallBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let start = Instant::now();
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let body = match body {
+        Ok(Json(b)) => b,
+        Err(e) => return body_error(e),
+    };
+    let text = match body.format.as_deref() {
+        None | Some("json") => false,
+        Some("text") => true,
+        Some(other) => {
+            return error_response(&BambooError::InvalidArgument(format!(
+                "format must be \"json\" or \"text\", got `{other}`"
+            )))
+        }
+    };
+    let result = async {
+        let caller = st.auth.resolve(auth).await?;
+        let mut partitions = body.partitions;
+        if let Some(p) = body.partition {
+            partitions.push(p);
+        }
+        crate::context::recall(
+            st.svc.as_ref(),
+            &caller,
+            crate::context::RecallCall {
+                query: body.query,
+                vector: body.vector,
+                partitions,
+                k: body.k,
+                token_budget: body.token_budget,
+                hops: body.hops,
+                as_of: body.as_of,
+                min_seq: body.min_seq,
+            },
+        )
+        .await
+    }
+    .await;
+    st.metrics.record(
+        false,
+        start.elapsed(),
+        result.as_ref().err().map(|e| e.code()),
+    );
+    match result {
+        Ok(r) if text => (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            r.context,
+        )
+            .into_response(),
+        Ok(r) => (StatusCode::OK, Json(r)).into_response(),
+        Err(e) => error_response(&e),
+    }
+}
+
 async fn health(State(st): State<AppState>) -> Response {
     Json(st.svc.health().await).into_response()
 }
@@ -168,6 +266,7 @@ async fn metrics(State(st): State<AppState>) -> Response {
 pub fn app(state: AppState) -> axum::Router {
     axum::Router::new()
         .route("/v1/cypher", post(cypher))
+        .route("/v1/recall", post(recall))
         .route("/v1/health", get(health))
         .route("/v1/metrics", get(metrics))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))

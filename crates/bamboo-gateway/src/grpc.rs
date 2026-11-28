@@ -117,6 +117,39 @@ pub fn error_to_status(e: &BambooError) -> Status {
     Status::with_metadata(code, msg, md)
 }
 
+fn recall_response(r: crate::context::RecallContext) -> pb::RecallResponse {
+    let n32 = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    pb::RecallResponse {
+        tokens: n32(r.tokens),
+        facts: r
+            .facts
+            .into_iter()
+            .map(|f| pb::RecallFact {
+                n: n32(f.n),
+                id: f.id,
+                text: f.text,
+                score: f.score,
+                valid_from: f.valid_from,
+                valid_to: f.valid_to.unwrap_or_default(),
+                confidence: f.confidence,
+                entities: f.entities,
+                sources: f.sources,
+                via: f.via,
+                tokens: n32(f.tokens),
+            })
+            .collect(),
+        partitions: r
+            .partitions
+            .into_iter()
+            .map(|p| pb::PartitionSeq {
+                partition: p.partition,
+                seq: p.seq,
+            })
+            .collect(),
+        context: r.context,
+    }
+}
+
 type ChunkStream =
     Pin<Box<dyn Stream<Item = std::result::Result<pb::CypherResponseChunk, Status>> + Send>>;
 
@@ -203,6 +236,42 @@ impl Bamboo for GrpcService {
         }
         let stream = tokio_stream::iter(chunks.into_iter().map(Ok));
         Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn recall(
+        &self,
+        request: Request<pb::RecallRequest>,
+    ) -> std::result::Result<Response<pb::RecallResponse>, Status> {
+        let start = Instant::now();
+        let auth = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let req = request.into_inner();
+        let result = async {
+            let caller = self.caller(auth.as_deref(), req.principal.clone()).await?;
+            let opt = |n: u32| (n > 0).then(|| usize::try_from(n).unwrap_or(usize::MAX));
+            let call = crate::context::RecallCall {
+                query: req.query,
+                vector: (!req.vector.is_empty()).then_some(req.vector),
+                partitions: req.partitions,
+                k: opt(req.k),
+                token_budget: opt(req.token_budget),
+                hops: req.hops,
+                as_of: (!req.as_of.is_empty()).then_some(req.as_of),
+                min_seq: req.min_seq,
+            };
+            crate::context::recall(self.svc.as_ref(), &caller, call).await
+        }
+        .await;
+        self.metrics.record(
+            false,
+            start.elapsed(),
+            result.as_ref().err().map(|e| e.code()),
+        );
+        let r = result.map_err(|e| error_to_status(&e))?;
+        Ok(Response::new(recall_response(r)))
     }
 
     async fn health(

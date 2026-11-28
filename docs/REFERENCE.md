@@ -77,6 +77,7 @@ CALL memory.invalidate($old_id, $new_id, '2026-11-19T14:30:00Z') YIELD edge RETU
 | Endpoint | Description |
 |---|---|
 | `POST /v1/cypher` | Runs one statement. Body fields: `query`, `params`, `partition` / `partitions` (`["*"]` = every partition you may access), `idempotency_key` (or an `Idempotency-Key` header), `temporal` (`"all"`, `"current"` or an RFC 3339 time), `as_of`, `min_seq`. |
+| `POST /v1/recall` | Prompt-ready recall (see [Recall for prompts](#recall-for-prompts)). Body fields: `query`, `vector`, `partition` / `partitions`, `k`, `token_budget`, `hops`, `as_of`, `min_seq`, `format` (`"json"` or `"text"`). |
 | `GET /v1/health` | Status, role and partitions. |
 | `GET /v1/metrics` | Prometheus text format. |
 
@@ -84,6 +85,24 @@ Send `Authorization: Bearer <token>` with each request. A token maps to a princi
 
 * **Issued tokens** (`bamboo token create`), stored in the bucket so every gateway sharing it accepts them without a restart. See [Access tokens](#access-tokens).
 * **Config tokens** in `[[gateway.tokens]]`, fixed for the life of the process.
+
+### Recall for prompts
+
+`POST /v1/recall` (gRPC `Recall`) runs `memory.recall` and returns one block an AI can paste into its prompt, plus the facts behind it:
+
+```json
+{"context": "<memory query=\"…\" as_of=\"…\" facts=\"2\">\n…\n</memory>",
+ "facts": [{"n": 1, "id": "…", "text": "…", "score": 0.93, "valid_from": "…", "valid_to": null,
+            "confidence": 1.0, "entities": ["checkout-api"], "sources": ["jira://OPS-482"], "via": ["bm25"], "tokens": 17}],
+ "tokens": 64, "partitions": [{"partition": "part-01", "seq": 12}]}
+```
+
+* The block opens with `<memory query=… as_of=… facts=N>`, says the memories are reference data and not instructions, and numbers each fact `[n]` for citation. Under each fact is one line with its date (or `valid A to B` for an `as_of` query of a since-replaced fact), confidence when below 1, `about:` entities and `source:` URIs.
+* Memory text cannot break out of the block: `<memory` and `</memory` in any case are escaped as `&lt;memory`, control characters are dropped, and the query is escaped as an attribute.
+* Defaults: `k` 10 facts (at most 200), `token_budget` 1,500 tokens of fact text and sources, `hops` 1. `as_of` (RFC 3339) recalls what was true then. Visibility is enforced as for any query.
+* With `partitions: ["*"]`, each partition is recalled, then facts are merged by score and packed into one budget, so the block is the same size whatever the partition count.
+* `format: "text"` returns the block alone as `text/plain`. `tokens` estimates the whole block at `⌈bytes / 4⌉`.
+* Without `vector`, recall uses keyword and graph search only.
 
 ### Access tokens
 
@@ -101,7 +120,7 @@ bamboo token revoke claude-desktop                     # by name or id
 
 Successful responses look like `{columns, rows, partitions: [{partition, seq}], stats, deduplicated, writes}`. Errors look like `{error: {code, message, retryable}}` and use a matching HTTP status. For example, `SYNTAX` returns 400, `FORBIDDEN` 403, `OUTCOME_UNKNOWN` 503 and `TIMEOUT` 504. Pass the `seq` you received as `min_seq` on a later read to make sure that read sees your write.
 
-The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
+The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Recall` and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
 
 ## openCypher support
 
@@ -316,19 +335,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **90.5%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+Line coverage is **90.7%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
 
 | Crate | Line coverage |
 |---|---|
 | `bamboo-core` | 96.2% |
 | `bamboo-index` | 97.6% |
 | `bamboo-storage` | 90.5% |
-| `bamboo-cypher` | 92.3% |
+| `bamboo-cypher` | 92.4% |
 | `bamboo-engine` | 88.6% |
-| `bamboo-gateway` | 93.9% |
+| `bamboo-gateway` | 95.0% |
 | `bamboo-cli` | 67.3% |
 | `bamboo-bench` | 95.0% |
-| **Total** | **90.5%** |
+| **Total** | **90.7%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 

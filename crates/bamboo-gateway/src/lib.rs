@@ -6,7 +6,8 @@
 //! * [`router`] — writer discovery via leases, `xxh3` rendezvous reader
 //!   affinity with failover, cross-partition fan-out
 //! * [`grpc`]   — tonic `bamboo.v1.Bamboo` service (SDK-facing and engine-facing)
-//! * [`http`]   — axum `POST /v1/cypher`, `GET /v1/health`, `GET /v1/metrics`
+//! * [`http`]   — axum `POST /v1/cypher`, `POST /v1/recall`, `GET /v1/health`, `GET /v1/metrics`
+//! * [`context`] — prompt-ready recall: one cited `<memory>` block
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -16,6 +17,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod auth;
+pub mod context;
 pub mod grpc;
 pub mod http;
 pub mod metrics;
