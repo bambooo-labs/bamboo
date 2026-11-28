@@ -319,6 +319,7 @@ name = "bamboo-engine"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "axum",
  "bamboo-core",
  "bamboo-cypher",
  "bamboo-index",
@@ -328,6 +329,7 @@ dependencies = [
  "chrono",
  "futures",
  "proptest",
+ "reqwest",
  "serde",
  "serde_json",
  "slatedb",
@@ -2578,6 +2580,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

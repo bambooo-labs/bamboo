@@ -8,6 +8,9 @@
 //!   token_budget?, hops?, as_of?, min_seq?, format?}` → `{context, facts,
 //!   tokens, partitions}`, or the bare block as `text/plain` with
 //!   `format: "text"` (see [`crate::context`])
+//! * `POST /v1/remember` — `{text, about?, source?, visibility?, confidence?,
+//!   valid_from?, supersedes?, partition?, idempotency_key?}` → `{id,
+//!   partition, seq, deduplicated, embedded}` (see [`crate::remember`])
 //! * `GET /v1/health`
 //! * `GET /v1/metrics` — Prometheus text format
 
@@ -31,6 +34,8 @@ pub struct AppState {
     pub svc: Arc<dyn QueryService>,
     pub auth: Arc<Authenticator>,
     pub metrics: Arc<Metrics>,
+    /// Embeds `/v1/remember` text (`[embedding]`); `None` = keyword-only.
+    pub embedder: Option<Arc<dyn bamboo_engine::embed::Embedder>>,
 }
 
 /// JSON request body of `POST /v1/cypher`.
@@ -80,6 +85,29 @@ pub struct RecallBody {
     /// `"json"` (default) or `"text"` (the block alone, as `text/plain`).
     #[serde(default)]
     pub format: Option<String>,
+}
+
+/// JSON request body of `POST /v1/remember`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RememberBody {
+    pub text: String,
+    #[serde(default)]
+    pub about: Vec<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub valid_from: Option<String>,
+    #[serde(default)]
+    pub supersedes: Option<String>,
+    #[serde(default)]
+    pub partition: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 /// HTTP status for an error.
@@ -247,6 +275,57 @@ async fn recall(
     }
 }
 
+async fn remember(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: std::result::Result<Json<RememberBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let start = Instant::now();
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let body = match body {
+        Ok(Json(b)) => b,
+        Err(e) => return body_error(e),
+    };
+    let idem = body.idempotency_key.or_else(|| {
+        headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    });
+    let result = async {
+        let caller = st.auth.resolve(auth).await?;
+        crate::remember::remember(
+            st.svc.as_ref(),
+            &caller,
+            st.embedder.as_deref(),
+            crate::remember::RememberCall {
+                text: body.text,
+                about: body.about,
+                source: body.source,
+                visibility: body.visibility,
+                confidence: body.confidence,
+                valid_from: body.valid_from,
+                supersedes: body.supersedes,
+                partition: body.partition,
+                idempotency_key: idem,
+            },
+        )
+        .await
+    }
+    .await;
+    st.metrics.record(
+        true,
+        start.elapsed(),
+        result.as_ref().err().map(|e| e.code()),
+    );
+    match result {
+        Ok(r) => (StatusCode::OK, Json(r)).into_response(),
+        Err(e) => error_response(&e),
+    }
+}
+
 async fn health(State(st): State<AppState>) -> Response {
     Json(st.svc.health().await).into_response()
 }
@@ -267,6 +346,7 @@ pub fn app(state: AppState) -> axum::Router {
     axum::Router::new()
         .route("/v1/cypher", post(cypher))
         .route("/v1/recall", post(recall))
+        .route("/v1/remember", post(remember))
         .route("/v1/health", get(health))
         .route("/v1/metrics", get(metrics))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))

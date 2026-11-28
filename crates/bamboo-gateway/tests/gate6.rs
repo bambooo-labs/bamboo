@@ -234,6 +234,7 @@ async fn http_api_end_to_end() {
         svc: router,
         auth: Arc::new(Authenticator::from_config(&gw)),
         metrics: metrics.clone(),
+        embedder: None,
     });
     let create = json!({"query": "CREATE (f:Fact {text: $t, visibility: 'company'}) RETURN id(f) AS id", "params": {"t": "checkout-api ERR_504"}});
     let (s, j) = http(&app, "POST", "/v1/cypher", None, Some(create.clone()), &[]).await;
@@ -367,6 +368,7 @@ async fn prompt_ready_recall_over_http_and_grpc() {
         svc: router.clone(),
         auth: Arc::new(Authenticator::from_config(&gw)),
         metrics: Arc::new(Metrics::default()),
+        embedder: None,
     });
     let (s, r) = http(
         &app,
@@ -510,6 +512,240 @@ async fn prompt_ready_recall_over_http_and_grpc() {
     engine.close().await.unwrap();
 }
 
+/// Maps "checkout/card/payment" to one direction and everything else to another.
+#[derive(Debug)]
+struct Topics;
+
+#[async_trait::async_trait]
+impl bamboo_engine::embed::Embedder for Topics {
+    fn dims(&self) -> usize {
+        DIMS
+    }
+    fn describe(&self) -> String {
+        "topics".into()
+    }
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, BambooError> {
+        Ok(texts
+            .iter()
+            .map(|t| {
+                let t = t.to_lowercase();
+                if ["checkout", "card", "payment"]
+                    .iter()
+                    .any(|w| t.contains(w))
+                {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else {
+                    vec![0.0, 1.0, 0.0, 0.0]
+                }
+            })
+            .collect())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remember_text_and_recall_by_meaning() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let c = cfg(&["part-01"]);
+    let topics: Arc<dyn bamboo_engine::embed::Embedder> = Arc::new(Topics);
+    let mut engine = Engine::open_writers(store.clone(), &c, None, ident(""), &c.engine.partitions)
+        .await
+        .unwrap();
+    engine.set_embedder(topics.clone());
+    let engine = Arc::new(engine);
+    let router = Arc::new(Router::new(
+        Some(engine.clone()),
+        Some(store.clone()),
+        c.engine.partitions.clone(),
+        vec![],
+        String::new(),
+    ));
+    let app = app(AppState {
+        svc: router.clone(),
+        auth: Arc::new(Authenticator::from_config(&GatewayConfig::default())),
+        metrics: Arc::new(Metrics::default()),
+        embedder: Some(topics.clone()),
+    });
+    let first = json!({
+        "text": "Card charges were declined at the till",
+        "about": ["payments-api", "Arun"],
+        "source": "jira://OPS-1",
+        "visibility": "company",
+        "confidence": 0.9,
+        "idempotency_key": "ops-1",
+    });
+    let (s, a) = http(&app, "POST", "/v1/remember", None, Some(first.clone()), &[]).await;
+    assert_eq!(s, 200, "{a}");
+    assert_eq!(
+        (a["embedded"].as_bool(), a["deduplicated"].as_bool()),
+        (Some(true), Some(false))
+    );
+    assert_eq!(a["partition"], "part-01");
+    let (_, again) = http(&app, "POST", "/v1/remember", None, Some(first), &[]).await;
+    assert_eq!(again["deduplicated"], json!(true));
+    assert_eq!(again["id"], a["id"], "a retry writes nothing new");
+    http(
+        &app,
+        "POST",
+        "/v1/remember",
+        None,
+        Some(json!({"text": "It rained all weekend", "confidence": 0.5})),
+        &[],
+    )
+    .await;
+
+    // No shared words: found by the vector the server computed on both sides.
+    let (s, r) = http(
+        &app,
+        "POST",
+        "/v1/recall",
+        None,
+        Some(json!({"query": "checkout trouble", "k": 1})),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 200, "{r}");
+    let f = &r["facts"][0];
+    assert_eq!(f["text"], "Card charges were declined at the till", "{r}");
+    assert!(
+        f["via"].as_array().unwrap().contains(&json!("vector")),
+        "{r}"
+    );
+    assert_eq!(f["entities"], json!(["Arun", "payments-api"]));
+    assert_eq!(f["sources"], json!(["jira://OPS-1"]));
+    assert!(r["context"].as_str().unwrap().contains("confidence 0.90"));
+
+    // Supersede: the old memory drops out of current recall, the history stays.
+    let (s, b) = http(
+        &app,
+        "POST",
+        "/v1/remember",
+        None,
+        Some(json!({"text": "Card charges work again after the payments fix", "supersedes": a["id"], "about": ["payments-api"], "visibility": "company"})),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    let (_, r) = http(
+        &app,
+        "POST",
+        "/v1/recall",
+        None,
+        Some(json!({"query": "card charges"})),
+        &[],
+    )
+    .await;
+    let texts: Vec<&str> = r["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts.contains(&"Card charges work again after the payments fix"),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.contains(&"Card charges were declined at the till"),
+        "{texts:?}"
+    );
+    let mut lineage = call(
+        "MATCH (n:Fact)-[:SUPERSEDES]->(o:Fact) RETURN id(n) AS new, id(o) AS old",
+        json!({}),
+    );
+    lineage.temporal = bamboo_core::model::TemporalFilter::All;
+    let l = router.execute(&agent(), lineage).await.unwrap();
+    assert_eq!(l.rows, vec![vec![b["id"].clone(), a["id"].clone()]]);
+
+    // Validation errors come back as 400s.
+    for body in [
+        json!({"text": ""}),
+        json!({"text": "x", "visibility": "public"}),
+        json!({"text": "x", "supersedes": "not-an-id"}),
+        json!({"text": "x", "colour": "red"}),
+    ] {
+        let (s, j) = http(&app, "POST", "/v1/remember", None, Some(body.clone()), &[]).await;
+        assert_eq!(s, 400, "{body}: {j}");
+    }
+
+    // gRPC Remember.
+    let front = RoleServer::start(
+        GrpcService::new(
+            router.clone(),
+            GrpcAuth::Users(Arc::new(Authenticator::from_config(
+                &GatewayConfig::default(),
+            ))),
+            Arc::new(Metrics::default()),
+        )
+        .with_embedder(Some(topics)),
+    );
+    let mut client = pb::bamboo_client::BambooClient::connect(front.endpoint())
+        .await
+        .unwrap();
+    let g = client
+        .remember(pb::RememberRequest {
+            text: "payment retries are capped at three".into(),
+            about: vec!["payments-api".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(g.embedded && !g.id.is_empty() && g.seq > 0, "{g:?}");
+    let err = client
+        .remember(pb::RememberRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    drop(front);
+    engine.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remember_without_embeddings_still_stores_text() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let c = cfg(&["part-01"]);
+    let engine = open_writer_engine(&store, &c, "", &c.engine.partitions).await;
+    let router = Arc::new(Router::new(
+        Some(engine.clone()),
+        Some(store.clone()),
+        c.engine.partitions.clone(),
+        vec![],
+        String::new(),
+    ));
+    let app = app(AppState {
+        svc: router,
+        auth: Arc::new(Authenticator::from_config(&GatewayConfig::default())),
+        metrics: Arc::new(Metrics::default()),
+        embedder: None,
+    });
+    let (s, a) = http(
+        &app,
+        "POST",
+        "/v1/remember",
+        None,
+        Some(json!({"text": "deploys freeze on Fridays"})),
+        &[],
+    )
+    .await;
+    assert_eq!((s, a["embedded"].as_bool()), (200, Some(false)), "{a}");
+    let (_, r) = http(
+        &app,
+        "POST",
+        "/v1/recall",
+        None,
+        Some(json!({"query": "Fridays", "format": "text"})),
+        &[],
+    )
+    .await;
+    assert!(
+        r.as_str()
+            .unwrap()
+            .contains("[1] deploys freeze on Fridays"),
+        "{r}"
+    );
+    engine.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn issued_tokens_authenticate_and_revoke() {
     use bamboo_storage::tokens::{NewToken, TokenStore};
@@ -534,6 +770,7 @@ async fn issued_tokens_authenticate_and_revoke() {
             Authenticator::from_config(&gw).with_issued_tokens_ttl(store.clone(), Duration::ZERO),
         ),
         metrics: Arc::new(Metrics::default()),
+        embedder: None,
     });
     let tokens = TokenStore::new(store.clone());
     let issued = tokens

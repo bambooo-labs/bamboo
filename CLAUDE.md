@@ -22,6 +22,7 @@ cargo llvm-cov --workspace --summary-only                # coverage, as CI runs 
 cargo run -p bamboo-cli -- serve                         # no config needed; data in the platform data folder
 cargo run -p bamboo-cli -- doctor                        # check config, storage, ports, exposure
 cargo run -p bamboo-cli -- token create my-agent         # issue a bearer token (stored hashed in the bucket)
+BAMBOO_EMBEDDING_URL=ollama cargo run -p bamboo-cli -- serve   # server-side embeddings (or `openai` + BAMBOO_EMBEDDING_API_KEY)
 ```
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests under coverage, and fails below **89%** line coverage. When coverage changes, update the badge in `README.md` and the per-crate table in `docs/REFERENCE.md` (Coverage).
@@ -30,7 +31,7 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests under coverage, and f
 
 Dependencies: `bamboo-core` has none; `bamboo-storage`, `bamboo-index` and `bamboo-cypher` depend only on core; `bamboo-engine` builds on all four; `bamboo-gateway` on the engine; `bamboo-cli` on the gateway. Keep core, index and cypher free of I/O. `bamboo-bench` is the LongMemEval harness and is not shipped. What each crate does is in `docs/REFERENCE.md` (Repository layout).
 
-Integration tests per phase: `crates/bamboo-storage/tests/gate2.rs`, `crates/bamboo-engine/tests/gate{3,4,5}.rs`, `crates/bamboo-gateway/tests/gate6.rs`, `crates/bamboo-cli/tests/cli.rs`, plus `bamboo-cypher/tests/robustness.rs`, `bamboo-engine/tests/{expressions,queries,helpers}.rs` and `bamboo-gateway/tests/units.rs`.
+Integration tests per phase: `crates/bamboo-storage/tests/gate2.rs`, `crates/bamboo-engine/tests/gate{3,4,5}.rs`, `crates/bamboo-gateway/tests/gate6.rs`, `crates/bamboo-cli/tests/cli.rs`, plus `bamboo-cypher/tests/robustness.rs`, `bamboo-engine/tests/{expressions,queries,helpers,embeddings}.rs` and `bamboo-gateway/tests/units.rs`.
 
 ## Architecture rules
 

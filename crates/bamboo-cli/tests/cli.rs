@@ -421,3 +421,112 @@ fn issued_tokens_from_the_cli() {
     assert_eq!(json[0]["name"], "agent-a");
     assert!(json[0]["secret_sha256"].is_string());
 }
+
+/// A one-thread OpenAI-compatible embeddings server: texts mentioning
+/// "card" or "checkout" point one way, everything else another.
+fn fake_embeddings() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            if r.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let data: Vec<_> = req["input"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let t = t.as_str().unwrap_or("").to_lowercase();
+                    let v = if t.contains("card") || t.contains("checkout") {
+                        [1.0, 0.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0, 0.0]
+                    };
+                    serde_json::json!({"index": i, "embedding": v})
+                })
+                .collect();
+            let out = serde_json::json!({"data": data}).to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                out.len()
+            );
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+#[test]
+fn text_only_memory_with_server_side_embeddings() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = fake_embeddings();
+    let storage = format!("file://{}", dir.path().join("d").display());
+    let with_env = |mut c: Command| {
+        c.env("BAMBOO_EMBEDDING_URL", &url)
+            .env("BAMBOO_EMBEDDING_MODEL", "fake")
+            .env("BAMBOO_VECTOR_DIMS", "4")
+            .args(["--storage", &storage]);
+        c
+    };
+    let out = with_env(clean_cmd(&[
+        "doctor",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]))
+    .output()
+    .unwrap();
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        report.contains("[ OK ] embeddings") && report.contains("fake at http://127.0.0.1"),
+        "{report}"
+    );
+
+    let serve = start_ready(with_env(clean_cmd(&[
+        "serve",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ])));
+    for text in [
+        "Card charges were declined at the till",
+        "It rained all weekend",
+    ] {
+        let (s, r) = post(
+            &serve.http,
+            "/v1/remember",
+            &serde_json::json!({"text": text, "confidence": if text.starts_with("Card") { 1.0 } else { 0.5 }}),
+        );
+        assert_eq!((s, r["embedded"].as_bool()), (200, Some(true)), "{r}");
+    }
+    let (s, r) = post(
+        &serve.http,
+        "/v1/recall",
+        &serde_json::json!({"query": "checkout trouble", "k": 1}),
+    );
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(
+        r["facts"][0]["text"], "Card charges were declined at the till",
+        "{r}"
+    );
+    assert_eq!(r["facts"][0]["via"], serde_json::json!(["vector"]));
+}

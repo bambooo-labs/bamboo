@@ -19,6 +19,120 @@ pub struct BambooConfig {
     pub engine: EngineConfig,
     #[serde(default)]
     pub gateway: GatewayConfig,
+    #[serde(default)]
+    pub embedding: EmbeddingConfig,
+}
+
+/// `[embedding]`: turn text into vectors on the server, through any
+/// OpenAI-compatible `/embeddings` endpoint (OpenAI, Ollama, LM Studio,
+/// vLLM, llama.cpp). Off when `url` is empty. Vectors must have
+/// `engine.default_vec_dims` dimensions.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingConfig {
+    /// Base URL (the part before `/embeddings`), or a preset: `openai`
+    /// (`https://api.openai.com/v1`) or `ollama` (`http://127.0.0.1:11434/v1`).
+    #[serde(default)]
+    pub url: String,
+    /// Model name; presets default to `text-embedding-3-small` and `nomic-embed-text`.
+    #[serde(default)]
+    pub model: String,
+    /// Ask for `engine.default_vec_dims` dimensions (models that can shorten
+    /// their vectors, like OpenAI's `text-embedding-3-*`). On for `openai`.
+    #[serde(default)]
+    pub send_dimensions: Option<bool>,
+    /// Request timeout (default 10 s).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// API key. Only ever read from `BAMBOO_EMBEDDING_API_KEY`, never from a file.
+    #[serde(skip)]
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for EmbeddingConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddingConfig")
+            .field("url", &self.url)
+            .field("model", &self.model)
+            .field("send_dimensions", &self.send_dimensions)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// A resolved `[embedding]` section.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EmbeddingEndpoint {
+    /// Full URL of the embeddings call (`…/embeddings`).
+    pub url: String,
+    pub model: String,
+    pub send_dimensions: bool,
+    pub timeout_ms: u64,
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for EmbeddingEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddingEndpoint")
+            .field("url", &self.url)
+            .field("model", &self.model)
+            .field("send_dimensions", &self.send_dimensions)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// Default embedding request timeout.
+pub const DEFAULT_EMBEDDING_TIMEOUT_MS: u64 = 10_000;
+
+impl EmbeddingConfig {
+    pub fn enabled(&self) -> bool {
+        !self.url.trim().is_empty()
+    }
+
+    /// Expand presets and check the section. `Ok(None)` when off.
+    pub fn resolve(&self) -> Result<Option<EmbeddingEndpoint>> {
+        let url = self.url.trim();
+        if url.is_empty() {
+            return Ok(None);
+        }
+        let (base, model, dims) = match url.to_ascii_lowercase().as_str() {
+            "openai" => ("https://api.openai.com/v1", "text-embedding-3-small", true),
+            "ollama" => ("http://127.0.0.1:11434/v1", "nomic-embed-text", false),
+            _ => (url, "", false),
+        };
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            return Err(BambooError::Config(format!(
+                "embedding.url must be `openai`, `ollama` or an http(s):// URL, got `{url}`"
+            )));
+        }
+        let model = match self.model.trim() {
+            "" if model.is_empty() => return Err(BambooError::Config(
+                "embedding.model is required with a custom embedding.url (BAMBOO_EMBEDDING_MODEL)"
+                    .into(),
+            )),
+            "" => model.to_string(),
+            m => m.to_string(),
+        };
+        let base = base.trim_end_matches('/');
+        let url = if base.ends_with("/embeddings") {
+            base.to_string()
+        } else {
+            format!("{base}/embeddings")
+        };
+        Ok(Some(EmbeddingEndpoint {
+            url,
+            model,
+            send_dimensions: self.send_dimensions.unwrap_or(dims),
+            timeout_ms: self
+                .timeout_ms
+                .filter(|t| *t > 0)
+                .unwrap_or(DEFAULT_EMBEDDING_TIMEOUT_MS),
+            api_key: self.api_key.clone().filter(|k| !k.is_empty()),
+        }))
+    }
 }
 
 impl BambooConfig {
@@ -92,6 +206,22 @@ impl BambooConfig {
                 .filter(|p| !p.is_empty())
                 .collect();
         }
+        if let Some(v) = take("BAMBOO_EMBEDDING_URL") {
+            self.embedding.url = v;
+        }
+        if let Some(v) = take("BAMBOO_EMBEDDING_MODEL") {
+            self.embedding.model = v;
+        }
+        if let Some(v) = take("BAMBOO_EMBEDDING_API_KEY") {
+            self.embedding.api_key = Some(v);
+        }
+        if let Some(v) = take("BAMBOO_VECTOR_DIMS") {
+            self.engine.default_vec_dims = v.parse().map_err(|_| {
+                BambooError::Config(format!(
+                    "BAMBOO_VECTOR_DIMS must be a whole number, got `{v}`"
+                ))
+            })?;
+        }
         if let Some(v) = take("BAMBOO_REQUIRE_TOKEN") {
             self.gateway.allow_anonymous = !parse_bool("BAMBOO_REQUIRE_TOKEN", &v)?;
         }
@@ -162,6 +292,7 @@ impl BambooConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.embedding.resolve()?;
         if self.engine.partitions.is_empty() {
             return Err(BambooError::Config(
                 "engine.partitions must not be empty".into(),
@@ -231,7 +362,7 @@ impl BambooConfig {
 pub const DEFAULT_CACHE_GB: u64 = 10;
 
 /// Environment variables understood by [`BambooConfig::apply_env`].
-pub const ENV_VARS: [(&str, &str); 10] = [
+pub const ENV_VARS: [(&str, &str); 14] = [
     ("BAMBOO_CONFIG", "path of the TOML config file (optional)"),
     (
         "BAMBOO_STORAGE_URL",
@@ -259,6 +390,19 @@ pub const ENV_VARS: [(&str, &str); 10] = [
         "local disk cache folder (enables a 10 GB cache)",
     ),
     ("BAMBOO_CACHE_GB", "disk cache size in GB"),
+    (
+        "BAMBOO_EMBEDDING_URL",
+        "embeddings endpoint: openai, ollama, or an OpenAI-compatible base URL",
+    ),
+    ("BAMBOO_EMBEDDING_MODEL", "embedding model name"),
+    (
+        "BAMBOO_EMBEDDING_API_KEY",
+        "API key for the embeddings endpoint (never stored in files)",
+    ),
+    (
+        "BAMBOO_VECTOR_DIMS",
+        "vector dimensions (engine.default_vec_dims, default 768)",
+    ),
     (
         "BAMBOO_REQUIRE_TOKEN",
         "true turns anonymous access off: every request needs a bearer token",
@@ -837,6 +981,56 @@ grpc_listen       = "127.0.0.1:9090"
         assert!(c.gateway.allow_anonymous);
         assert!(c
             .apply_env(&env(&[("BAMBOO_REQUIRE_TOKEN", "maybe")]))
+            .is_err());
+    }
+
+    #[test]
+    fn embedding_presets_and_environment() {
+        let mut c = BambooConfig::unconfigured();
+        assert!(c.embedding.resolve().unwrap().is_none());
+        let applied = c
+            .apply_env(&env(&[
+                ("BAMBOO_EMBEDDING_URL", "openai"),
+                ("BAMBOO_EMBEDDING_API_KEY", "sk-test"),
+                ("BAMBOO_VECTOR_DIMS", "512"),
+            ]))
+            .unwrap();
+        assert_eq!(applied.len(), 3);
+        let e = c.embedding.resolve().unwrap().unwrap();
+        assert_eq!(e.url, "https://api.openai.com/v1/embeddings");
+        assert_eq!(e.model, "text-embedding-3-small");
+        assert!(e.send_dimensions);
+        assert_eq!(e.timeout_ms, DEFAULT_EMBEDDING_TIMEOUT_MS);
+        assert_eq!(e.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(c.engine.default_vec_dims, 512);
+        assert!(
+            !format!("{c:?}{e:?}").contains("sk-test"),
+            "key is redacted"
+        );
+
+        let mut o = parse("[embedding]\nurl = 'Ollama'\nmodel = 'mxbai-embed-large'\n").unwrap();
+        let e = o.embedding.resolve().unwrap().unwrap();
+        assert_eq!(
+            (e.url.as_str(), e.model.as_str(), e.send_dimensions),
+            (
+                "http://127.0.0.1:11434/v1/embeddings",
+                "mxbai-embed-large",
+                false
+            )
+        );
+        o.embedding.url = "http://gpu:8000/v1/embeddings/".into();
+        o.embedding.timeout_ms = Some(500);
+        let e = o.embedding.resolve().unwrap().unwrap();
+        assert_eq!(
+            (e.url.as_str(), e.timeout_ms),
+            ("http://gpu:8000/v1/embeddings", 500)
+        );
+
+        assert!(config_err("[embedding]\nurl = 'http://x/v1'\n").contains("embedding.model"));
+        assert!(config_err("[embedding]\nurl = 'ftp://x'\nmodel = 'm'\n").contains("http(s)"));
+        assert!(config_err("[embedding]\napi_key = 'sk'\n").contains("unknown field"));
+        assert!(BambooConfig::unconfigured()
+            .apply_env(&env(&[("BAMBOO_VECTOR_DIMS", "big")]))
             .is_err());
     }
 

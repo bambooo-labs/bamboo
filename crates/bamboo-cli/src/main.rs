@@ -256,8 +256,33 @@ fn identity(endpoint: String) -> WriterIdentity {
     }
 }
 
+type DynEmbedder = Arc<dyn bamboo_engine::embed::Embedder>;
+
+/// The `[embedding]` client, if configured.
+fn embedder(cfg: &BambooConfig) -> Result<Option<DynEmbedder>> {
+    let e = bamboo_engine::embed::HttpEmbedder::from_config(
+        &cfg.embedding,
+        cfg.engine.default_vec_dims,
+    )?;
+    Ok(e.map(|e| {
+        tracing::info!(
+            "embeddings: {}",
+            bamboo_engine::embed::Embedder::describe(&e)
+        );
+        Arc::new(e) as DynEmbedder
+    }))
+}
+
+fn with_embedder(mut engine: Engine, e: &Option<DynEmbedder>) -> Engine {
+    if let Some(e) = e {
+        engine.set_embedder(e.clone());
+    }
+    engine
+}
+
 async fn run_front_ends(
     cfg: &BambooConfig,
+    embedder: Option<DynEmbedder>,
     store: Arc<dyn bamboo_storage::object_store::ObjectStore>,
     svc: Arc<dyn bamboo_gateway::QueryService>,
     role: &str,
@@ -272,8 +297,9 @@ async fn run_front_ends(
         svc: svc.clone(),
         auth: auth.clone(),
         metrics: metrics.clone(),
+        embedder: embedder.clone(),
     };
-    let grpc = GrpcService::new(svc, GrpcAuth::Users(auth), metrics);
+    let grpc = GrpcService::new(svc, GrpcAuth::Users(auth), metrics).with_embedder(embedder);
     let http_task = tokio::spawn(serve_http(http_l, state, on_shutdown(rx.clone())));
     let grpc_task = tokio::spawn(serve_grpc(grpc_l, grpc, on_shutdown(rx.clone())));
     // Machine-readable readiness line (used by tests and supervisors).
@@ -294,10 +320,11 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Serve { src, listen } => {
             let cfg = load(&src, &listen)?;
             cfg.check_exposure(Exposure::Gateway)?;
+            let emb = embedder(&cfg)?;
             let backend = storage(&cfg).await?;
             let cache = cache(&cfg).await?;
             let parts = cfg.engine.partitions.clone();
-            let engine = Arc::new(
+            let engine = Arc::new(with_embedder(
                 Engine::open_writers(
                     backend.store.clone(),
                     &cfg,
@@ -306,7 +333,8 @@ async fn run(cli: Cli) -> Result<()> {
                     &parts,
                 )
                 .await?,
-            );
+                &emb,
+            ));
             let router = Router::new(
                 Some(engine.clone()),
                 Some(backend.store.clone()),
@@ -317,6 +345,7 @@ async fn run(cli: Cli) -> Result<()> {
             let rx = shutdown_channel();
             let res = run_front_ends(
                 &cfg,
+                emb,
                 backend.store.clone(),
                 Arc::new(router),
                 "serve",
@@ -341,6 +370,7 @@ async fn run(cli: Cli) -> Result<()> {
             );
             run_front_ends(
                 &cfg,
+                embedder(&cfg)?,
                 backend.store.clone(),
                 Arc::new(router),
                 "gateway",
@@ -356,6 +386,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let cfg = load(&src, &Listen::default())?;
             cfg.check_exposure(Exposure::EngineRole { listen: &listen })?;
+            let emb = embedder(&cfg)?;
             let parts = partitions_or_all(&cfg, &partition)?;
             let backend = storage(&cfg).await?;
             let cache = cache(&cfg).await?;
@@ -366,7 +397,7 @@ async fn run(cli: Cli) -> Result<()> {
                 cfg.gateway.advertise_endpoint.clone()
             };
             bamboo_storage::lease::ensure_catalog(&backend.store, &cfg.engine.partitions).await?;
-            let engine = Arc::new(
+            let engine = Arc::new(with_embedder(
                 Engine::open_writers(
                     backend.store.clone(),
                     &cfg,
@@ -375,7 +406,8 @@ async fn run(cli: Cli) -> Result<()> {
                     &parts,
                 )
                 .await?,
-            );
+                &emb,
+            ));
             serve_engine(&cfg, engine.clone(), "writer", listener, started).await?;
             engine.close().await?;
             cache.cache.close().await.ok();
@@ -388,11 +420,12 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let cfg = load(&src, &Listen::default())?;
             cfg.check_exposure(Exposure::EngineRole { listen: &listen })?;
+            let emb = embedder(&cfg)?;
             let parts = partitions_or_all(&cfg, &partition)?;
             let backend = storage(&cfg).await?;
             let cache = cache(&cfg).await?;
             let (listener, _) = bind(&listen).await?;
-            let engine = Arc::new(
+            let engine = Arc::new(with_embedder(
                 Engine::open_readers(
                     backend.store.clone(),
                     &cfg,
@@ -401,7 +434,8 @@ async fn run(cli: Cli) -> Result<()> {
                     Duration::from_secs(60),
                 )
                 .await?,
-            );
+                &emb,
+            ));
             serve_engine(&cfg, engine.clone(), "reader", listener, started).await?;
             engine.close().await?;
             cache.cache.close().await.ok();

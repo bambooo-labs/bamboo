@@ -180,6 +180,28 @@ pub async fn doctor(src: &Source, listen: &Listen) -> (String, bool) {
             }
         }
     }
+    match bamboo_engine::embed::HttpEmbedder::from_config(
+        &cfg.embedding,
+        cfg.engine.default_vec_dims,
+    ) {
+        Ok(None) => line(
+            Status::Ok,
+            "embeddings",
+            "off: recall uses keywords and the graph (set BAMBOO_EMBEDDING_URL=ollama or openai)",
+        ),
+        Ok(Some(e)) => {
+            use bamboo_engine::embed::Embedder;
+            match bamboo_engine::embed::embed_one(&e, "bamboo doctor").await {
+                Ok(_) => line(Status::Ok, "embeddings", &e.describe()),
+                Err(err) => line(
+                    Status::Fail,
+                    "embeddings",
+                    &format!("{}: {err}", e.describe()),
+                ),
+            }
+        }
+        Err(err) => line(Status::Fail, "embeddings", &err.to_string()),
+    }
     for (what, addr) in [
         ("HTTP", &cfg.gateway.http_listen),
         ("gRPC", &cfg.gateway.grpc_listen),
@@ -339,5 +361,9 @@ mod tests {
         let (report, ok) = doctor(&src, &locked).await;
         assert!(ok, "{report}");
         assert!(report.contains("bearer token required"), "{report}");
+        assert!(
+            report.contains("[ OK ] embeddings") && report.contains("off"),
+            "{report}"
+        );
     }
 }

@@ -78,6 +78,7 @@ CALL memory.invalidate($old_id, $new_id, '2026-11-19T14:30:00Z') YIELD edge RETU
 |---|---|
 | `POST /v1/cypher` | Runs one statement. Body fields: `query`, `params`, `partition` / `partitions` (`["*"]` = every partition you may access), `idempotency_key` (or an `Idempotency-Key` header), `temporal` (`"all"`, `"current"` or an RFC 3339 time), `as_of`, `min_seq`. |
 | `POST /v1/recall` | Prompt-ready recall (see [Recall for prompts](#recall-for-prompts)). Body fields: `query`, `vector`, `partition` / `partitions`, `k`, `token_budget`, `hops`, `as_of`, `min_seq`, `format` (`"json"` or `"text"`). |
+| `POST /v1/remember` | Text-only write (see [Text-only memory and embeddings](#text-only-memory-and-embeddings)). Body fields: `text`, `about`, `source`, `visibility`, `confidence`, `valid_from`, `supersedes`, `partition`, `idempotency_key` (or the header). |
 | `GET /v1/health` | Status, role and partitions. |
 | `GET /v1/metrics` | Prometheus text format. |
 
@@ -104,6 +105,42 @@ Send `Authorization: Bearer <token>` with each request. A token maps to a princi
 * `format: "text"` returns the block alone as `text/plain`. `tokens` estimates the whole block at `⌈bytes / 4⌉`.
 * Without `vector`, recall uses keyword and graph search only.
 
+### Text-only memory and embeddings
+
+`POST /v1/remember` (gRPC `Remember`) stores a memory from text alone:
+
+```json
+{"text": "Arun increased checkout-api timeout to 30 seconds", "about": ["checkout-api", "Arun"],
+ "source": "jira://OPS-482", "visibility": "company", "confidence": 0.9,
+ "valid_from": "2026-11-19T14:30:00Z", "supersedes": "<id of the memory this replaces>",
+ "idempotency_key": "ops-482"}
+```
+
+It returns `{id, partition, seq, deduplicated, embedded}` and writes one statement (one atomic batch):
+
+* a `:Fact` with the text (at most 32 KiB), visibility, confidence, `valid_from` and, when embeddings are on, its vector;
+* `(fact)-[:ABOUT]->(:Entity {name})` for each `about` name (at most 16; existing entities are reused by name);
+* `(fact)-[:FROM]->(:Episode {source_uri})` for `source`;
+* with `supersedes`, `memory.invalidate(old, new)`: the old memory gets `valid_to` and `(new)-[:SUPERSEDES]->(old)`, so current recall drops it and `as_of` recall still finds it.
+
+New entities and episodes get the memory's visibility. Retries with the same `idempotency_key` return the first result with `deduplicated: true`.
+
+**Embeddings.** Set `[embedding]` (or the environment variables below) and the server turns text into vectors itself:
+
+| Setting | Meaning |
+|---|---|
+| `url` / `BAMBOO_EMBEDDING_URL` | `openai` (`https://api.openai.com/v1`, model `text-embedding-3-small`), `ollama` (`http://127.0.0.1:11434/v1`, model `nomic-embed-text`), or the base URL of any OpenAI-compatible `/embeddings` API (LM Studio, vLLM, llama.cpp). Empty = off. |
+| `model` / `BAMBOO_EMBEDDING_MODEL` | Required for a custom URL. |
+| `BAMBOO_EMBEDDING_API_KEY` | Sent as `Authorization: Bearer`. Read only from the environment, never from the config file, and never logged. |
+| `send_dimensions` | Ask the model for `engine.default_vec_dims` dimensions (on for `openai`, whose models can shorten vectors). |
+| `timeout_ms` | Per request, default 10,000. |
+| `BAMBOO_VECTOR_DIMS` | `engine.default_vec_dims` (default 768). Must match the model and cannot change once vectors are stored. |
+
+* `/v1/remember` embeds the text at the gateway before writing, so the vector commits with the fact. If the embedding call fails, the memory is still stored without a vector (`embedded: false`).
+* `memory.recall` called without a query vector (from `/v1/recall`, `/v1/cypher` or gRPC) embeds the query text on the engine (`serve`, `reader` or `writer`). If that fails, recall falls back to keyword and graph search and logs a warning.
+* A model that returns the wrong number of dimensions is a configuration error that names the dimensions to set. `bamboo doctor` sends one test request and reports the model, URL and dimensions.
+* Requests go in batches of 64 texts. With embeddings off, everything works on keywords and the graph.
+
 ### Access tokens
 
 ```bash
@@ -120,7 +157,7 @@ bamboo token revoke claude-desktop                     # by name or id
 
 Successful responses look like `{columns, rows, partitions: [{partition, seq}], stats, deduplicated, writes}`. Errors look like `{error: {code, message, retryable}}` and use a matching HTTP status. For example, `SYNTAX` returns 400, `FORBIDDEN` 403, `OUTCOME_UNKNOWN` 503 and `TIMEOUT` 504. Pass the `seq` you received as `min_seq` on a later read to make sure that read sees your write.
 
-The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Recall` and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
+The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Recall`, `Remember` and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
 
 ## openCypher support
 
@@ -192,6 +229,7 @@ bamboo gateway   --config config/cloudflare-r2.toml
 | `[storage]` | `url` (a connection string, see below), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http`. Optional. |
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
 | `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]` |
+| `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
 | `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token` |
 
 See [`config/local-dev.toml`](../config/local-dev.toml) and [`config/cloudflare-r2.toml`](../config/cloudflare-r2.toml).
@@ -223,6 +261,9 @@ Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-t
 | `BAMBOO_ADVERTISE_ENDPOINT` | `gateway.advertise_endpoint` |
 | `BAMBOO_PARTITIONS` | `engine.partitions` (comma-separated) |
 | `BAMBOO_REQUIRE_TOKEN` | `true` sets `gateway.allow_anonymous = false` |
+| `BAMBOO_EMBEDDING_URL`, `BAMBOO_EMBEDDING_MODEL` | `embedding.url`, `embedding.model` |
+| `BAMBOO_EMBEDDING_API_KEY` | The embeddings API key (environment only) |
+| `BAMBOO_VECTOR_DIMS` | `engine.default_vec_dims` |
 | `BAMBOO_CACHE_DIR`, `BAMBOO_CACHE_GB` | `cache.foyer.nvme_path`, `nvme_capacity_gb` (a directory alone enables a 10 GB disk cache) |
 | `BAMBOO_DATA_DIR` | The default data folder (see below) |
 
@@ -342,10 +383,10 @@ Line coverage is **90.7%** (measured with [`cargo-llvm-cov`](https://github.com/
 | `bamboo-core` | 96.2% |
 | `bamboo-index` | 97.6% |
 | `bamboo-storage` | 90.5% |
-| `bamboo-cypher` | 92.4% |
+| `bamboo-cypher` | 92.3% |
 | `bamboo-engine` | 88.6% |
-| `bamboo-gateway` | 95.0% |
-| `bamboo-cli` | 67.3% |
+| `bamboo-gateway` | 95.5% |
+| `bamboo-cli` | 65.0% |
 | `bamboo-bench` | 95.0% |
 | **Total** | **90.7%** |
 
@@ -367,6 +408,7 @@ Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion conne
 
 ### Known limitations
 
+* The vector branch ranks every stored vector, with no similarity floor, so a weakly related memory can still fill a slot when few memories match. Use `k` and `token_budget` to keep the block short.
 * mTLS client principals (bearer tokens only today).
 * Vector recall is an exact SIMD scan of `VEC/` (no `VI/` clustering); scans are materialised per call and bounded by `max_scanned_keys`.
 * Fulltext indexing covers the `text` property; vector indexing covers `embedding`, with the dimension fixed per deployment by `default_vec_dims`.

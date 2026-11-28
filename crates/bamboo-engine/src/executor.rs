@@ -45,6 +45,8 @@ pub struct ExecEnv {
     pub limits: QueryLimits,
     pub dims: usize,
     pub now: Micros,
+    /// Embeds `memory.recall` query text when no vector is passed.
+    pub embedder: Option<std::sync::Arc<dyn crate::embed::Embedder>>,
 }
 
 /// Executor output.
@@ -1404,7 +1406,19 @@ impl<'a> Executor<'a> {
                 )))
             }
         };
-        let qv = Self::arg_vec(a.get(1))?;
+        let mut qv = Self::arg_vec(a.get(1))?;
+        if let (None, Some(e)) = (&qv, &self.env.embedder) {
+            if !text.trim().is_empty() {
+                // Recall still works on keywords and the graph if the
+                // embedding service is down.
+                match crate::embed::embed_one(e.as_ref(), &text).await {
+                    Ok(v) => qv = Some(v),
+                    Err(err) => {
+                        tracing::warn!("recall without vectors: embedding the query failed: {err}")
+                    }
+                }
+            }
+        }
         let mut opts = self.arg_opts(a.get(2))?;
         if opts.as_of.is_none() {
             if let TemporalFilter::AsOf(t) = guard.temporal {

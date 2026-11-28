@@ -13,6 +13,8 @@ service Bamboo {
   rpc Health(HealthRequest) returns (HealthResponse);
   // Prompt-ready recall: one cited <memory> block plus the facts behind it.
   rpc Recall(RecallRequest) returns (RecallResponse);
+  // Text-only write: the server embeds the text and links entities/source.
+  rpc Remember(RememberRequest) returns (RememberResponse);
 }
 
 message CypherRequest {
@@ -103,6 +105,34 @@ message RecallResponse {
   // Estimated tokens of `context`.
   uint32 tokens = 3;
   repeated PartitionSeq partitions = 4;
+}
+
+message RememberRequest {
+  string text = 1;
+  // Entity names the memory is about.
+  repeated string about = 2;
+  // Where it came from, e.g. "jira://OPS-482".
+  string source = 3;
+  // "private" (default), "team:<id>" or "company".
+  string visibility = 4;
+  optional double confidence = 5;
+  // RFC 3339; when the fact became true (default now).
+  string valid_from = 6;
+  // Id of a memory this one replaces.
+  string supersedes = 7;
+  string partition = 8;
+  string idempotency_key = 9;
+  // Set only by a Gateway forwarding to an engine role.
+  Principal principal = 10;
+}
+
+message RememberResponse {
+  string id = 1;
+  string partition = 2;
+  uint64 seq = 3;
+  bool deduplicated = 4;
+  // Whether a vector was stored.
+  bool embedded = 5;
 }
 
 message HealthRequest {}

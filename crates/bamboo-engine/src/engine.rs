@@ -64,6 +64,7 @@ pub struct PartitionHandle {
 pub struct Engine {
     cfg: EngineConfig,
     partitions: BTreeMap<String, PartitionHandle>,
+    embedder: Option<Arc<dyn crate::embed::Embedder>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -92,7 +93,17 @@ impl Engine {
         Engine {
             cfg,
             partitions: BTreeMap::new(),
+            embedder: None,
         }
+    }
+
+    /// Embed `memory.recall` query text when no query vector is given.
+    pub fn set_embedder(&mut self, e: Arc<dyn crate::embed::Embedder>) {
+        self.embedder = Some(e);
+    }
+
+    pub fn embedder(&self) -> Option<&Arc<dyn crate::embed::Embedder>> {
+        self.embedder.as_ref()
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -232,6 +243,7 @@ impl Engine {
             limits: self.cfg.limits.clone(),
             dims: self.cfg.default_vec_dims,
             now: now_micros(),
+            embedder: self.embedder.clone(),
         };
         let timeout = Duration::from_millis(self.cfg.limits.timeout_ms.max(1));
         if let Statement::Admin(cmd) = &stmt {

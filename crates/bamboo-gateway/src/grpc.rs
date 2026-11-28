@@ -35,11 +35,23 @@ pub struct GrpcService {
     svc: Arc<dyn QueryService>,
     auth: GrpcAuth,
     metrics: Arc<Metrics>,
+    embedder: Option<Arc<dyn bamboo_engine::embed::Embedder>>,
 }
 
 impl GrpcService {
     pub fn new(svc: Arc<dyn QueryService>, auth: GrpcAuth, metrics: Arc<Metrics>) -> Self {
-        GrpcService { svc, auth, metrics }
+        GrpcService {
+            svc,
+            auth,
+            metrics,
+            embedder: None,
+        }
+    }
+
+    /// Embed `Remember` text with `e`.
+    pub fn with_embedder(mut self, e: Option<Arc<dyn bamboo_engine::embed::Embedder>>) -> Self {
+        self.embedder = e;
+        self
     }
 
     pub fn into_server(self) -> pb::bamboo_server::BambooServer<GrpcService> {
@@ -272,6 +284,50 @@ impl Bamboo for GrpcService {
         );
         let r = result.map_err(|e| error_to_status(&e))?;
         Ok(Response::new(recall_response(r)))
+    }
+
+    async fn remember(
+        &self,
+        request: Request<pb::RememberRequest>,
+    ) -> std::result::Result<Response<pb::RememberResponse>, Status> {
+        let start = Instant::now();
+        let auth = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let req = request.into_inner();
+        let result = async {
+            let caller = self.caller(auth.as_deref(), req.principal.clone()).await?;
+            let some = |s: String| (!s.is_empty()).then_some(s);
+            let call = crate::remember::RememberCall {
+                text: req.text,
+                about: req.about,
+                source: some(req.source),
+                visibility: some(req.visibility),
+                confidence: req.confidence,
+                valid_from: some(req.valid_from),
+                supersedes: some(req.supersedes),
+                partition: some(req.partition),
+                idempotency_key: some(req.idempotency_key),
+            };
+            crate::remember::remember(self.svc.as_ref(), &caller, self.embedder.as_deref(), call)
+                .await
+        }
+        .await;
+        self.metrics.record(
+            true,
+            start.elapsed(),
+            result.as_ref().err().map(|e| e.code()),
+        );
+        let r = result.map_err(|e| error_to_status(&e))?;
+        Ok(Response::new(pb::RememberResponse {
+            id: r.id,
+            partition: r.partition,
+            seq: r.seq,
+            deduplicated: r.deduplicated,
+            embedded: r.embedded,
+        }))
     }
 
     async fn health(
