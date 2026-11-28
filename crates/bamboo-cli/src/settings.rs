@@ -37,6 +37,16 @@ pub struct Listen {
     /// BAMBOO_REQUIRE_TOKEN=true.
     #[arg(long)]
     pub require_token: bool,
+    /// PEM certificate chain: serve HTTPS. Also BAMBOO_TLS_CERT.
+    #[arg(long, value_name = "PATH", requires = "tls_key")]
+    pub tls_cert: Option<PathBuf>,
+    /// PEM private key for HTTPS. Also BAMBOO_TLS_KEY.
+    #[arg(long, value_name = "PATH", requires = "tls_cert")]
+    pub tls_key: Option<PathBuf>,
+    /// Public base URL (for sign-in links), e.g. https://memory.example.com.
+    /// Also BAMBOO_PUBLIC_URL.
+    #[arg(long, value_name = "URL")]
+    pub public_url: Option<String>,
 }
 
 /// A loaded configuration and where its parts came from.
@@ -88,6 +98,13 @@ pub fn load_with(
     }
     if listen.require_token {
         cfg.gateway.allow_anonymous = false;
+    }
+    if let (Some(c), Some(k)) = (&listen.tls_cert, &listen.tls_key) {
+        cfg.gateway.tls_cert = c.display().to_string();
+        cfg.gateway.tls_key = k.display().to_string();
+    }
+    if let Some(u) = &listen.public_url {
+        cfg.gateway.public_url = u.clone();
     }
     let mut data_dir = None;
     if cfg.storage.url.trim().is_empty() {
@@ -232,6 +249,44 @@ pub async fn doctor(src: &Source, listen: &Listen) -> (String, bool) {
         ),
         Err(e) => line(Status::Fail, "access", &e.to_string()),
     }
+    let g = &cfg.gateway;
+    let exposed = !bamboo_core::config::is_loopback(&g.http_listen);
+    if g.tls() {
+        match bamboo_gateway::tls::load(&g.tls_cert, &g.tls_key) {
+            Ok(_) => line(Status::Ok, "HTTPS", &format!("certificate {}", g.tls_cert)),
+            Err(e) => line(Status::Fail, "HTTPS", &e.to_string()),
+        }
+    } else if exposed {
+        line(
+            Status::Warn,
+            "HTTPS",
+            &format!(
+                "plain HTTP on {}: tokens travel unencrypted. Use --tls-cert/--tls-key, or a TLS proxy in front",
+                g.http_listen
+            ),
+        );
+    }
+    if !g.allow_anonymous {
+        let base = if g.public_url.is_empty() {
+            "this server's address".to_string()
+        } else {
+            g.public_url.clone()
+        };
+        line(
+            Status::Ok,
+            "sign-in",
+            &format!(
+                "OAuth for remote MCP clients at {base}/.well-known/oauth-authorization-server"
+            ),
+        );
+        if g.public_url.is_empty() && exposed {
+            line(
+                Status::Warn,
+                "sign-in",
+                "set --public-url (BAMBOO_PUBLIC_URL) so sign-in links use your public address",
+            );
+        }
+    }
     (out, healthy)
 }
 
@@ -258,6 +313,7 @@ mod tests {
             http: Some("127.0.0.1:1".into()),
             grpc: None,
             require_token: false,
+            ..Listen::default()
         };
         let e = env(&[
             ("BAMBOO_STORAGE_URL", "s3://env-bucket"),
@@ -338,6 +394,7 @@ mod tests {
             http: Some("127.0.0.1:0".into()),
             grpc: Some("127.0.0.1:0".into()),
             require_token: false,
+            ..Listen::default()
         };
         let (report, ok) = doctor(&src, &listen).await;
         assert!(ok, "{report}");
@@ -350,6 +407,7 @@ mod tests {
             http: Some("0.0.0.0:0".into()),
             grpc: Some("127.0.0.1:0".into()),
             require_token: false,
+            ..Listen::default()
         };
         let (report, ok) = doctor(&src, &exposed).await;
         assert!(!ok);
@@ -363,6 +421,10 @@ mod tests {
         assert!(report.contains("bearer token required"), "{report}");
         assert!(
             report.contains("[ OK ] embeddings") && report.contains("off"),
+            "{report}"
+        );
+        assert!(
+            report.contains("[WARN] HTTPS") && report.contains("[WARN] sign-in"),
             "{report}"
         );
     }

@@ -54,6 +54,10 @@ protox = "0.7"
 tokio-stream = { version = "0.1", features = ["net"] }
 percent-encoding = "2.3"
 ring = "0.17"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio", "http1", "http2"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 clap = { version = "4.5", features = ["derive", "env"] }

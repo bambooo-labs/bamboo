@@ -27,5 +27,7 @@ uuid.workspace = true
 reqwest.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+reqwest.workspace = true
 axum.workspace = true
 tempfile.workspace = true

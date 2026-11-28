@@ -38,6 +38,8 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     /// Embeds `/v1/remember` text (`[embedding]`); `None` = keyword-only.
     pub embedder: Option<Arc<dyn bamboo_engine::embed::Embedder>>,
+    /// OAuth sign-in for remote MCP clients (when anonymous access is off).
+    pub oauth: Option<Arc<crate::oauth::OAuth>>,
 }
 
 /// JSON request body of `POST /v1/cypher`.
@@ -328,9 +330,13 @@ async fn remember(
     }
 }
 
-/// `WWW-Authenticate` value for MCP clients that must sign in.
-pub fn www_authenticate(_st: &AppState) -> String {
-    "Bearer realm=\"bamboo\"".to_string()
+/// `WWW-Authenticate` value for MCP clients that must sign in: points to
+/// the OAuth metadata when sign-in is enabled.
+pub fn www_authenticate(st: &AppState, headers: &HeaderMap) -> String {
+    match &st.oauth {
+        Some(o) => o.challenge(headers),
+        None => "Bearer realm=\"bamboo\"".to_string(),
+    }
 }
 
 async fn mcp(State(st): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -341,7 +347,7 @@ async fn mcp(State(st): State<AppState>, headers: HeaderMap, body: axum::body::B
         Ok(c) => c,
         Err(e @ BambooError::Unauthenticated(_)) => {
             let mut r = error_response(&e);
-            if let Ok(v) = www_authenticate(&st).parse() {
+            if let Ok(v) = www_authenticate(&st, &headers).parse() {
                 r.headers_mut()
                     .insert(axum::http::header::WWW_AUTHENTICATE, v);
             }
@@ -385,7 +391,11 @@ async fn check_origin(
         .headers()
         .get(axum::http::header::ORIGIN)
         .map(|v| v.to_str().unwrap_or("null"));
-    if !st.auth.origin_allowed(origin) {
+    // Sign-in endpoints expose no memory (the form needs a valid token), and
+    // browsers post the sign-in form from Bamboo's own, possibly unlisted, origin.
+    let path = req.uri().path();
+    let exempt = path.starts_with("/oauth/") || path.starts_with("/.well-known/");
+    if !exempt && !st.auth.origin_allowed(origin) {
         return error_response(&BambooError::Forbidden(format!(
             "origin `{}` is not allowed; add it to gateway.allowed_origins",
             origin.unwrap_or_default()
@@ -416,6 +426,24 @@ pub fn app(state: AppState) -> axum::Router {
         .route("/v1/recall", post(recall))
         .route("/v1/remember", post(remember))
         .route("/mcp", post(mcp).get(mcp_get).delete(mcp_get))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(crate::oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(crate::oauth::protected_resource_mcp),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(crate::oauth::authorization_server),
+        )
+        .route("/oauth/register", post(crate::oauth::register))
+        .route(
+            "/oauth/authorize",
+            get(crate::oauth::authorize_get).post(crate::oauth::authorize_post),
+        )
+        .route("/oauth/token", post(crate::oauth::token))
         .route("/v1/health", get(health))
         .route("/v1/metrics", get(metrics))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))

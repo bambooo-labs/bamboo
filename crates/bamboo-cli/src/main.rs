@@ -301,7 +301,23 @@ async fn run_front_ends(
     started: Instant,
     rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let auth = Arc::new(Authenticator::from_config(&cfg.gateway).with_issued_tokens(store));
+    let auth = Arc::new(Authenticator::from_config(&cfg.gateway).with_issued_tokens(store.clone()));
+    // Sign-in for remote MCP clients only matters when tokens are required.
+    let oauth = (!cfg.gateway.allow_anonymous).then(|| {
+        Arc::new(bamboo_gateway::oauth::OAuth::new(
+            store,
+            &cfg.gateway.public_url,
+            cfg.gateway.tls(),
+        ))
+    });
+    let tls = if cfg.gateway.tls() {
+        Some(bamboo_gateway::tls::load(
+            &cfg.gateway.tls_cert,
+            &cfg.gateway.tls_key,
+        )?)
+    } else {
+        None
+    };
     let metrics = Arc::new(Metrics::default());
     let (http_l, http_addr) = bind(&cfg.gateway.http_listen).await?;
     let (grpc_l, grpc_addr) = bind(&cfg.gateway.grpc_listen).await?;
@@ -310,13 +326,23 @@ async fn run_front_ends(
         auth: auth.clone(),
         metrics: metrics.clone(),
         embedder: embedder.clone(),
+        oauth,
     };
     let grpc = GrpcService::new(svc, GrpcAuth::Users(auth), metrics).with_embedder(embedder);
-    let http_task = tokio::spawn(serve_http(http_l, state, on_shutdown(rx.clone())));
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let http_task = match tls {
+        Some(t) => tokio::spawn(bamboo_gateway::tls::serve_https(
+            http_l,
+            state,
+            t,
+            on_shutdown(rx.clone()),
+        )),
+        None => tokio::spawn(serve_http(http_l, state, on_shutdown(rx.clone()))),
+    };
     let grpc_task = tokio::spawn(serve_grpc(grpc_l, grpc, on_shutdown(rx.clone())));
     // Machine-readable readiness line (used by tests and supervisors).
     println!(
-        "READY role={role} http={http_addr} grpc={grpc_addr} startup_ms={}",
+        "READY role={role} http={http_addr} grpc={grpc_addr} scheme={scheme} startup_ms={}",
         started.elapsed().as_millis()
     );
     tracing::info!(%http_addr, %grpc_addr, "{role} ready");

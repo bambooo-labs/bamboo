@@ -206,6 +206,12 @@ impl BambooConfig {
                 .filter(|p| !p.is_empty())
                 .collect();
         }
+        if let Some(v) = take("BAMBOO_TLS_CERT") {
+            self.gateway.tls_cert = v;
+        }
+        if let Some(v) = take("BAMBOO_TLS_KEY") {
+            self.gateway.tls_key = v;
+        }
         if let Some(v) = take("BAMBOO_PUBLIC_URL") {
             self.gateway.public_url = v;
         }
@@ -296,6 +302,19 @@ impl BambooConfig {
 
     pub fn validate(&self) -> Result<()> {
         self.embedding.resolve()?;
+        let g = &self.gateway;
+        if g.tls_cert.trim().is_empty() != g.tls_key.trim().is_empty() {
+            return Err(BambooError::Config(
+                "HTTPS needs both gateway.tls_cert and gateway.tls_key (BAMBOO_TLS_CERT, BAMBOO_TLS_KEY)"
+                    .into(),
+            ));
+        }
+        let p = g.public_url.trim();
+        if !p.is_empty() && !(p.starts_with("https://") || p.starts_with("http://")) {
+            return Err(BambooError::Config(format!(
+                "gateway.public_url must start with https:// or http://, got `{p}`"
+            )));
+        }
         if self.engine.partitions.is_empty() {
             return Err(BambooError::Config(
                 "engine.partitions must not be empty".into(),
@@ -365,7 +384,7 @@ impl BambooConfig {
 pub const DEFAULT_CACHE_GB: u64 = 10;
 
 /// Environment variables understood by [`BambooConfig::apply_env`].
-pub const ENV_VARS: [(&str, &str); 15] = [
+pub const ENV_VARS: [(&str, &str); 17] = [
     ("BAMBOO_CONFIG", "path of the TOML config file (optional)"),
     (
         "BAMBOO_STORAGE_URL",
@@ -393,6 +412,8 @@ pub const ENV_VARS: [(&str, &str); 15] = [
         "local disk cache folder (enables a 10 GB cache)",
     ),
     ("BAMBOO_CACHE_GB", "disk cache size in GB"),
+    ("BAMBOO_TLS_CERT", "PEM certificate chain: serve HTTPS"),
+    ("BAMBOO_TLS_KEY", "PEM private key for HTTPS"),
     (
         "BAMBOO_PUBLIC_URL",
         "public base URL, e.g. https://memory.example.com",
@@ -771,6 +792,19 @@ pub struct GatewayConfig {
     /// DNS-rebinding attacks on a localhost server.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// PEM certificate chain for HTTPS on `http_listen` (with `tls_key`).
+    #[serde(default)]
+    pub tls_cert: String,
+    /// PEM private key for HTTPS.
+    #[serde(default)]
+    pub tls_key: String,
+}
+
+impl GatewayConfig {
+    /// Is HTTPS configured?
+    pub fn tls(&self) -> bool {
+        !self.tls_cert.trim().is_empty()
+    }
 }
 
 fn default_http() -> String {
@@ -798,6 +832,8 @@ impl Default for GatewayConfig {
             engine_token: String::new(),
             public_url: String::new(),
             allowed_origins: Vec::new(),
+            tls_cert: String::new(),
+            tls_key: String::new(),
         }
     }
 }

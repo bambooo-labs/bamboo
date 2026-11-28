@@ -10,6 +10,8 @@
 //! * [`context`] — prompt-ready recall: one cited `<memory>` block
 //! * [`remember`] — text-only writes, embedded on the server
 //! * [`mcp`]    — Model Context Protocol tools `recall` and `remember`
+//! * [`tls`]    — built-in HTTPS
+//! * [`oauth`]  — OAuth 2.1 sign-in for remote MCP clients
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -24,9 +26,11 @@ pub mod grpc;
 pub mod http;
 pub mod mcp;
 pub mod metrics;
+pub mod oauth;
 pub mod remember;
 pub mod router;
 pub mod service;
+pub mod tls;
 
 /// Generated protobuf/gRPC types for `bamboo.v1`.
 #[allow(clippy::all, clippy::pedantic, missing_docs, unreachable_pub)]

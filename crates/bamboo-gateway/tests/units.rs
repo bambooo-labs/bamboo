@@ -525,6 +525,7 @@ fn harness(cfg: GatewayConfig) -> Harness {
         auth: Arc::new(Authenticator::from_config(&cfg)),
         metrics: metrics.clone(),
         embedder: None,
+        oauth: None,
     });
     Harness {
         mock,

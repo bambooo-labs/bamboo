@@ -159,6 +159,19 @@ Bamboo is an MCP server with two tools:
 * **Auth.** The same bearer tokens as the rest of the API; without one, `POST /mcp` returns 401 with `WWW-Authenticate: Bearer`.
 * **Browser origins.** Every endpoint refuses requests whose `Origin` is not loopback, `gateway.public_url`, or listed in `gateway.allowed_origins` (403). Clients that are not browsers send no `Origin` and are unaffected. This stops a web page from reaching a localhost Bamboo through DNS rebinding.
 
+### HTTPS and sign-in
+
+**HTTPS.** With `--tls-cert` and `--tls-key` (PEM; or `BAMBOO_TLS_CERT` / `BAMBOO_TLS_KEY`, or `gateway.tls_cert` / `tls_key`), `serve` and `gateway` serve the HTTP API over TLS (rustls, aws-lc-rs) with HTTP/2 and HTTP/1.1 by ALPN, on the same `--http` address. The certificate file holds the full chain; `bamboo doctor` loads both files and warns when a non-loopback address serves plain HTTP. gRPC stays plaintext: keep it on a private network, or put a TLS proxy in front.
+
+**Sign-in (OAuth 2.1).** When anonymous access is off (`--require-token`), remote MCP clients such as ChatGPT connectors can sign in:
+
+1. `POST /mcp` without a token returns 401 with `WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-resource/mcp"`.
+2. The client reads that metadata (RFC 9728) and `/.well-known/oauth-authorization-server` (RFC 8414), then registers at `POST /oauth/register` (RFC 7591; public clients, `token_endpoint_auth_method: none`). Redirect URIs must be `https://`, `http://` on loopback, or an app's own scheme; at most 5.
+3. The browser opens `GET /oauth/authorize` (authorization code, PKCE `S256` required). Bamboo's page names the client and where it will be sent back; the person pastes a Bamboo token and allows or denies. The page cannot be framed and sends no referrer. An unknown client or an unregistered `redirect_uri` is shown as an error and never redirected to.
+4. `POST /oauth/token` trades the code (one use, 5 minutes, bound to the client, redirect URI and PKCE verifier) for a new issued token, `oauth-<client>-<hex>`, with the signer's principal, teams, company scope and partitions, and never admin rights.
+
+`<base>` is `--public-url` (`BAMBOO_PUBLIC_URL`, `gateway.public_url`), or the request's own host. Clients and codes are stored in `_catalog/oauth/` (codes hashed), so every gateway shares them. The issued tokens do not expire; there are no refresh tokens. Revoke them like any other token. With anonymous access on, the sign-in endpoints return 404 (there is nothing to sign in to).
+
 ### Access tokens
 
 ```bash
@@ -248,7 +261,7 @@ bamboo gateway   --config config/cloudflare-r2.toml
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
 | `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]` |
 | `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
-| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins` |
+| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key` |
 
 See [`config/local-dev.toml`](../config/local-dev.toml) and [`config/cloudflare-r2.toml`](../config/cloudflare-r2.toml).
 
@@ -268,7 +281,7 @@ On startup with a bucket, `serve` and `writer` first try a conditional create, a
 
 ### Where settings come from
 
-Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-token`), then environment variables, then the config file (`--config` or `BAMBOO_CONFIG`), then defaults.
+Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-token`, `--tls-cert`, `--tls-key`, `--public-url`), then environment variables, then the config file (`--config` or `BAMBOO_CONFIG`), then defaults.
 
 | Variable | Sets |
 |---|---|
@@ -280,6 +293,7 @@ Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-t
 | `BAMBOO_PARTITIONS` | `engine.partitions` (comma-separated) |
 | `BAMBOO_REQUIRE_TOKEN` | `true` sets `gateway.allow_anonymous = false` |
 | `BAMBOO_PUBLIC_URL` | `gateway.public_url` |
+| `BAMBOO_TLS_CERT`, `BAMBOO_TLS_KEY` | `gateway.tls_cert`, `gateway.tls_key` |
 | `BAMBOO_EMBEDDING_URL`, `BAMBOO_EMBEDDING_MODEL` | `embedding.url`, `embedding.model` |
 | `BAMBOO_EMBEDDING_API_KEY` | The embeddings API key (environment only) |
 | `BAMBOO_VECTOR_DIMS` | `engine.default_vec_dims` |
@@ -321,7 +335,8 @@ The physical layout is identical on `file://` and `s3://`:
 ├── _catalog/
 │   ├── databases.json
 │   ├── leases/<partition>.json     # If-None-Match: * / If-Match: <etag>
-│   └── tokens/<id>.json            # issued tokens: SHA-256 of the secret, scopes, revoked_at
+│   ├── tokens/<id>.json            # issued tokens: SHA-256 of the secret, scopes, revoked_at
+│   └── oauth/                      # sign-in: clients/<client_id>.json, codes/<sha256>.json
 └── <partition>/                    # managed by unmodified SlateDB
 ```
 
@@ -429,6 +444,8 @@ Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion conne
 
 * The vector branch ranks every stored vector, with no similarity floor, so a weakly related memory can still fill a slot when few memories match. Use `k` and `token_budget` to keep the block short.
 * mTLS client principals (bearer tokens only today).
+* gRPC has no built-in TLS; only the HTTP API does.
+* Sign-in has no refresh tokens or token expiry, and no CORS headers, so browser-based MCP clients on other origins cannot complete it. Registration is open (as MCP clients expect); a registered client still needs a person's token to get access. Spent and expired codes stay in `_catalog/oauth/codes/`.
 * Vector recall is an exact SIMD scan of `VEC/` (no `VI/` clustering); scans are materialised per call and bounded by `max_scanned_keys`.
 * Fulltext indexing covers the `text` property; vector indexing covers `embedding`, with the dimension fixed per deployment by `default_vec_dims`.
 * Cypher subset: no `UNION`, named paths, list comprehensions or pattern predicates in `WHERE`; aggregates must be top-level projection items.

@@ -161,6 +161,17 @@ bamboo gateway   --config my-team.toml
 
 Clients call the gateway with `Authorization: Bearer <token>`.
 
+### 7. Connect ChatGPT and other cloud assistants
+
+Cloud assistants need a public HTTPS address. Bamboo serves HTTPS itself and has a sign-in page, so a person can connect their assistant with their own token:
+
+```bash
+bamboo serve --require-token --http 0.0.0.0:443 \
+  --tls-cert fullchain.pem --tls-key privkey.pem --public-url https://memory.example.com
+```
+
+In the assistant, add `https://memory.example.com/mcp` as an MCP connector. It opens Bamboo's sign-in page, where you paste a token from `bamboo token create`; the assistant gets its own token, which `bamboo token list` shows and `bamboo token revoke` cuts off.
+
 ## Learn more
 
 - [`docs/REFERENCE.md`](docs/REFERENCE.md): how it works, the HTTP and gRPC API, supported Cypher, configuration, storage layout and development.

@@ -582,3 +582,78 @@ fn mcp_over_stdio_like_a_desktop_app() {
         "bamboo mcp exits cleanly on EOF"
     );
 }
+
+#[test]
+fn https_and_sign_in_from_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+    std::fs::write(&cert, ck.cert.pem()).unwrap();
+    std::fs::write(&key, ck.key_pair.serialize_pem()).unwrap();
+    let mut cmd = clean_cmd(&[
+        "serve",
+        "--require-token",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    cmd.args([
+        "--storage",
+        &format!("file://{}", dir.path().join("d").display()),
+    ])
+    .args([
+        "--tls-cert",
+        cert.to_str().unwrap(),
+        "--tls-key",
+        key.to_str().unwrap(),
+    ])
+    .args(["--public-url", "https://memory.example.com"]);
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let ready = loop {
+        let l = lines.next().expect("exited before READY").unwrap();
+        if l.starts_with("READY") {
+            break l;
+        }
+    };
+    assert!(ready.contains("scheme=https"), "{ready}");
+    let port = ready
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("http="))
+        .and_then(|a| a.rsplit_once(':'))
+        .map(|(_, p)| p.to_string())
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (health, md) = rt.block_on(async {
+        let c = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let base = format!("https://localhost:{port}");
+        let h = c
+            .get(format!("{base}/v1/health"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        let md: serde_json::Value = c
+            .get(format!("{base}/.well-known/oauth-authorization-server"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        (h, md)
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(health, 200);
+    assert_eq!(md["issuer"], "https://memory.example.com");
+}
