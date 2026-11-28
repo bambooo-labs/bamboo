@@ -282,6 +282,7 @@ dependencies = [
  "bamboo-gateway",
  "bamboo-storage",
  "clap",
+ "futures",
  "rcgen",
  "reqwest",
  "serde",

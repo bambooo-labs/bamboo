@@ -120,6 +120,13 @@ memory.remember("Deploys freeze on Fridays", about=["deploys"])
 print(memory.context("can I deploy on Friday?"))
 ```
 
+Apps that already call OpenAI or Anthropic can get memory without code changes: run the proxy and change their base URL. They keep their own API key.
+
+```bash
+bamboo proxy --upstream openai          # or anthropic, or any OpenAI-compatible URL
+OPENAI_BASE_URL=http://127.0.0.1:8787/v1 your-app
+```
+
 ### 5. Keep memory in S3 or R2
 
 One connection string moves the memory into a bucket:

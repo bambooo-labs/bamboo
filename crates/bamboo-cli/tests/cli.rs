@@ -114,7 +114,29 @@ fn send(
     s.read_to_string(&mut resp).unwrap();
     let (head, body) = resp.split_once("\r\n\r\n").unwrap();
     let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, serde_json::from_str(body).unwrap())
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        dechunk(body)
+    } else {
+        body.to_string()
+    };
+    (status, serde_json::from_str(&body).unwrap())
+}
+
+/// Decode an HTTP/1.1 chunked body.
+fn dechunk(mut s: &str) -> String {
+    let mut out = String::new();
+    while let Some((size, rest)) = s.split_once("\r\n") {
+        let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        out.push_str(&rest[..n]);
+        s = &rest[n + 2..];
+    }
+    out
 }
 
 #[test]
@@ -656,4 +678,77 @@ fn https_and_sign_in_from_flags() {
     let _ = child.wait();
     assert_eq!(health, 200);
     assert_eq!(md["issuer"], "https://memory.example.com");
+}
+
+/// A one-thread HTTP server that records request bodies and answers `{}`.
+fn capture_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let rec = seen.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = r.read_exact(&mut body);
+            rec.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).into_owned());
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+        }
+    });
+    (format!("http://{addr}/v1"), seen)
+}
+
+#[test]
+fn proxy_adds_memory_to_an_existing_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = clean_cmd(&["serve", "--http", "127.0.0.1:0", "--grpc", "127.0.0.1:0"]);
+    cmd.args([
+        "--storage",
+        &format!("file://{}", dir.path().join("d").display()),
+    ]);
+    let serve = start_ready(cmd);
+    let (s, r) = post(
+        &serve.http,
+        "/v1/remember",
+        &serde_json::json!({"text": "The staging database password rotates every Monday", "about": ["staging"]}),
+    );
+    assert_eq!(s, 200, "{r}");
+    let (upstream, seen) = capture_server();
+    let proxy = start_ready({
+        let mut c = clean_cmd(&["proxy", "--listen", "127.0.0.1:0", "--upstream", &upstream]);
+        c.args(["--memory", &format!("http://{}", serve.http)]);
+        c
+    });
+    let (s, _) = post(
+        &proxy.http,
+        "/v1/chat/completions",
+        &serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "when does the staging database password rotate?"}]}),
+    );
+    assert_eq!(s, 200);
+    let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.starts_with("<memory") && system.contains("rotates every Monday"),
+        "{system}"
+    );
+    assert_eq!(body["messages"][1]["role"], "user");
+
+    let out = clean_cmd(&["proxy", "--listen", "0.0.0.0:0"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-remote"));
 }

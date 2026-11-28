@@ -172,6 +172,23 @@ Bamboo is an MCP server with two tools:
 
 `<base>` is `--public-url` (`BAMBOO_PUBLIC_URL`, `gateway.public_url`), or the request's own host. Clients and codes are stored in `_catalog/oauth/` (codes hashed), so every gateway shares them. The issued tokens do not expire; there are no refresh tokens. Revoke them like any other token. With anonymous access on, the sign-in endpoints return 404 (there is nothing to sign in to).
 
+### Memory proxy
+
+`bamboo proxy` gives an existing app memory by changing only its API base URL (for example `OPENAI_BASE_URL=http://127.0.0.1:8787/v1`, or `ANTHROPIC_BASE_URL=http://127.0.0.1:8787`).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--upstream` | `openai` | `openai` (`https://api.openai.com/v1`), `anthropic` (`https://api.anthropic.com/v1`), or any OpenAI-compatible base URL (for example a local model server). |
+| `--memory` / `BAMBOO_URL` | `http://127.0.0.1:8080` | The Bamboo to recall from. |
+| `--token` / `BAMBOO_TOKEN` | none | Whose memory to use. A request's `x-bamboo-token` header overrides it (multi-user apps). |
+| `--k`, `--token-budget` | 8, 1,200 | Size of the memory added to each request. |
+| `--remember` | off | Also store each latest user message as a private memory (`source: proxy://<model>`). |
+| `--listen`, `--allow-remote` | `127.0.0.1:8787` | A non-loopback address needs `--allow-remote`, since anyone who can reach it would use your memory. |
+
+* For `POST …/chat/completions` (OpenAI-compatible), the `<memory>` block is inserted as a system message after the app's own system and developer messages. For `POST …/messages` (Anthropic), it is appended to `system` (a string or a list of blocks). The recall query is the latest user message's text (up to 2,000 characters).
+* The request then goes to the upstream with the app's own headers, API key included (hop-by-hop and `x-bamboo-*` headers are dropped), and the answer, streamed or not, comes back unchanged with an `x-bamboo-memory: facts=N` header. Every other path passes through as is; `/v1` is stripped from the incoming path because the upstream base already includes it.
+* If Bamboo is unreachable, slower than 5 seconds or finds nothing, the request is forwarded unmodified (`x-bamboo-memory: unavailable` or `facts=0`). `x-bamboo-memory: off` on a request skips memory.
+
 ### Access tokens
 
 ```bash

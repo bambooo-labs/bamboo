@@ -11,12 +11,14 @@
 //! * `bamboo doctor`      — check configuration, storage and ports
 //! * `bamboo token`       — issue, list and revoke access tokens
 //! * `bamboo mcp`         — MCP server on stdio for desktop AI apps
+//! * `bamboo proxy`       — add memory to an OpenAI/Anthropic app via its base URL
 //!
 //! A config file is optional: see [`settings`] for how flags, `BAMBOO_*`
 //! environment variables, the file and defaults combine.
 
 mod inspect;
 mod mcp_bridge;
+mod proxy;
 mod settings;
 
 use anyhow::{bail, Context, Result};
@@ -127,6 +129,34 @@ enum Cmd {
         /// Bearer token from `bamboo token create`. Also BAMBOO_TOKEN.
         #[arg(long, env = "BAMBOO_TOKEN", hide_env_values = true)]
         token: Option<String>,
+    },
+    /// Give an existing OpenAI or Anthropic app memory: point its API base
+    /// URL at this proxy (e.g. OPENAI_BASE_URL=http://127.0.0.1:8787/v1).
+    Proxy {
+        /// Address to listen on.
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: String,
+        /// Provider: `openai`, `anthropic`, or an OpenAI-compatible base URL.
+        #[arg(long, default_value = "openai")]
+        upstream: String,
+        /// Bamboo's HTTP address. Also BAMBOO_URL.
+        #[arg(long, env = "BAMBOO_URL", default_value = mcp_bridge::DEFAULT_URL)]
+        memory: String,
+        /// Bamboo token whose memory to use. Also BAMBOO_TOKEN.
+        #[arg(long, env = "BAMBOO_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Most facts added to each request.
+        #[arg(long, default_value_t = 8)]
+        k: usize,
+        /// Token budget for the added memory.
+        #[arg(long, default_value_t = 1_200)]
+        token_budget: usize,
+        /// Also store each latest user message as a private memory.
+        #[arg(long)]
+        remember: bool,
+        /// Listen on a non-loopback address (anyone who can reach it uses your memory).
+        #[arg(long)]
+        allow_remote: bool,
     },
     /// Issue, list and revoke access tokens (stored hashed in the bucket).
     Token {
@@ -560,6 +590,43 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Token { cmd } => token(cmd).await,
+        Cmd::Proxy {
+            listen,
+            upstream,
+            memory,
+            token,
+            k,
+            token_budget,
+            remember,
+            allow_remote,
+        } => {
+            if !bamboo_core::config::is_loopback(&listen) && !allow_remote {
+                bail!(
+                    "refusing to listen on `{listen}`: anyone who can reach it would use your memory. \
+                     Bind to 127.0.0.1, or pass --allow-remote"
+                );
+            }
+            let upstream = proxy::resolve_upstream(&upstream)?;
+            let memory = memory.trim().trim_end_matches('/').to_string();
+            let router = proxy::app(proxy::ProxyConfig {
+                upstream: upstream.clone(),
+                memory,
+                token: token.filter(|t| !t.trim().is_empty()),
+                k,
+                token_budget,
+                remember,
+            })?;
+            let (l, addr) = bind(&listen).await?;
+            println!("READY role=proxy http={addr} upstream={upstream}");
+            eprintln!(
+                "Point your app's base URL at http://{addr}/v1 (it keeps using its own API key)."
+            );
+            let rx = shutdown_channel();
+            axum::serve(l, router)
+                .with_graceful_shutdown(on_shutdown(rx))
+                .await?;
+            Ok(())
+        }
         Cmd::Mcp { url, token } => {
             let bridge = mcp_bridge::Bridge::new(&url, token)?;
             bridge
