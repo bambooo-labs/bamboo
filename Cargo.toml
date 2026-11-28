@@ -53,6 +53,7 @@ prost = "0.13"
 protox = "0.7"
 tokio-stream = { version = "0.1", features = ["net"] }
 percent-encoding = "2.3"
+ring = "0.17"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 clap = { version = "4.5", features = ["derive"] }
 proptest = "1.5"

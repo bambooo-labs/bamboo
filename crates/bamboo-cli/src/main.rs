@@ -9,6 +9,7 @@
 //! * `bamboo conformance` — 8-check storage conformance suite
 //! * `bamboo inspect`     — dump decoded SlateDB keys/values
 //! * `bamboo doctor`      — check configuration, storage and ports
+//! * `bamboo token`       — issue, list and revoke access tokens
 //!
 //! A config file is optional: see [`settings`] for how flags, `BAMBOO_*`
 //! environment variables, the file and defaults combine.
@@ -115,6 +116,53 @@ enum Cmd {
         #[command(flatten)]
         listen: Listen,
     },
+    /// Issue, list and revoke access tokens (stored hashed in the bucket).
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum TokenCmd {
+    /// Issue a token. The token is printed once, on stdout.
+    Create {
+        #[command(flatten)]
+        src: Source,
+        /// Label for the token, e.g. `claude-desktop` (unique among active tokens).
+        name: String,
+        /// Principal the token acts as (default: the name).
+        #[arg(long)]
+        principal: Option<String>,
+        /// Team whose `team:<id>` memory the token may read (repeatable).
+        #[arg(long = "team", value_name = "TEAM")]
+        teams: Vec<String>,
+        /// May read and publish `company` memory.
+        #[arg(long)]
+        company: bool,
+        /// Administrator: bypasses visibility and may manage indexes.
+        #[arg(long)]
+        admin: bool,
+        /// Limit the token to these partitions (repeatable; default all).
+        #[arg(long = "partition", value_name = "PARTITION")]
+        partitions: Vec<String>,
+    },
+    /// List tokens (active ones; `--all` includes revoked).
+    List {
+        #[command(flatten)]
+        src: Source,
+        #[arg(long)]
+        all: bool,
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a token by id or name. Gateways stop accepting it within 30 s.
+    Revoke {
+        #[command(flatten)]
+        src: Source,
+        id_or_name: String,
+    },
 }
 
 fn load(src: &Source, listen: &Listen) -> Result<BambooConfig> {
@@ -210,12 +258,13 @@ fn identity(endpoint: String) -> WriterIdentity {
 
 async fn run_front_ends(
     cfg: &BambooConfig,
+    store: Arc<dyn bamboo_storage::object_store::ObjectStore>,
     svc: Arc<dyn bamboo_gateway::QueryService>,
     role: &str,
     started: Instant,
     rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let auth = Arc::new(Authenticator::from_config(&cfg.gateway));
+    let auth = Arc::new(Authenticator::from_config(&cfg.gateway).with_issued_tokens(store));
     let metrics = Arc::new(Metrics::default());
     let (http_l, http_addr) = bind(&cfg.gateway.http_listen).await?;
     let (grpc_l, grpc_addr) = bind(&cfg.gateway.grpc_listen).await?;
@@ -266,7 +315,15 @@ async fn run(cli: Cli) -> Result<()> {
                 String::new(),
             );
             let rx = shutdown_channel();
-            let res = run_front_ends(&cfg, Arc::new(router), "serve", started, rx).await;
+            let res = run_front_ends(
+                &cfg,
+                backend.store.clone(),
+                Arc::new(router),
+                "serve",
+                started,
+                rx,
+            )
+            .await;
             engine.close().await?;
             cache.cache.close().await.ok();
             res
@@ -284,6 +341,7 @@ async fn run(cli: Cli) -> Result<()> {
             );
             run_front_ends(
                 &cfg,
+                backend.store.clone(),
                 Arc::new(router),
                 "gateway",
                 started,
@@ -429,12 +487,111 @@ async fn run(cli: Cli) -> Result<()> {
             reader.close().await.ok();
             Ok(())
         }
+        Cmd::Token { cmd } => token(cmd).await,
         Cmd::Doctor { src, listen } => {
             let (report, healthy) = settings::doctor(&src, &listen).await;
             print!("{report}");
             if !healthy {
                 bail!("bamboo doctor found problems (see [FAIL] lines above)");
             }
+            Ok(())
+        }
+    }
+}
+
+async fn token(cmd: TokenCmd) -> Result<()> {
+    use bamboo_storage::tokens::{NewToken, TokenStore};
+    let src = match &cmd {
+        TokenCmd::Create { src, .. }
+        | TokenCmd::List { src, .. }
+        | TokenCmd::Revoke { src, .. } => src,
+    };
+    let cfg = load(src, &Listen::default())?;
+    let store = TokenStore::new(build_object_store(&cfg.storage)?.store);
+    match cmd {
+        TokenCmd::Create {
+            name,
+            principal,
+            teams,
+            company,
+            admin,
+            partitions,
+            ..
+        } => {
+            for p in &partitions {
+                if !cfg.engine.partitions.contains(p) {
+                    bail!("partition `{p}` is not configured in engine.partitions");
+                }
+            }
+            let issued = store
+                .create(NewToken {
+                    name,
+                    principal,
+                    teams,
+                    company,
+                    admin,
+                    partitions,
+                })
+                .await?;
+            let r = &issued.record;
+            eprintln!(
+                "Created token `{}` (id {}) for principal `{}`. It is shown only once; send it as `Authorization: Bearer <token>`.",
+                r.name, r.id, r.principal
+            );
+            println!("{}", issued.token);
+            Ok(())
+        }
+        TokenCmd::List { all, json, .. } => {
+            let rows: Vec<_> = store
+                .list()
+                .await?
+                .into_iter()
+                .filter(|r| all || r.is_active())
+                .collect();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            println!(
+                "{:<16}  {:<20}  {:<20}  {:<28}  {:<20}  STATUS",
+                "ID", "NAME", "PRINCIPAL", "SCOPES", "CREATED"
+            );
+            for r in &rows {
+                let mut scopes: Vec<String> = r.teams.iter().map(|t| format!("team:{t}")).collect();
+                if r.company {
+                    scopes.push("company".into());
+                }
+                if r.admin {
+                    scopes.push("admin".into());
+                }
+                if !r.partitions.is_empty() {
+                    scopes.push(format!("partitions={}", r.partitions.join(",")));
+                }
+                let scopes = if scopes.is_empty() {
+                    "private only".to_string()
+                } else {
+                    scopes.join(" ")
+                };
+                let status = match &r.revoked_at {
+                    Some(t) => format!("revoked {t}"),
+                    None => "active".into(),
+                };
+                println!(
+                    "{:<16}  {:<20}  {:<20}  {:<28}  {:<20}  {status}",
+                    r.id, r.name, r.principal, scopes, r.created_at
+                );
+            }
+            if rows.is_empty() {
+                eprintln!("no tokens; create one with `bamboo token create <name>`");
+            }
+            Ok(())
+        }
+        TokenCmd::Revoke { id_or_name, .. } => {
+            let r = store.revoke(&id_or_name).await?;
+            eprintln!(
+                "Revoked token `{}` (id {}); gateways stop accepting it within 30 seconds.",
+                r.name, r.id
+            );
             Ok(())
         }
     }

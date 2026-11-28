@@ -80,7 +80,24 @@ CALL memory.invalidate($old_id, $new_id, '2026-11-19T14:30:00Z') YIELD edge RETU
 | `GET /v1/health` | Status, role and partitions. |
 | `GET /v1/metrics` | Prometheus text format. |
 
-Send `Authorization: Bearer <token>` with each request. Tokens are configured in `[[gateway.tokens]]` and map to a principal, teams, company scope, admin flag and partition allowlist.
+Send `Authorization: Bearer <token>` with each request. A token maps to a principal, teams, company scope, admin flag and partition allowlist, and comes from one of two places:
+
+* **Issued tokens** (`bamboo token create`), stored in the bucket so every gateway sharing it accepts them without a restart. See [Access tokens](#access-tokens).
+* **Config tokens** in `[[gateway.tokens]]`, fixed for the life of the process.
+
+### Access tokens
+
+```bash
+bamboo token create claude-desktop --team support      # prints the token once, on stdout
+bamboo token list                                      # active tokens (--all adds revoked, --json for scripts)
+bamboo token revoke claude-desktop                     # by name or id
+```
+
+* Tokens look like `bmb_<16 hex id>_<48 hex secret>`. Only the SHA-256 of the secret is stored, at `_catalog/tokens/<id>.json`; the token itself is shown once.
+* `create` options: `--principal` (default: the name; memory the token writes is owned by it), `--team <id>` (repeatable), `--company`, `--admin`, `--partition <name>` (repeatable; default all). Names are unique among active tokens.
+* Revocation is a conditional update of the record (`revoked_at`), kept for audit. Gateways cache lookups for 30 s (unknown tokens for 5 s), so a revoked token stops working within 30 s.
+* Config tokens are checked first; a token that is neither a config token nor a valid issued token gets `401 UNAUTHENTICATED`. If the bucket cannot be read while checking a token, the request gets a retryable `503 UNAVAILABLE`.
+* Anonymous access stays on for local use until you pass `--require-token` (or set `BAMBOO_REQUIRE_TOKEN=true`, or `gateway.allow_anonymous = false`).
 
 Successful responses look like `{columns, rows, partitions: [{partition, seq}], stats, deduplicated, writes}`. Errors look like `{error: {code, message, retryable}}` and use a matching HTTP status. For example, `SYNTAX` returns 400, `FORBIDDEN` 403, `OUTCOME_UNKNOWN` 503 and `TIMEOUT` 504. Pass the `seq` you received as `min_seq` on a later read to make sure that read sees your write.
 
@@ -176,7 +193,7 @@ On startup with a bucket, `serve` and `writer` first try a conditional create, a
 
 ### Where settings come from
 
-Highest first: command-line flags (`--storage`, `--http`, `--grpc`), then environment variables, then the config file (`--config` or `BAMBOO_CONFIG`), then defaults.
+Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-token`), then environment variables, then the config file (`--config` or `BAMBOO_CONFIG`), then defaults.
 
 | Variable | Sets |
 |---|---|
@@ -186,6 +203,7 @@ Highest first: command-line flags (`--storage`, `--http`, `--grpc`), then enviro
 | `BAMBOO_ENGINE_TOKEN` | `gateway.engine_token` |
 | `BAMBOO_ADVERTISE_ENDPOINT` | `gateway.advertise_endpoint` |
 | `BAMBOO_PARTITIONS` | `engine.partitions` (comma-separated) |
+| `BAMBOO_REQUIRE_TOKEN` | `true` sets `gateway.allow_anonymous = false` |
 | `BAMBOO_CACHE_DIR`, `BAMBOO_CACHE_GB` | `cache.foyer.nvme_path`, `nvme_capacity_gb` (a directory alone enables a 10 GB disk cache) |
 | `BAMBOO_DATA_DIR` | The default data folder (see below) |
 
@@ -193,7 +211,7 @@ When no storage is set anywhere, memory goes to `<data folder>/data`, where the 
 
 ### Safety checks at startup
 
-* `serve` and `gateway` allow anonymous access only while both listeners are on localhost. On any other address they refuse to start unless `allow_anonymous = false` (with `[[gateway.tokens]]`) or, deliberately, `allow_anonymous_remote = true`. Anonymous callers are administrators by default (`anonymous_admin`), so this matters.
+* `serve` and `gateway` allow anonymous access only while both listeners are on localhost. On any other address they refuse to start unless anonymous access is off (`--require-token`, `BAMBOO_REQUIRE_TOKEN=true` or `allow_anonymous = false`) or, deliberately, `allow_anonymous_remote = true`. Anonymous callers are administrators by default (`anonymous_admin`), so this matters.
 * `writer` and `reader` refuse a non-localhost `--listen` without an engine token, because they trust the principal the gateway asserts.
 
 ## Storage layout
@@ -223,7 +241,8 @@ The physical layout is identical on `file://` and `s3://`:
 <root_prefix>/
 ├── _catalog/
 │   ├── databases.json
-│   └── leases/<partition>.json     # If-None-Match: * / If-Match: <etag>
+│   ├── leases/<partition>.json     # If-None-Match: * / If-Match: <etag>
+│   └── tokens/<id>.json            # issued tokens: SHA-256 of the secret, scopes, revoked_at
 └── <partition>/                    # managed by unmodified SlateDB
 ```
 
@@ -297,19 +316,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **90.4%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+Line coverage is **90.5%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
 
 | Crate | Line coverage |
 |---|---|
 | `bamboo-core` | 96.2% |
 | `bamboo-index` | 97.6% |
-| `bamboo-storage` | 89.0% |
-| `bamboo-cypher` | 92.4% |
+| `bamboo-storage` | 90.5% |
+| `bamboo-cypher` | 92.3% |
 | `bamboo-engine` | 88.6% |
-| `bamboo-gateway` | 94.5% |
-| `bamboo-cli` | 64.6% |
+| `bamboo-gateway` | 93.9% |
+| `bamboo-cli` | 67.3% |
 | `bamboo-bench` | 95.0% |
-| **Total** | **90.4%** |
+| **Total** | **90.5%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 

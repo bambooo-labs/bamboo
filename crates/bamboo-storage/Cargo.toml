@@ -19,6 +19,7 @@ futures.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+ring.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

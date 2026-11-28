@@ -77,12 +77,36 @@ fn start_serve(cfg: &std::path::Path) -> (Serve, Duration) {
 
 /// Minimal HTTP/1.1 JSON POST.
 fn post(addr: &str, path: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+    send(addr, path, body, "")
+}
+
+/// [`post`] with a bearer token.
+fn post_auth(
+    addr: &str,
+    path: &str,
+    body: &serde_json::Value,
+    token: &str,
+) -> (u16, serde_json::Value) {
+    send(
+        addr,
+        path,
+        body,
+        &format!("Authorization: Bearer {token}\r\n"),
+    )
+}
+
+fn send(
+    addr: &str,
+    path: &str,
+    body: &serde_json::Value,
+    headers: &str,
+) -> (u16, serde_json::Value) {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let b = body.to_string();
     write!(
         s,
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{b}",
         b.len()
     )
     .unwrap();
@@ -343,4 +367,57 @@ fn doctor_reports_on_the_setup() {
         "{text}"
     );
     assert!(!text.contains("hunter2"), "secret leaked:\n{text}");
+}
+
+#[test]
+fn issued_tokens_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = format!("file://{}", dir.path().join("d").display());
+    let run = |args: &[&str]| {
+        let out = clean_cmd(args)
+            .args(["--storage", &storage])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let token = run(&["token", "create", "agent-a", "--team", "support"]);
+    let token = token.trim().to_string();
+    assert!(token.starts_with("bmb_"), "{token}");
+    let list = run(&["token", "list"]);
+    assert!(
+        list.contains("agent-a") && list.contains("team:support"),
+        "{list}"
+    );
+    assert!(!list.contains(&token[20..]), "the secret is never listed");
+
+    let mut cmd = clean_cmd(&[
+        "serve",
+        "--require-token",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    cmd.args(["--storage", &storage]);
+    let serve = start_ready(cmd);
+    let body = serde_json::json!({"query": "CREATE (f:Fact {text: 'x'}) RETURN f.owner AS owner"});
+    let (s, r) = post(&serve.http, "/v1/cypher", &body);
+    assert_eq!(s, 401, "anonymous refused with --require-token: {r}");
+    let (s, r) = post_auth(&serve.http, "/v1/cypher", &body, &token);
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["rows"], serde_json::json!([["agent-a"]]));
+    drop(serve);
+
+    run(&["token", "revoke", "agent-a"]);
+    assert!(!run(&["token", "list"]).contains("agent-a"));
+    assert!(run(&["token", "list", "--all"]).contains("revoked"));
+    let json: serde_json::Value =
+        serde_json::from_str(&run(&["token", "list", "--all", "--json"])).unwrap();
+    assert_eq!(json[0]["name"], "agent-a");
+    assert!(json[0]["secret_sha256"].is_string());
 }

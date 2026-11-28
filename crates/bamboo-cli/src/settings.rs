@@ -32,6 +32,11 @@ pub struct Listen {
     /// gRPC listen address (default 127.0.0.1:9090). Also BAMBOO_GRPC_LISTEN.
     #[arg(long, value_name = "ADDR")]
     pub grpc: Option<String>,
+    /// Turn anonymous access off: every request needs a bearer token
+    /// (from `bamboo token create` or the config file). Also
+    /// BAMBOO_REQUIRE_TOKEN=true.
+    #[arg(long)]
+    pub require_token: bool,
 }
 
 /// A loaded configuration and where its parts came from.
@@ -80,6 +85,9 @@ pub fn load_with(
     }
     if let Some(g) = &listen.grpc {
         cfg.gateway.grpc_listen = g.clone();
+    }
+    if listen.require_token {
+        cfg.gateway.allow_anonymous = false;
     }
     let mut data_dir = None;
     if cfg.storage.url.trim().is_empty() {
@@ -195,7 +203,10 @@ pub async fn doctor(src: &Source, listen: &Listen) -> (String, bool) {
         Ok(()) => line(
             Status::Ok,
             "access",
-            &format!("{} bearer token(s) configured", cfg.gateway.tokens.len()),
+            &format!(
+                "bearer token required ({} in the config file; `bamboo token list` shows issued ones)",
+                cfg.gateway.tokens.len()
+            ),
         ),
         Err(e) => line(Status::Fail, "access", &e.to_string()),
     }
@@ -224,6 +235,7 @@ mod tests {
         let listen = Listen {
             http: Some("127.0.0.1:1".into()),
             grpc: None,
+            require_token: false,
         };
         let e = env(&[
             ("BAMBOO_STORAGE_URL", "s3://env-bucket"),
@@ -303,6 +315,7 @@ mod tests {
         let listen = Listen {
             http: Some("127.0.0.1:0".into()),
             grpc: Some("127.0.0.1:0".into()),
+            require_token: false,
         };
         let (report, ok) = doctor(&src, &listen).await;
         assert!(ok, "{report}");
@@ -314,9 +327,17 @@ mod tests {
         let exposed = Listen {
             http: Some("0.0.0.0:0".into()),
             grpc: Some("127.0.0.1:0".into()),
+            require_token: false,
         };
         let (report, ok) = doctor(&src, &exposed).await;
         assert!(!ok);
         assert!(report.contains("[FAIL] access"), "{report}");
+        let locked = Listen {
+            require_token: true,
+            ..exposed
+        };
+        let (report, ok) = doctor(&src, &locked).await;
+        assert!(ok, "{report}");
+        assert!(report.contains("bearer token required"), "{report}");
     }
 }

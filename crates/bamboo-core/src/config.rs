@@ -92,6 +92,9 @@ impl BambooConfig {
                 .filter(|p| !p.is_empty())
                 .collect();
         }
+        if let Some(v) = take("BAMBOO_REQUIRE_TOKEN") {
+            self.gateway.allow_anonymous = !parse_bool("BAMBOO_REQUIRE_TOKEN", &v)?;
+        }
         let cache_gb = take("BAMBOO_CACHE_GB");
         if let Some(dir) = take("BAMBOO_CACHE_DIR") {
             self.cache.foyer.nvme_path = Some(dir);
@@ -228,7 +231,7 @@ impl BambooConfig {
 pub const DEFAULT_CACHE_GB: u64 = 10;
 
 /// Environment variables understood by [`BambooConfig::apply_env`].
-pub const ENV_VARS: [(&str, &str); 9] = [
+pub const ENV_VARS: [(&str, &str); 10] = [
     ("BAMBOO_CONFIG", "path of the TOML config file (optional)"),
     (
         "BAMBOO_STORAGE_URL",
@@ -256,7 +259,22 @@ pub const ENV_VARS: [(&str, &str); 9] = [
         "local disk cache folder (enables a 10 GB cache)",
     ),
     ("BAMBOO_CACHE_GB", "disk cache size in GB"),
+    (
+        "BAMBOO_REQUIRE_TOKEN",
+        "true turns anonymous access off: every request needs a bearer token",
+    ),
 ];
+
+/// Parse a boolean environment value (`true/false`, `1/0`, `yes/no`, `on/off`).
+fn parse_bool(name: &str, v: &str) -> Result<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(BambooError::Config(format!(
+            "{name} must be true or false, got `{v}`"
+        ))),
+    }
+}
 
 /// Which listener an exposure check is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -808,6 +826,17 @@ grpc_listen       = "127.0.0.1:9090"
         assert_eq!(c.cache.foyer.nvme_capacity_bytes(), 3 << 30);
         assert!(BambooConfig::unconfigured()
             .apply_env(&env(&[("BAMBOO_CACHE_GB", "lots")]))
+            .is_err());
+
+        let mut c = BambooConfig::unconfigured();
+        assert!(c.gateway.allow_anonymous);
+        c.apply_env(&env(&[("BAMBOO_REQUIRE_TOKEN", "Yes")]))
+            .unwrap();
+        assert!(!c.gateway.allow_anonymous);
+        c.apply_env(&env(&[("BAMBOO_REQUIRE_TOKEN", "0")])).unwrap();
+        assert!(c.gateway.allow_anonymous);
+        assert!(c
+            .apply_env(&env(&[("BAMBOO_REQUIRE_TOKEN", "maybe")]))
             .is_err());
     }
 

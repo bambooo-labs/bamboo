@@ -1,6 +1,6 @@
 # Bamboo — graph memory for AI agents, running on object storage
 
-[![Coverage](https://img.shields.io/badge/coverage-90.4%25-97ca00)](docs/REFERENCE.md#coverage)
+[![Coverage](https://img.shields.io/badge/coverage-90.5%25-97ca00)](docs/REFERENCE.md#coverage)
 [![License](https://img.shields.io/badge/license-Elastic--2.0-007ec6)](LICENSE)
 
 Bamboo gives your agents a long-term memory: facts, entities and their links, searchable by keyword, vector and graph through openCypher. Everything is stored in object storage, so a single bucket is the whole database.
@@ -88,11 +88,14 @@ For AWS S3 use `s3://my-bucket/memory?region=us-east-1`; for SeaweedFS or RustFS
 
 ### 5. Share it with your team
 
-Copy [`config/cloudflare-r2.toml`](config/cloudflare-r2.toml) to `my-team.toml` and edit it:
+Copy [`config/cloudflare-r2.toml`](config/cloudflare-r2.toml) to `my-team.toml`, set `[storage] url` to your bucket and keep `allow_anonymous = false`.
 
-- Set `[storage] url` to your bucket.
-- Under `[[gateway.tokens]]`, give each agent or person a token.
-- Keep `allow_anonymous = false`.
+Give each agent or person their own token. It is printed once; revoke it any time with `bamboo token revoke <name>`.
+
+```bash
+bamboo token create claude-desktop --config my-team.toml --team support
+bamboo token list --config my-team.toml
+```
 
 Set the secret the gateway and the other services share, and check the bucket:
 

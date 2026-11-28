@@ -46,13 +46,13 @@ impl GrpcService {
         pb::bamboo_server::BambooServer::new(self)
     }
 
-    fn caller(
+    async fn caller(
         &self,
         auth_header: Option<&str>,
         principal: Option<pb::Principal>,
     ) -> Result<Caller> {
         match &self.auth {
-            GrpcAuth::Users(a) => a.authenticate(auth_header),
+            GrpcAuth::Users(a) => a.resolve(auth_header).await,
             GrpcAuth::Internal { engine_token } => {
                 if !engine_token.is_empty() {
                     let tok = auth_header.and_then(bearer).unwrap_or("");
@@ -137,7 +137,7 @@ impl Bamboo for GrpcService {
         let req = request.into_inner();
         let write = bamboo_engine::classify(&req.query).unwrap_or(false);
         let result: Result<crate::service::GatewayResponse> = async {
-            let caller = self.caller(auth.as_deref(), req.principal.clone())?;
+            let caller = self.caller(auth.as_deref(), req.principal.clone()).await?;
             let params = if req.params_json.trim().is_empty() {
                 Default::default()
             } else {
@@ -280,16 +280,19 @@ mod tests {
         })
     }
 
-    #[test]
-    fn internal_auth_requires_the_engine_token() {
+    #[tokio::test]
+    async fn internal_auth_requires_the_engine_token() {
         let s = svc(GrpcAuth::Internal {
             engine_token: "eng".into(),
         });
         for h in [None, Some("Bearer wrong"), Some("eng"), Some("Bearer ")] {
-            let e = s.caller(h, principal("alice")).unwrap_err();
+            let e = s.caller(h, principal("alice")).await.unwrap_err();
             assert_eq!(e.code(), "UNAUTHENTICATED", "{h:?}");
         }
-        let c = s.caller(Some("Bearer eng"), principal("alice")).unwrap();
+        let c = s
+            .caller(Some("Bearer eng"), principal("alice"))
+            .await
+            .unwrap();
         assert_eq!(c.scope.principal, "alice");
         assert!(c.scope.teams.contains("sre") && c.scope.company && !c.scope.admin);
         assert!(
@@ -298,25 +301,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn internal_auth_requires_an_asserted_principal() {
+    #[tokio::test]
+    async fn internal_auth_requires_an_asserted_principal() {
         let s = svc(GrpcAuth::Internal {
             engine_token: "eng".into(),
         });
         assert_eq!(
-            s.caller(Some("Bearer eng"), None).unwrap_err().code(),
+            s.caller(Some("Bearer eng"), None).await.unwrap_err().code(),
             "UNAUTHENTICATED"
         );
         assert_eq!(
             s.caller(Some("Bearer eng"), principal(""))
+                .await
                 .unwrap_err()
                 .code(),
             "UNAUTHENTICATED"
         );
     }
 
-    #[test]
-    fn internal_auth_without_a_token_trusts_any_asserted_principal() {
+    #[tokio::test]
+    async fn internal_auth_without_a_token_trusts_any_asserted_principal() {
         // Documented: `gateway.engine_token` must be set in production.
         let s = svc(GrpcAuth::Internal {
             engine_token: String::new(),
@@ -325,12 +329,12 @@ mod tests {
         if let Some(p) = p.as_mut() {
             p.admin = true;
         }
-        let c = s.caller(None, p).unwrap();
+        let c = s.caller(None, p).await.unwrap();
         assert!(c.scope.admin);
     }
 
-    #[test]
-    fn user_auth_ignores_asserted_principals() {
+    #[tokio::test]
+    async fn user_auth_ignores_asserted_principals() {
         let cfg = GatewayConfig {
             allow_anonymous: false,
             tokens: vec![TokenConfig {
@@ -348,12 +352,12 @@ mod tests {
         if let Some(p) = forged.as_mut() {
             p.admin = true;
         }
-        let c = s.caller(Some("Bearer tok"), forged.clone()).unwrap();
+        let c = s.caller(Some("Bearer tok"), forged.clone()).await.unwrap();
         assert_eq!(c.scope.principal, "agent");
         assert!(!c.scope.admin);
         assert_eq!(c.partitions, Some(vec!["p1".to_string()]));
         assert_eq!(
-            s.caller(None, forged).unwrap_err().code(),
+            s.caller(None, forged).await.unwrap_err().code(),
             "UNAUTHENTICATED"
         );
     }

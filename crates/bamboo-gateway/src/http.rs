@@ -111,7 +111,7 @@ async fn cypher(
     };
     let write = bamboo_engine::classify(&body.query).unwrap_or(false);
     let result: Result<crate::service::GatewayResponse> = async {
-        let caller = st.auth.authenticate(auth)?;
+        let caller = st.auth.resolve(auth).await?;
         let mut partitions = body.partitions.clone();
         if let Some(p) = &body.partition {
             partitions.push(p.clone());

@@ -386,6 +386,7 @@ dependencies = [
  "chrono",
  "foyer",
  "futures",
+ "ring",
  "serde",
  "serde_json",
  "slatedb",

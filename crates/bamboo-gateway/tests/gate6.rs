@@ -310,6 +310,99 @@ async fn http_api_end_to_end() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issued_tokens_authenticate_and_revoke() {
+    use bamboo_storage::tokens::{NewToken, TokenStore};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let c = cfg(&["part-01", "part-02"]);
+    let engine = open_writer_engine(&store, &c, "", &c.engine.partitions).await;
+    let router = Arc::new(Router::new(
+        Some(engine.clone()),
+        Some(store.clone()),
+        c.engine.partitions.clone(),
+        vec![],
+        String::new(),
+    ));
+    let gw = GatewayConfig {
+        allow_anonymous: false,
+        ..GatewayConfig::default()
+    };
+    let app = app(AppState {
+        svc: router,
+        // No cache, so revocation is seen on the next request.
+        auth: Arc::new(
+            Authenticator::from_config(&gw).with_issued_tokens_ttl(store.clone(), Duration::ZERO),
+        ),
+        metrics: Arc::new(Metrics::default()),
+    });
+    let tokens = TokenStore::new(store.clone());
+    let issued = tokens
+        .create(NewToken {
+            name: "claude-desktop".into(),
+            principal: Some("alice".into()),
+            partitions: vec!["part-01".into()],
+            ..NewToken::default()
+        })
+        .await
+        .unwrap();
+    let tok = issued.token.as_str();
+    let create = json!({"query": "CREATE (f:Fact {text: 'issued'}) RETURN f.owner AS owner"});
+    let (s, j) = http(
+        &app,
+        "POST",
+        "/v1/cypher",
+        Some(tok),
+        Some(create.clone()),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 200, "{j}");
+    assert_eq!(
+        j["rows"],
+        json!([["alice"]]),
+        "writes are owned by the token's principal"
+    );
+
+    // Scopes on the record are enforced like config tokens.
+    let (s, j) = http(
+        &app,
+        "POST",
+        "/v1/cypher",
+        Some(tok),
+        Some(json!({"query": "MATCH (n) RETURN n", "partition": "part-02"})),
+        &[],
+    )
+    .await;
+    assert_eq!((s, j["error"]["code"].as_str()), (403, Some("FORBIDDEN")));
+
+    // A well-formed but wrong secret, and garbage, are both refused.
+    let forged = format!("{}{}", &tok[..tok.len() - 4], "0000");
+    for bad in [forged.as_str(), "bmb_nope", "random"] {
+        let (s, j) = http(
+            &app,
+            "POST",
+            "/v1/cypher",
+            Some(bad),
+            Some(create.clone()),
+            &[],
+        )
+        .await;
+        assert_eq!(
+            (s, j["error"]["code"].as_str()),
+            (401, Some("UNAUTHENTICATED")),
+            "{bad}"
+        );
+    }
+
+    tokens.revoke("claude-desktop").await.unwrap();
+    let (s, j) = http(&app, "POST", "/v1/cypher", Some(tok), Some(create), &[]).await;
+    assert_eq!(
+        (s, j["error"]["code"].as_str()),
+        (401, Some("UNAUTHENTICATED"))
+    );
+    engine.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grpc_streams_chunks_and_maps_errors() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let c = cfg(&["part-01"]);
