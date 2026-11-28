@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: Elastic-2.0
+//! The fenced single Partition Writer.
+//!
+//! * One writer per partition, guarded by a lease (`_catalog/leases/`) and by
+//!   SlateDB's own manifest writer epoch.
+//! * Statements are serialised through one mutex: each builds a [`GraphTx`]
+//!   whose overlay — data, every index and the `TX/` idempotency record — is
+//!   committed as **one** SlateDB `WriteBatch`.
+//! * A commit is acknowledged only after SlateDB reports the batch durable in
+//!   the object store; timeouts surface as [`BambooError::OutcomeUnknown`] so
+//!   clients retry with the same idempotency key.
+//! * Each commit carries an explicit, strictly increasing sequence number, so
+//!   the `TX/` record stores the exact `seq` of its own batch and readers can
+//!   use it as a read-your-writes barrier.
+
+use crate::graph::{default_schema, load_schema, GraphTx, Schema, WriteStats};
+use crate::kv::KvRead;
+use bamboo_core::config::EngineConfig;
+use bamboo_core::error::{BambooError, Result};
+use bamboo_core::keys::Key;
+use bamboo_core::model::{
+    decode_record, encode_record, now_micros, Micros, PartitionMeta, TxOutcomeRecord, TxStatus,
+    FORMAT_VERSION,
+};
+use bamboo_core::IdempotencyKey;
+use bamboo_storage::cache::BuiltCache;
+use bamboo_storage::db::{map_slate_err, open_writer, DbOptions};
+use bamboo_storage::lease::{LeaseKeeper, LeaseManager};
+use slatedb::config::WriteOptions;
+use slatedb::object_store::ObjectStore;
+use slatedb::{Db, DbSnapshot, WriteBatch};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+/// How a writer identifies itself.
+#[derive(Clone, Debug)]
+pub struct WriterIdentity {
+    /// Unique per process (e.g. `hostname-pid-uuid`).
+    pub holder: String,
+    /// gRPC endpoint advertised in the lease for writer discovery.
+    pub endpoint: String,
+    /// How long to wait for a predecessor's lease to expire.
+    pub lease_wait: Duration,
+}
+
+impl WriterIdentity {
+    pub fn local() -> Self {
+        WriterIdentity {
+            holder: format!("writer-{}-{}", std::process::id(), uuid::Uuid::now_v7()),
+            endpoint: String::new(),
+            lease_wait: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Result of a committed (or deduplicated) statement.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CommitOutcome {
+    pub partition: String,
+    pub seq: u64,
+    pub committed_at: Micros,
+    /// `true` when an earlier commit with the same idempotency key was replayed.
+    pub deduplicated: bool,
+    pub result_json: String,
+    pub stats: WriteStats,
+}
+
+struct WriterState {
+    schema: Schema,
+    last_seq: u64,
+}
+
+/// An open statement holding the writer mutex.
+pub struct WriteTxn {
+    _guard: OwnedMutexGuard<WriterState>,
+    pub tx: GraphTx,
+    idem: Option<IdempotencyKey>,
+}
+
+impl std::fmt::Debug for WriteTxn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteTxn")
+            .field("tx", &self.tx)
+            .field("idem", &self.idem)
+            .finish()
+    }
+}
+
+/// Either a fresh transaction or the replayed outcome of an earlier one.
+#[derive(Debug)]
+pub enum Begin {
+    Fresh(Box<WriteTxn>),
+    Duplicate(CommitOutcome),
+}
+
+/// The fenced partition writer.
+pub struct PartitionWriter {
+    partition: String,
+    db: Arc<Db>,
+    keeper: Option<Arc<LeaseKeeper>>,
+    state: Arc<Mutex<WriterState>>,
+    cfg: EngineConfig,
+    epoch: u64,
+}
+
+impl std::fmt::Debug for PartitionWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartitionWriter")
+            .field("partition", &self.partition)
+            .field("epoch", &self.epoch)
+            .finish()
+    }
+}
+
+fn db_options(cfg: &EngineConfig) -> DbOptions {
+    DbOptions {
+        wal_flush_ms: cfg.wal_flush_ms,
+        manifest_poll_ms: cfg.manifest_poll_ms,
+        embedded_compactor: cfg.embedded_compactor,
+    }
+}
+
+impl PartitionWriter {
+    /// Acquire the partition lease (waiting for a predecessor to expire), open
+    /// SlateDB (fencing any zombie at the manifest layer) and bootstrap
+    /// `CAT/meta` plus the default schema.
+    pub async fn open(
+        store: Arc<dyn ObjectStore>,
+        partition: &str,
+        cfg: &EngineConfig,
+        cache: Option<&BuiltCache>,
+        id: WriterIdentity,
+    ) -> Result<Arc<Self>> {
+        let leases = LeaseManager::new(store.clone(), cfg.lease_ttl_ms);
+        let lease = leases
+            .acquire_with_wait(partition, &id.holder, &id.endpoint, id.lease_wait)
+            .await?;
+        let epoch = lease.epoch();
+        let keeper = LeaseKeeper::start(leases, lease);
+        match Self::open_db(store, partition, cfg, cache, epoch, Some(keeper.clone())).await {
+            Ok(w) => Ok(w),
+            Err(e) => {
+                let _ = keeper.release().await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn open_db(
+        store: Arc<dyn ObjectStore>,
+        partition: &str,
+        cfg: &EngineConfig,
+        cache: Option<&BuiltCache>,
+        epoch: u64,
+        keeper: Option<Arc<LeaseKeeper>>,
+    ) -> Result<Arc<Self>> {
+        let db = Arc::new(open_writer(store, partition, &db_options(cfg), cache).await?);
+        let kv: &dyn KvRead = db.as_ref();
+        let now = now_micros();
+        let meta = match kv.get(&Key::CatalogMeta.encode()?).await? {
+            Some(b) => {
+                let m: PartitionMeta = decode_record(&b)?;
+                if m.format_version > FORMAT_VERSION {
+                    return Err(BambooError::Config(format!(
+                        "partition `{partition}` has format version {} (this binary supports {FORMAT_VERSION})",
+                        m.format_version
+                    )));
+                }
+                if m.writer_epoch > epoch {
+                    return Err(BambooError::Fenced(format!(
+                        "partition `{partition}` already written at epoch {} > lease epoch {epoch}",
+                        m.writer_epoch
+                    )));
+                }
+                m
+            }
+            None => PartitionMeta {
+                format_version: FORMAT_VERSION,
+                writer_epoch: 0,
+                partition: partition.to_string(),
+            },
+        };
+        let mut schema = load_schema(kv).await?;
+        let mut batch = WriteBatch::new();
+        let meta = PartitionMeta {
+            writer_epoch: epoch,
+            ..meta
+        };
+        batch.put(Key::CatalogMeta.encode()?, encode_record(&meta)?);
+        if schema.entries.is_empty() {
+            for e in default_schema(now, cfg.default_vec_dims) {
+                batch.put(
+                    Key::Schema {
+                        kind: e.kind,
+                        name: e.name.clone(),
+                    }
+                    .encode()?,
+                    encode_record(&e)?,
+                );
+                schema.entries.push(e);
+            }
+        }
+        let handle = db.write(batch).await.map_err(map_slate_err)?;
+        handle.await_durable().await.map_err(map_slate_err)?;
+        Ok(Arc::new(PartitionWriter {
+            partition: partition.to_string(),
+            db,
+            keeper,
+            state: Arc::new(Mutex::new(WriterState {
+                schema,
+                last_seq: handle.seqnum(),
+            })),
+            cfg: cfg.clone(),
+            epoch,
+        }))
+    }
+
+    pub fn partition(&self) -> &str {
+        &self.partition
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn config(&self) -> &EngineConfig {
+        &self.cfg
+    }
+
+    /// The underlying SlateDB handle (latest state, including the memtable).
+    pub fn db(&self) -> Arc<Db> {
+        self.db.clone()
+    }
+
+    /// A consistent point-in-time snapshot for read-only statements.
+    pub fn snapshot(&self) -> Result<Arc<DbSnapshot>> {
+        self.db.snapshot().map_err(map_slate_err)
+    }
+
+    /// Highest sequence number committed by this writer.
+    pub async fn last_seq(&self) -> u64 {
+        self.state.lock().await.last_seq
+    }
+
+    /// Current schema.
+    pub async fn schema(&self) -> Schema {
+        self.state.lock().await.schema.clone()
+    }
+
+    fn check_lease(&self) -> Result<()> {
+        match &self.keeper {
+            Some(k) => k.check(),
+            None => Ok(()),
+        }
+    }
+
+    /// Start a statement. If `idem` names an unexpired committed transaction,
+    /// its recorded outcome is returned instead (after making sure it is
+    /// durable) and nothing is re-applied.
+    pub async fn begin(&self, idem: Option<IdempotencyKey>) -> Result<Begin> {
+        self.check_lease()?;
+        let guard = self.state.clone().lock_owned().await;
+        self.check_lease()?;
+        let now = now_micros();
+        if let Some(k) = &idem {
+            let kv: &dyn KvRead = self.db.as_ref();
+            if let Some(b) = kv.get(&Key::Tx(k.clone()).encode()?).await? {
+                let rec: TxOutcomeRecord = decode_record(&b)?;
+                if rec.expires_at > now {
+                    drop(guard);
+                    // The original may still be in flight; only report it once durable.
+                    self.db.flush().await.map_err(|e| match map_slate_err(e) {
+                        BambooError::Fenced(m) => BambooError::Fenced(m),
+                        other => BambooError::OutcomeUnknown(other.to_string()),
+                    })?;
+                    let stats = serde_json::from_str::<StoredResult>(&rec.result_json)
+                        .map(|r| r.stats)
+                        .unwrap_or_default();
+                    return Ok(Begin::Duplicate(CommitOutcome {
+                        partition: self.partition.clone(),
+                        seq: rec.seq,
+                        committed_at: rec.committed_at,
+                        deduplicated: true,
+                        result_json: rec.result_json,
+                        stats,
+                    }));
+                }
+            }
+        }
+        let tx = GraphTx::new(
+            self.db.clone() as Arc<dyn KvRead>,
+            guard.schema.clone(),
+            self.cfg.default_vec_dims,
+            now,
+        );
+        Ok(Begin::Fresh(Box::new(WriteTxn {
+            _guard: guard,
+            tx,
+            idem,
+        })))
+    }
+
+    /// Commit a statement atomically and wait for durability.
+    ///
+    /// `result_json` is stored in the `TX/` record and replayed verbatim to
+    /// retries carrying the same idempotency key.
+    pub async fn commit(&self, txn: Box<WriteTxn>, result_json: String) -> Result<CommitOutcome> {
+        let WriteTxn {
+            _guard: mut guard,
+            tx,
+            idem,
+        } = *txn;
+        self.check_lease()?;
+        let stats = tx.stats;
+        let committed_at = tx.now;
+        if tx.is_empty() && idem.is_none() {
+            return Ok(CommitOutcome {
+                partition: self.partition.clone(),
+                seq: guard.last_seq,
+                committed_at,
+                deduplicated: false,
+                result_json,
+                stats,
+            });
+        }
+        let seq = guard.last_seq + 1;
+        let schema = tx.schema.clone();
+        let mut batch = WriteBatch::new();
+        for (k, v) in tx.into_pending() {
+            match v {
+                Some(v) => batch.put(&k, &v),
+                None => batch.delete(&k),
+            }
+        }
+        if let Some(k) = &idem {
+            let rec = TxOutcomeRecord {
+                status: TxStatus::Committed,
+                seq,
+                committed_at,
+                expires_at: committed_at
+                    + i64::try_from(self.cfg.tx_ttl_secs)
+                        .unwrap_or(i64::MAX / 2_000_000)
+                        .saturating_mul(1_000_000),
+                result_json: result_json.clone(),
+            };
+            batch.put(Key::Tx(k.clone()).encode()?, encode_record(&rec)?);
+        }
+        // Explicit, strictly increasing seq so the TX/ record names its own batch.
+        let write_opts = WriteOptions { seqnum: seq };
+        let handle = self
+            .db
+            .write_with_options(batch, &write_opts)
+            .await
+            .map_err(map_slate_err)?;
+        guard.last_seq = handle.seqnum();
+        guard.schema = schema;
+        drop(guard);
+        let timeout = Duration::from_millis(self.cfg.durability_timeout_ms.max(1));
+        match tokio::time::timeout(timeout, handle.await_durable()).await {
+            Ok(Ok(())) => Ok(CommitOutcome {
+                partition: self.partition.clone(),
+                seq: handle.seqnum(),
+                committed_at,
+                deduplicated: false,
+                result_json,
+                stats,
+            }),
+            Ok(Err(e)) => Err(match map_slate_err(e) {
+                BambooError::Fenced(m) => BambooError::Fenced(m),
+                other => BambooError::OutcomeUnknown(other.to_string()),
+            }),
+            Err(_) => Err(BambooError::OutcomeUnknown(format!(
+                "commit seq {seq} not durable within {} ms",
+                timeout.as_millis()
+            ))),
+        }
+    }
+
+    /// Flush everything and release the lease (graceful shutdown).
+    pub async fn close(&self) -> Result<()> {
+        let flush = self.db.flush().await.map_err(map_slate_err);
+        let close = self.db.close().await.map_err(map_slate_err);
+        if let Some(k) = &self.keeper {
+            k.release().await?;
+        }
+        flush.and(close)
+    }
+
+    /// Simulate a crash: stop renewing the lease without releasing it or
+    /// flushing anything still buffered.
+    pub async fn crash(&self) {
+        if let Some(k) = &self.keeper {
+            k.abandon().await;
+        }
+    }
+}
+
+/// Shape of `result_json` written by the executor (stats are replayed).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct StoredResult {
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub rows: Vec<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub stats: WriteStats,
+}

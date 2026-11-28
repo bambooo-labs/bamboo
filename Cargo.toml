@@ -1,13 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/ogm-core",
-  "crates/ogm-storage",
-  "crates/ogm-index",
-  "crates/ogm-cypher",
-  "crates/ogm-engine",
-  "crates/ogm-gateway",
-  "crates/ogm-cli",
+  "crates/bamboo-core",
+  "crates/bamboo-storage",
+  "crates/bamboo-index",
+  "crates/bamboo-cypher",
+  "crates/bamboo-engine",
+  "crates/bamboo-gateway",
+  "crates/bamboo-cli",
+  "crates/bamboo-bench",
 ]
 
 [workspace.package]
@@ -22,12 +23,12 @@ repository = "https://github.com/aronvel/mem-grpah"
 # FoyerHybridCache DbCache. We pin the current SlateDB release and the exact
 # foyer minor that SlateDB itself depends on so the DbCache trait objects line up.
 [workspace.dependencies]
-ogm-core = { path = "crates/ogm-core" }
-ogm-storage = { path = "crates/ogm-storage" }
-ogm-index = { path = "crates/ogm-index" }
-ogm-cypher = { path = "crates/ogm-cypher" }
-ogm-engine = { path = "crates/ogm-engine" }
-ogm-gateway = { path = "crates/ogm-gateway" }
+bamboo-core = { path = "crates/bamboo-core" }
+bamboo-storage = { path = "crates/bamboo-storage" }
+bamboo-index = { path = "crates/bamboo-index" }
+bamboo-cypher = { path = "crates/bamboo-cypher" }
+bamboo-engine = { path = "crates/bamboo-engine" }
+bamboo-gateway = { path = "crates/bamboo-gateway" }
 
 slatedb = { version = "0.18.1", default-features = false, features = ["aws", "foyer", "compression"] }
 foyer = "0.22.6"

@@ -1,12 +1,12 @@
 # Tier 2: Cloudflare R2 / AWS S3 disaggregated profile.
-#   ogm writer    --config config/cloudflare-r2.toml --partition part-01
-#   ogm reader    --config config/cloudflare-r2.toml
-#   ogm compactor --config config/cloudflare-r2.toml --partition part-01
-#   ogm gateway   --config config/cloudflare-r2.toml
+#   bamboo writer    --config config/cloudflare-r2.toml --partition part-01
+#   bamboo reader    --config config/cloudflare-r2.toml
+#   bamboo compactor --config config/cloudflare-r2.toml --partition part-01
+#   bamboo gateway   --config config/cloudflare-r2.toml
 # Credentials come from the standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env vars.
 
 [storage]
-url             = "s3://ogm-memory/prod"
+url             = "s3://bamboo-memory/prod"
 endpoint        = "https://<ACCOUNT_ID>.r2.cloudflarestorage.com" # Empty "" for AWS S3
 region          = "auto"                                          # e.g. "us-east-1" for AWS S3
 path_style      = false
@@ -14,7 +14,7 @@ conditional_put = "etag"
 
 [cache.foyer]
 memory_capacity_mb = 2048                     # 2 GiB L1 RAM hot cache
-nvme_path          = "/var/cache/ogm-foyer"   # Ephemeral local NVMe SSD directory
+nvme_path          = "/var/cache/bamboo-foyer"   # Ephemeral local NVMe SSD directory
 nvme_capacity_gb   = 50                       # 50 GiB L2 warm SST cache
 admission_policy   = "write_on_eviction"      # Use "write_on_insertion" in R2 cache benchmarks
 
@@ -24,7 +24,7 @@ wal_flush_ms      = 100                       # Batches concurrent writes into f
 lease_ttl_ms      = 15000
 require_params    = true
 default_vec_dims  = 768
-embedded_compactor = false                    # run `ogm compactor` as its own role
+embedded_compactor = false                    # run `bamboo compactor` as its own role
 
 [gateway]
 http_listen        = "0.0.0.0:8080"

@@ -1,0 +1,305 @@
+# Bamboo reference
+
+Technical reference for Bamboo (the `bamboo` binary): how it works, the HTTP API, supported openCypher, configuration, on-disk layout and development workflow. For setup, see the [README](../README.md).
+
+## How it works
+
+* **One atomic write per statement.** A statement's vertex and edge records and all of their indexes commit together in a single SlateDB `WriteBatch`: adjacency, label, property, BM25 and int8 vector entries, plus the idempotency record. There are no separate search or vector files.
+* **UUIDv7 everywhere.** Every fact, entity, episode and edge gets its own UUIDv7. Ids carry no type prefixes, come from no central counter and can never change. `SET n.id` is rejected.
+* **History is kept, not overwritten.** `memory.invalidate` closes the old fact and links the new one with `(new)-[:SUPERSEDES]->(old)`. Queries with `as_of` still see the old version.
+* **Hybrid recall.** `memory.recall` runs BM25 and a SIMD int8 vector scan in parallel and fuses them with reciprocal rank fusion. It then expands 1–2 hops through the graph and ranks by score, recency and confidence. Results include entity context and source provenance and are packed into a token budget.
+* **Visibility enforced by the planner.** The caller's scopes (`private`, `team:<id>`, `company`) are checked inside every scan and traversal, so access control never depends on the client's `WHERE` clause.
+* **Safe retries.** Writes carry an idempotency key, so a retry is applied at most once, even across writer failover or a gateway crash.
+* **Single fenced writer per partition.** Writers hold a lease with `If-None-Match` / `If-Match` conditional puts, and SlateDB's own manifest epoch fences a writer that has been replaced.
+* **Stateless readers.** Gateways spread reads across readers with `xxh3` rendezvous hashing, so the same partition keeps hitting the same reader's warm cache, and fail over when a reader dies.
+
+## Repository layout
+
+```text
+crates/
+  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 13 prefixes, config, errors (no I/O)
+  bamboo-index     tokenizer, BM25, 772-byte int8 vectors + AVX2/NEON kernels, RRF ranking (no I/O)
+  bamboo-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
+  bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
+  bamboo-engine    partition writer, readers, graph transactions, executor, memory.* procedures
+  bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out
+  bamboo-cli       the `bamboo` binary
+  bamboo-bench     `bamboo-bench`, the retrieval benchmark harness (LongMemEval); not shipped
+proto/bamboo/v1/gateway.proto   gRPC service definition
+config/                      local-dev.toml (laptop) and cloudflare-r2.toml (cloud)
+```
+
+## Local quick start (detailed)
+
+Requires Rust **1.89+**. You don't need `protoc`: the protobuf definitions are compiled with the pure-Rust `protox`.
+
+```bash
+cargo build --release
+```
+
+```bash
+./target/release/bamboo serve --config config/local-dev.toml
+```
+
+The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`:
+
+```text
+READY role=serve http=127.0.0.1:8080 grpc=127.0.0.1:9090 startup_ms=16
+```
+
+Write a fact with its provenance. `default_vec_dims` is 768 in `local-dev.toml`, so pass 768-float embeddings; leave `embedding` out to use keyword-only recall.
+
+```bash
+curl -s localhost:8080/v1/cypher -H 'content-type: application/json' -d '{
+  "query": "MERGE (e:Entity {name: $svc}) CREATE (f:Fact {text: $text, visibility: \"company\"})-[:ABOUT]->(e), (f)-[:FROM]->(:Episode {source_uri: $src, visibility: \"company\"}) RETURN id(f) AS id",
+  "params": {"svc": "checkout-api", "text": "Arun increased checkout-api timeout to 30 seconds after ERR_504", "src": "jira://OPS-482"},
+  "idempotency_key": "ops-482-update"
+}'
+```
+
+Recall it:
+
+```bash
+curl -s localhost:8080/v1/cypher -H 'content-type: application/json' -d '{
+  "query": "CALL memory.recall($q, null, {hops: 1, token_budget: 2000}) YIELD text, score, entities, sources, via RETURN text, score, entities, sources, via",
+  "params": {"q": "why did checkout-api return ERR_504?"}
+}'
+```
+
+Supersede an older fact while keeping its history:
+
+```cypher
+CALL memory.invalidate($old_id, $new_id, '2026-11-19T14:30:00Z') YIELD edge RETURN edge
+```
+
+## HTTP API
+
+| Endpoint | Description |
+|---|---|
+| `POST /v1/cypher` | Runs one statement. Body fields: `query`, `params`, `partition` / `partitions` (`["*"]` = every partition you may access), `idempotency_key` (or an `Idempotency-Key` header), `temporal` (`"all"`, `"current"` or an RFC 3339 time), `as_of`, `min_seq`. |
+| `GET /v1/health` | Status, role and partitions. |
+| `GET /v1/metrics` | Prometheus text format. |
+
+Send `Authorization: Bearer <token>` with each request. Tokens are configured in `[[gateway.tokens]]` and map to a principal, teams, company scope, admin flag and partition allowlist.
+
+Successful responses look like `{columns, rows, partitions: [{partition, seq}], stats, deduplicated, writes}`. Errors look like `{error: {code, message, retryable}}` and use a matching HTTP status. For example, `SYNTAX` returns 400, `FORBIDDEN` 403, `OUTCOME_UNKNOWN` 503 and `TIMEOUT` 504. Pass the `seq` you received as `min_seq` on a later read to make sure that read sees your write.
+
+The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
+
+## openCypher support
+
+* **Clauses:** `MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN [DISTINCT]`, `ORDER BY`, `SKIP`, `LIMIT`, `UNWIND`, `CREATE`, `MERGE` (with `ON CREATE SET` / `ON MATCH SET`), `SET`, `REMOVE`, `DELETE`, `DETACH DELETE`, `CALL … YIELD`.
+* **Patterns:** `(n:Label {k: $v})-[r:A|B*1..3]->(m)` and incoming or undirected variants. Variable-length paths are capped by `max_hops`.
+* **Expressions:** boolean logic with Cypher's null semantics, comparisons, `IN`, `STARTS WITH` / `ENDS WITH` / `CONTAINS`, `IS [NOT] NULL`, arithmetic, `CASE`, and the aggregates `count/sum/avg/min/max/collect`, along with common scalar functions.
+* **Admin:** `SHOW DATABASES`, `SHOW INDEXES`, `SHOW PROCEDURES`, `CREATE INDEX`, `CREATE FULLTEXT INDEX`, `CREATE VECTOR INDEX`, `DROP INDEX`. Creating or dropping an index requires an admin principal.
+* **Procedures:**
+
+| Procedure | Yields |
+|---|---|
+| `memory.recall(text, vec?, options?)` | `fact, id, text, score, via, entities, sources, tokens, valid_from, valid_to, confidence` |
+| `memory.keyword(text, k?, options?)` | `node, id, score` |
+| `memory.vector(vec, k?, options?)` | `node, id, score` |
+| `memory.invalidate(old_id, new_id, at?)` | `edge, old, new, at` |
+
+  `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `w_rrf`, `w_recency`, `w_confidence`, `half_life_days`.
+
+**Guardrails:**
+* `id` cannot be set or removed.
+* With `require_params = true`, string and list literals are rejected, so values have to be passed as `$parameters`. This stops prompt-injected text from turning into query structure.
+* Every query is subject to `timeout_ms`, `max_rows`, `max_hops` and `max_scanned_keys`.
+* Queries are capped at 1 MiB. Expression trees are capped at 256 levels: nesting, `NOT` and unary-minus chains, `.prop` and `[i]` chains, and each link of an operator chain such as `a + b + c` all count. A deeper query gets a `SYNTAX` error instead of exhausting the stack. `AND`, `OR` and `XOR` chains are built as balanced trees, so `n` conditions add only `⌈log2 n⌉` levels: a filter with thousands of `OR`ed conditions parses fine, though `x IN $list` is simpler for long lists of values.
+
+**Reserved property names:** `visibility`, `owner`, `confidence`, `valid_from` and `valid_to` set record metadata. `embedding` is quantized into the `VEC/` key and is never stored on the vertex itself. `text` is indexed for BM25.
+
+## Running in the cloud
+
+```bash
+export AWS_ACCESS_KEY_ID=...
+export AWS_SECRET_ACCESS_KEY=...
+```
+
+Check the bucket first:
+
+```bash
+bamboo conformance --config config/cloudflare-r2.toml
+```
+
+Then start each role:
+
+```bash
+bamboo writer    --config config/cloudflare-r2.toml --partition part-01 --listen 0.0.0.0:9092
+```
+
+```bash
+bamboo reader    --config config/cloudflare-r2.toml --listen 0.0.0.0:9091
+```
+
+```bash
+bamboo compactor --config config/cloudflare-r2.toml --partition part-01
+```
+
+```bash
+bamboo gateway   --config config/cloudflare-r2.toml
+```
+
+* **Writers** advertise their gRPC endpoint (`gateway.advertise_endpoint`) in `_catalog/leases/<partition>.json`. Gateways read the lease to find the current writer.
+* **Readers** are listed in `gateway.reader_endpoints`.
+* **The gateway** asserts the caller's identity to the writers and readers it forwards to, and authenticates itself with `gateway.engine_token`. Always set this token in production.
+* **`bamboo inspect --config … --prefix V/`** prints the decoded SlateDB keys and values of a partition without modifying anything.
+
+## Configuration
+
+| Section | Key settings |
+|---|---|
+| `[storage]` | `url` (`file:///abs/path`, `s3://bucket/prefix`, `memory://`), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http` |
+| `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
+| `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]` |
+| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token` |
+
+See [`config/local-dev.toml`](../config/local-dev.toml) and [`config/cloudflare-r2.toml`](../config/cloudflare-r2.toml).
+
+> `allow_anonymous` and `anonymous_admin` both default to `true` for single-user local development. Set `allow_anonymous = false` anywhere the server can be reached by others.
+
+## Storage layout
+
+Each partition is one SlateDB database. A key's prefix says what kind of record it holds, and the UUIDv7 says which object it belongs to.
+
+| Prefix | Contents |
+|---|---|
+| `V/{uuid}`, `E/{uuid}` | Vertex and edge records |
+| `AO/{src}/{type}/{dst}/{edge}`, `AI/{dst}/{type}/{src}/{edge}` | Outgoing and incoming adjacency, each with a 17-byte validity header |
+| `LB/{label}/{uuid}`, `PI/{index}/{value}/{uuid}` | Label index and property index |
+| `FT/{term}/{uuid}`, `FT$/{term}`, `FTS/stats` | BM25 postings, document frequencies and corpus statistics |
+| `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` (772 bytes at D = 768) |
+| `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta` | Idempotency records, schema, and format version / writer epoch |
+
+Key encoding rules:
+
+* `V/` holds labels, temporal bounds, visibility and properties (never `embedding`); `E/` holds `src`, `dst`, `rel_type`, temporal bounds and properties. Both are `bincode`, as are `TX/`, `SC/` and `CAT/` values.
+* Tokens embedded in keys (`label`, `rel_type`, index name, `term`) must not contain `/` or NUL.
+* `PI/` values use an order-preserving binary encoding: sign-flipped big-endian `i64`, IEEE-754 total-order `f64`, and escaped NUL-terminated strings.
+* The adjacency header (`EdgeHopHeader`) is `valid_from_micros: i64` + `has_valid_to: u8` + `valid_to_micros: i64`.
+* `FT/` values are `tf: u32, field_len: u32`; `FT$/` is `doc_freq: u32`; `FTS/stats` is `doc_count: u64, total_tokens: u64`.
+
+The physical layout is identical on `file://` and `s3://`:
+
+```text
+<root_prefix>/
+├── _catalog/
+│   ├── databases.json
+│   └── leases/<partition>.json     # If-None-Match: * / If-Match: <etag>
+└── <partition>/                    # managed by unmodified SlateDB
+```
+
+## Algorithms
+
+* **Vector quantization:** embeddings are L2-normalised, then `scale = max|v_i| / 127` and `q_i = clamp(round(v_i / scale), -127, 127)`. The dot product accumulates in `i32` and is multiplied by `scale_q · scale_d` once (AVX2, NEON and 32-lane portable kernels), so it approximates cosine similarity.
+* **BM25:** `k1 = 1.2`, `b = 0.75`, `idf = ln(1 + (N − n_t + 0.5) / (n_t + 0.5))`.
+* **Reciprocal rank fusion:** `rrf(u) = Σ 1 / (60 + rank)`, with 1-based ranks.
+* **Final `memory.recall` score:** `0.65 · rrf̂ + 0.20 · exp(−λ · Δt_days) + 0.15 · confidence`, with `λ = ln 2 / 30`.
+* **Token budget:** a fact costs `⌈bytes / 4⌉` tokens; results are packed greedily (default budget 2,000).
+
+## Dependency notes
+
+| Choice | Reason |
+|---|---|
+| `slatedb = 0.18.1`, `foyer = 0.22.6` | Needed for `DbReader`, `WriteHandle::await_durable` and the `FoyerHybridCache` `DbCache`. `foyer` must match SlateDB's own `foyer` version. |
+| `rust-version = 1.89` | SlateDB and `object_store` need ≥ 1.85; `std::fs::File::lock` (used for local `If-Match`) needs 1.89. |
+| `object_store` via `slatedb::object_store` | The whole workspace compiles against one `object_store` version. |
+| `LocalConditionalStore` wrapper | `object_store`'s `LocalFileSystem` returns `NotImplemented` for `PutMode::Update`; the wrapper adds it with an OS file lock and ETag compare, so lease takeover works on `file://`. |
+| `protox` + `tonic-build` | Protobuf compiled in pure Rust; no system `protoc`. |
+
+## Upgrading from `ogm`
+
+Bamboo was previously named `ogm`. The data format is unchanged, so existing partitions open as they are, but these names changed:
+
+| Before | Now | What to do |
+|---|---|---|
+| `ogm` binary | `bamboo` | Update scripts and service units. |
+| gRPC `ogm.v1.Ogm`, header `x-ogm-code` | `bamboo.v1.Bamboo`, `x-bamboo-code` | Regenerate gRPC clients from `proto/bamboo/v1/gateway.proto`. |
+| Metrics `ogm_*` | `bamboo_*` | Update dashboards and alerts. |
+| Local-dev store `/tmp/ogm-local-dev` | `/tmp/bamboo-local-dev` | Move the data (below), or point `[storage] url` at the old folder. |
+| Lock folder `<root>/.ogm-locks` (`file://` stores) | `<root>/.bamboo-locks` | Stop every `ogm` process before starting `bamboo` on the same store (below). |
+
+Move a local-dev store, with every `ogm` process stopped first:
+
+```bash
+mv /tmp/ogm-local-dev /tmp/bamboo-local-dev
+```
+
+**Never run `ogm` and `bamboo` against the same `file://` store at the same time.** On local folders, writers serialise lease updates through an OS lock in the lock folder, and the two versions use different folders, so they would not exclude each other. After the switch, `<root>/.ogm-locks` can be deleted. Object-storage backends (`s3://`) use conditional puts instead and are not affected.
+
+## Development
+
+Every test runs offline against in-memory or temp-directory storage. Before each commit, run:
+
+```bash
+cargo test --workspace
+```
+
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+```bash
+cargo fmt --check
+```
+
+```bash
+cargo deny check
+```
+
+`cargo deny check` enforces the license policy (no GPL or AGPL) and bans C/C++ storage engines. Every `.rs` file starts with `// SPDX-License-Identifier: Elastic-2.0`, and library code may not use `.unwrap()`, `todo!()` or `unimplemented!()`.
+
+Each phase has its own integration tests: `crates/bamboo-storage/tests/gate2.rs`, `crates/bamboo-engine/tests/gate{3,4,5}.rs`, `crates/bamboo-gateway/tests/gate6.rs` and `crates/bamboo-cli/tests/cli.rs`.
+
+Beyond the gates:
+
+* `crates/bamboo-cypher/tests/robustness.rs`: fuzzing and stack-depth limits for the lexer, parser and planner.
+* `crates/bamboo-engine/tests/{expressions,queries,helpers}.rs`: Cypher semantics (null handling, NaN, overflow, every operator and function), aggregates and ordering, and the engine helpers.
+* `crates/bamboo-gateway/tests/units.rs`: the HTTP/gRPC transport layer, tested against a mock service.
+
+### Coverage
+
+Line coverage is **89.5%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+
+| Crate | Line coverage |
+|---|---|
+| `bamboo-core` | 95.3% |
+| `bamboo-index` | 97.5% |
+| `bamboo-storage` | 87.1% |
+| `bamboo-cypher` | 92.6% |
+| `bamboo-engine` | 87.6% |
+| `bamboo-gateway` | 93.8% |
+| `bamboo-cli` | 53.3% |
+| `bamboo-bench` | 94.3% |
+| **Total** | **89.5%** |
+
+`bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
+
+```bash
+cargo install cargo-llvm-cov
+```
+
+```bash
+cargo llvm-cov --workspace --summary-only
+```
+
+CI runs the same command on every push and pull request. The coverage job fails if line coverage drops below 89%. When coverage changes, update the badge in [`README.md`](../README.md) and the table above.
+
+## Phase 1 scope
+
+Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion connectors, consolidation daemons and org hierarchies. Vector search scans `VEC/` directly.
+
+### Known limitations
+
+* mTLS client principals (bearer tokens only today).
+* Vector recall is an exact SIMD scan of `VEC/` (no `VI/` clustering); scans are materialised per call and bounded by `max_scanned_keys`.
+* Fulltext indexing covers the `text` property; vector indexing covers `embedding`, with the dimension fixed per deployment by `default_vec_dims`.
+* Cypher subset: no `UNION`, named paths, list comprehensions or pattern predicates in `WHERE`; aggregates must be top-level projection items.
+* `DbReader` reads follow the reader's latest manifest/WAL view rather than an explicitly pinned checkpoint.
+* Cross-partition fan-out (`partitions: ["*"]`) concatenates per-partition results and re-sorts only by a `score` column: `ORDER BY`, `LIMIT`/`SKIP` and aggregates apply per partition, not globally.
+* `temporal: "current"` admits facts whose `valid_from` is in the future, and `valid_to` may be set earlier than `valid_from`.
+* No implicit conversions: `'a' + 1` and `1 + [2]` are type errors (use `toString()` or list literals); `toInteger('4.2')` returns `null`.
+* `-9223372036854775808` (`i64::MIN`) cannot be written as a literal; pass it as a parameter.
+* `memory.recall`: the recency term (`w_recency` 0.20, 30-day half-life) can outweigh relevance because RRF compresses relevance into ranks, and `as_of` couples the time-travel filter with the recency reference. See the findings in [`bench/longmemeval`](../bench/longmemeval/README.md#findings-for-bamboo). Candidates: a lower default weight or longer half-life, score-aware fusion, and a separate `recency_at` option.

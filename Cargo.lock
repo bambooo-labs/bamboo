@@ -256,6 +256,145 @@ dependencies = [
 ]
 
 [[package]]
+name = "bamboo-bench"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "bamboo-core",
+ "bamboo-engine",
+ "clap",
+ "futures",
+ "serde",
+ "serde_json",
+ "slatedb",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "bamboo-cli"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "bamboo-core",
+ "bamboo-engine",
+ "bamboo-gateway",
+ "bamboo-storage",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "bamboo-core"
+version = "0.2.0"
+dependencies = [
+ "bincode",
+ "chrono",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
+ "uuid",
+]
+
+[[package]]
+name = "bamboo-cypher"
+version = "0.2.0"
+dependencies = [
+ "bamboo-core",
+ "proptest",
+ "serde",
+]
+
+[[package]]
+name = "bamboo-engine"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "bamboo-core",
+ "bamboo-cypher",
+ "bamboo-index",
+ "bamboo-storage",
+ "bincode",
+ "bytes",
+ "chrono",
+ "futures",
+ "proptest",
+ "serde",
+ "serde_json",
+ "slatedb",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bamboo-gateway"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bamboo-core",
+ "bamboo-cypher",
+ "bamboo-engine",
+ "bamboo-storage",
+ "bytes",
+ "chrono",
+ "futures",
+ "http-body-util",
+ "prost",
+ "protox",
+ "serde",
+ "serde_json",
+ "slatedb",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-build",
+ "tower 0.5.3",
+ "tracing",
+ "uuid",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "bamboo-index"
+version = "0.2.0"
+dependencies = [
+ "bamboo-core",
+ "proptest",
+ "uuid",
+]
+
+[[package]]
+name = "bamboo-storage"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "bamboo-core",
+ "bytes",
+ "chrono",
+ "foyer",
+ "futures",
+ "serde",
+ "serde_json",
+ "slatedb",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1850,129 +1989,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-time",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "ogm-cli"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "clap",
- "ogm-core",
- "ogm-engine",
- "ogm-gateway",
- "ogm-storage",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "ogm-core"
-version = "0.2.0"
-dependencies = [
- "bincode",
- "chrono",
- "proptest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "toml",
- "uuid",
-]
-
-[[package]]
-name = "ogm-cypher"
-version = "0.2.0"
-dependencies = [
- "ogm-core",
- "proptest",
- "serde",
-]
-
-[[package]]
-name = "ogm-engine"
-version = "0.2.0"
-dependencies = [
- "async-trait",
- "bincode",
- "bytes",
- "chrono",
- "futures",
- "ogm-core",
- "ogm-cypher",
- "ogm-index",
- "ogm-storage",
- "proptest",
- "serde",
- "serde_json",
- "slatedb",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "ogm-gateway"
-version = "0.2.0"
-dependencies = [
- "async-trait",
- "axum",
- "bytes",
- "chrono",
- "futures",
- "http-body-util",
- "ogm-core",
- "ogm-cypher",
- "ogm-engine",
- "ogm-storage",
- "prost",
- "protox",
- "serde",
- "serde_json",
- "slatedb",
- "tempfile",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-build",
- "tower 0.5.3",
- "tracing",
- "uuid",
- "xxhash-rust",
-]
-
-[[package]]
-name = "ogm-index"
-version = "0.2.0"
-dependencies = [
- "ogm-core",
- "proptest",
- "uuid",
-]
-
-[[package]]
-name = "ogm-storage"
-version = "0.2.0"
-dependencies = [
- "async-trait",
- "bytes",
- "chrono",
- "foyer",
- "futures",
- "ogm-core",
- "serde",
- "serde_json",
- "slatedb",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
 ]
 
 [[package]]

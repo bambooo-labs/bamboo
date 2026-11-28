@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: Elastic-2.0
+//! `bamboo` — the single unified binary (crate `bamboo-cli`).
+//!
+//! * `bamboo serve`       — Gateway + Writer + Reader + Compactor in one process (Tier 1)
+//! * `bamboo gateway`     — stateless HTTP/2 + gRPC gateway (Tier 2)
+//! * `bamboo writer`      — fenced partition writer (Tier 2)
+//! * `bamboo reader`      — stateless reader (Tier 2)
+//! * `bamboo compactor`   — standalone compactor + GC (Tier 2)
+//! * `bamboo conformance` — 8-check storage conformance suite
+//! * `bamboo inspect`     — dump decoded SlateDB keys/values
+
+mod inspect;
+
+use anyhow::{bail, Context, Result};
+use bamboo_core::config::BambooConfig;
+use bamboo_engine::writer::WriterIdentity;
+use bamboo_engine::Engine;
+use bamboo_gateway::auth::Authenticator;
+use bamboo_gateway::grpc::{bind, serve_grpc, GrpcAuth, GrpcService};
+use bamboo_gateway::http::{serve_http, AppState};
+use bamboo_gateway::metrics::Metrics;
+use bamboo_gateway::router::Router;
+use bamboo_gateway::service::EngineService;
+use bamboo_storage::backend::{build_object_store, StorageBackend};
+use bamboo_storage::cache::{build_db_cache, BuiltCache};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "bamboo",
+    version,
+    about = "Bamboo: graph memory for AI agents, running on object storage"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Gateway + Writer + Reader + Compactor in one process (local macOS/Linux).
+    Serve {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Stateless gateway: routes writes to leased writers, reads to readers.
+    Gateway {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Fenced partition writer serving gRPC to gateways.
+    Writer {
+        #[arg(long)]
+        config: PathBuf,
+        /// Partitions to own (default: all configured).
+        #[arg(long)]
+        partition: Vec<String>,
+        #[arg(long, default_value = "127.0.0.1:9092")]
+        listen: String,
+    },
+    /// Stateless reader serving gRPC to gateways.
+    Reader {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        partition: Vec<String>,
+        #[arg(long, default_value = "127.0.0.1:9091")]
+        listen: String,
+    },
+    /// Standalone compactor and garbage collector.
+    Compactor {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        partition: Vec<String>,
+        #[arg(long, default_value_t = 60)]
+        gc_interval_secs: u64,
+    },
+    /// Validate a storage backend (local, S3, R2, SeaweedFS, RustFS).
+    Conformance {
+        #[arg(long)]
+        config: PathBuf,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dump decoded keys/values of a partition (read-only).
+    Inspect {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, default_value = "")]
+        prefix: String,
+        #[arg(long)]
+        partition: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+}
+
+fn load(config: &PathBuf) -> Result<BambooConfig> {
+    BambooConfig::load(config).with_context(|| format!("loading {}", config.display()))
+}
+
+fn storage(cfg: &BambooConfig) -> Result<StorageBackend> {
+    Ok(build_object_store(&cfg.storage)?)
+}
+
+async fn cache(cfg: &BambooConfig) -> Result<BuiltCache> {
+    let c = build_db_cache(&cfg.cache.foyer).await?;
+    tracing::info!(tiers = ?c.tiers, "foyer cache ready");
+    Ok(c)
+}
+
+fn partitions_or_all(cfg: &BambooConfig, p: &[String]) -> Result<Vec<String>> {
+    if p.is_empty() {
+        return Ok(cfg.engine.partitions.clone());
+    }
+    for x in p {
+        if !cfg.engine.partitions.contains(x) {
+            bail!("partition `{x}` is not configured in engine.partitions");
+        }
+    }
+    Ok(p.to_vec())
+}
+
+/// Shutdown channel triggered by Ctrl-C / SIGTERM.
+fn shutdown_channel() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut term =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let _ = tokio::signal::ctrl_c().await;
+                        let _ = tx.send(true);
+                        return;
+                    }
+                };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        tracing::info!("shutdown requested");
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+async fn on_shutdown(mut rx: watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn identity(endpoint: String) -> WriterIdentity {
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "host".into());
+    WriterIdentity {
+        holder: format!("{host}-{}-{}", std::process::id(), uuid::Uuid::now_v7()),
+        endpoint,
+        lease_wait: Duration::from_secs(60),
+    }
+}
+
+async fn run_front_ends(
+    cfg: &BambooConfig,
+    svc: Arc<dyn bamboo_gateway::QueryService>,
+    role: &str,
+    started: Instant,
+    rx: watch::Receiver<bool>,
+) -> Result<()> {
+    let auth = Arc::new(Authenticator::from_config(&cfg.gateway));
+    let metrics = Arc::new(Metrics::default());
+    let (http_l, http_addr) = bind(&cfg.gateway.http_listen).await?;
+    let (grpc_l, grpc_addr) = bind(&cfg.gateway.grpc_listen).await?;
+    let state = AppState {
+        svc: svc.clone(),
+        auth: auth.clone(),
+        metrics: metrics.clone(),
+    };
+    let grpc = GrpcService::new(svc, GrpcAuth::Users(auth), metrics);
+    let http_task = tokio::spawn(serve_http(http_l, state, on_shutdown(rx.clone())));
+    let grpc_task = tokio::spawn(serve_grpc(grpc_l, grpc, on_shutdown(rx.clone())));
+    // Machine-readable readiness line (used by tests and supervisors).
+    println!(
+        "READY role={role} http={http_addr} grpc={grpc_addr} startup_ms={}",
+        started.elapsed().as_millis()
+    );
+    tracing::info!(%http_addr, %grpc_addr, "{role} ready");
+    let (h, g) = tokio::join!(http_task, grpc_task);
+    h??;
+    g??;
+    Ok(())
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let started = Instant::now();
+    match cli.cmd {
+        Cmd::Serve { config } => {
+            let cfg = load(&config)?;
+            let backend = storage(&cfg)?;
+            let cache = cache(&cfg).await?;
+            let parts = cfg.engine.partitions.clone();
+            let engine = Arc::new(
+                Engine::open_writers(
+                    backend.store.clone(),
+                    &cfg,
+                    Some(&cache),
+                    identity(String::new()),
+                    &parts,
+                )
+                .await?,
+            );
+            let router = Router::new(
+                Some(engine.clone()),
+                Some(backend.store.clone()),
+                parts,
+                Vec::new(),
+                String::new(),
+            );
+            let rx = shutdown_channel();
+            let res = run_front_ends(&cfg, Arc::new(router), "serve", started, rx).await;
+            engine.close().await?;
+            cache.cache.close().await.ok();
+            res
+        }
+        Cmd::Gateway { config } => {
+            let cfg = load(&config)?;
+            let backend = storage(&cfg)?;
+            let router = Router::new(
+                None,
+                Some(backend.store.clone()),
+                cfg.engine.partitions.clone(),
+                cfg.gateway.reader_endpoints.clone(),
+                cfg.gateway.engine_token.clone(),
+            );
+            run_front_ends(
+                &cfg,
+                Arc::new(router),
+                "gateway",
+                started,
+                shutdown_channel(),
+            )
+            .await
+        }
+        Cmd::Writer {
+            config,
+            partition,
+            listen,
+        } => {
+            let cfg = load(&config)?;
+            let parts = partitions_or_all(&cfg, &partition)?;
+            let backend = storage(&cfg)?;
+            let cache = cache(&cfg).await?;
+            let (listener, addr) = bind(&listen).await?;
+            let endpoint = if cfg.gateway.advertise_endpoint.is_empty() {
+                format!("http://{addr}")
+            } else {
+                cfg.gateway.advertise_endpoint.clone()
+            };
+            bamboo_storage::lease::ensure_catalog(&backend.store, &cfg.engine.partitions).await?;
+            let engine = Arc::new(
+                Engine::open_writers(
+                    backend.store.clone(),
+                    &cfg,
+                    Some(&cache),
+                    identity(endpoint.clone()),
+                    &parts,
+                )
+                .await?,
+            );
+            serve_engine(&cfg, engine.clone(), "writer", listener, started).await?;
+            engine.close().await?;
+            cache.cache.close().await.ok();
+            Ok(())
+        }
+        Cmd::Reader {
+            config,
+            partition,
+            listen,
+        } => {
+            let cfg = load(&config)?;
+            let parts = partitions_or_all(&cfg, &partition)?;
+            let backend = storage(&cfg)?;
+            let cache = cache(&cfg).await?;
+            let (listener, _) = bind(&listen).await?;
+            let engine = Arc::new(
+                Engine::open_readers(
+                    backend.store.clone(),
+                    &cfg,
+                    Some(&cache),
+                    &parts,
+                    Duration::from_secs(60),
+                )
+                .await?,
+            );
+            serve_engine(&cfg, engine.clone(), "reader", listener, started).await?;
+            engine.close().await?;
+            cache.cache.close().await.ok();
+            Ok(())
+        }
+        Cmd::Compactor {
+            config,
+            partition,
+            gc_interval_secs,
+        } => {
+            let cfg = load(&config)?;
+            let parts = partitions_or_all(&cfg, &partition)?;
+            let backend = storage(&cfg)?;
+            let rx = shutdown_channel();
+            let mut tasks = Vec::new();
+            for p in parts {
+                let store = backend.store.clone();
+                let rx = rx.clone();
+                tasks.push(tokio::spawn(async move {
+                    bamboo_engine::compactor::run_compactor_until(
+                        store,
+                        &p,
+                        Duration::from_secs(gc_interval_secs.max(1)),
+                        on_shutdown(rx),
+                    )
+                    .await
+                }));
+            }
+            println!(
+                "READY role=compactor startup_ms={}",
+                started.elapsed().as_millis()
+            );
+            for t in tasks {
+                t.await??;
+            }
+            Ok(())
+        }
+        Cmd::Conformance { config, json } => {
+            let cfg = load(&config)?;
+            let backend = storage(&cfg)?;
+            let report = bamboo_storage::conformance::run_conformance(backend.store.clone()).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render());
+            }
+            if !report.passed() {
+                bail!("storage backend failed conformance");
+            }
+            Ok(())
+        }
+        Cmd::Inspect {
+            config,
+            prefix,
+            partition,
+            limit,
+        } => {
+            let cfg = load(&config)?;
+            let backend = storage(&cfg)?;
+            let p = match partition {
+                Some(p) => p,
+                None => cfg
+                    .engine
+                    .partitions
+                    .first()
+                    .cloned()
+                    .context("no partitions configured")?,
+            };
+            let opts = bamboo_storage::db::DbOptions::default();
+            let reader =
+                bamboo_storage::db::open_reader(backend.store.clone(), &p, &opts, None).await?;
+            let kv: &dyn bamboo_engine::kv::KvRead = &reader;
+            let entries = kv.scan_prefix(prefix.as_bytes(), limit).await?;
+            for (k, v) in &entries {
+                println!("{}", inspect::describe(k, v));
+            }
+            eprintln!(
+                "{} entr{} under `{prefix}` in {p}",
+                entries.len(),
+                if entries.len() == 1 { "y" } else { "ies" }
+            );
+            reader.close().await.ok();
+            Ok(())
+        }
+    }
+}
+
+async fn serve_engine(
+    cfg: &BambooConfig,
+    engine: Arc<Engine>,
+    role: &str,
+    listener: tokio::net::TcpListener,
+    started: Instant,
+) -> Result<()> {
+    if cfg.gateway.engine_token.is_empty() {
+        tracing::warn!(
+            "gateway.engine_token is empty: this {role} trusts any caller's asserted principal"
+        );
+    }
+    let addr = listener.local_addr()?;
+    let svc = Arc::new(EngineService::new(engine, role));
+    let grpc = GrpcService::new(
+        svc,
+        GrpcAuth::Internal {
+            engine_token: cfg.gateway.engine_token.clone(),
+        },
+        Arc::new(Metrics::default()),
+    );
+    println!(
+        "READY role={role} grpc={addr} startup_ms={}",
+        started.elapsed().as_millis()
+    );
+    serve_grpc(listener, grpc, on_shutdown(shutdown_channel())).await?;
+    Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,slatedb=warn,foyer=warn"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+    let cli = Cli::parse();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: cannot start runtime: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(run(cli)) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partitions_default_to_all_configured_and_must_exist() {
+        let mut cfg = BambooConfig::in_memory();
+        cfg.engine.partitions = vec!["p1".into(), "p2".into()];
+        assert_eq!(partitions_or_all(&cfg, &[]).unwrap(), vec!["p1", "p2"]);
+        assert_eq!(partitions_or_all(&cfg, &["p2".into()]).unwrap(), vec!["p2"]);
+        let e = partitions_or_all(&cfg, &["p2".into(), "p9".into()]).unwrap_err();
+        assert!(e.to_string().contains("`p9`"), "{e}");
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+}

@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Elastic-2.0
+//! `bamboo-storage`: object store construction, foyer caching, SlateDB handles,
+//! writer leases and the storage conformance suite.
+//!
+//! * [`backend`]     — `file://`, `s3://`, `memory://` object stores
+//! * [`cache`]       — foyer L1 RAM / L2 NVMe `DbCache`
+//! * [`db`]          — SlateDB writer, reader, compactor, GC wrappers
+//! * [`lease`]       — `_catalog/leases/<partition>.json` epoch fencing
+//! * [`conformance`] — 8-check backend conformance runner
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::todo,
+    clippy::unimplemented
+)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod backend;
+pub mod cache;
+pub mod conformance;
+pub mod db;
+pub mod lease;
+
+pub use slatedb;
+pub use slatedb::object_store;
