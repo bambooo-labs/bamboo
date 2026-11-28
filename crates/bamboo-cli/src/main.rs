@@ -8,11 +8,16 @@
 //! * `bamboo compactor`   — standalone compactor + GC (Tier 2)
 //! * `bamboo conformance` — 8-check storage conformance suite
 //! * `bamboo inspect`     — dump decoded SlateDB keys/values
+//! * `bamboo doctor`      — check configuration, storage and ports
+//!
+//! A config file is optional: see [`settings`] for how flags, `BAMBOO_*`
+//! environment variables, the file and defaults combine.
 
 mod inspect;
+mod settings;
 
 use anyhow::{bail, Context, Result};
-use bamboo_core::config::BambooConfig;
+use bamboo_core::config::{BambooConfig, Exposure};
 use bamboo_engine::writer::WriterIdentity;
 use bamboo_engine::Engine;
 use bamboo_gateway::auth::Authenticator;
@@ -24,7 +29,7 @@ use bamboo_gateway::service::EngineService;
 use bamboo_storage::backend::{build_object_store, StorageBackend};
 use bamboo_storage::cache::{build_db_cache, BuiltCache};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use settings::{Listen, Source};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -44,18 +49,22 @@ struct Cli {
 enum Cmd {
     /// Gateway + Writer + Reader + Compactor in one process (local macOS/Linux).
     Serve {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
+        #[command(flatten)]
+        listen: Listen,
     },
     /// Stateless gateway: routes writes to leased writers, reads to readers.
     Gateway {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
+        #[command(flatten)]
+        listen: Listen,
     },
     /// Fenced partition writer serving gRPC to gateways.
     Writer {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
         /// Partitions to own (default: all configured).
         #[arg(long)]
         partition: Vec<String>,
@@ -64,8 +73,8 @@ enum Cmd {
     },
     /// Stateless reader serving gRPC to gateways.
     Reader {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
         #[arg(long)]
         partition: Vec<String>,
         #[arg(long, default_value = "127.0.0.1:9091")]
@@ -73,8 +82,8 @@ enum Cmd {
     },
     /// Standalone compactor and garbage collector.
     Compactor {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
         #[arg(long)]
         partition: Vec<String>,
         #[arg(long, default_value_t = 60)]
@@ -82,16 +91,16 @@ enum Cmd {
     },
     /// Validate a storage backend (local, S3, R2, SeaweedFS, RustFS).
     Conformance {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Dump decoded keys/values of a partition (read-only).
     Inspect {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
         #[arg(long, default_value = "")]
         prefix: String,
         #[arg(long)]
@@ -99,14 +108,39 @@ enum Cmd {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Check the configuration, storage access, ports and exposure.
+    Doctor {
+        #[command(flatten)]
+        src: Source,
+        #[command(flatten)]
+        listen: Listen,
+    },
 }
 
-fn load(config: &PathBuf) -> Result<BambooConfig> {
-    BambooConfig::load(config).with_context(|| format!("loading {}", config.display()))
+fn load(src: &Source, listen: &Listen) -> Result<BambooConfig> {
+    let l = settings::load(src, listen)?;
+    match &l.data_dir {
+        Some(d) => tracing::info!(
+            storage = %l.cfg.storage.redacted_url(),
+            "no storage configured; using the data folder {}",
+            d.display()
+        ),
+        None => tracing::info!(storage = %l.cfg.storage.redacted_url(), "storage"),
+    }
+    Ok(l.cfg)
 }
 
-fn storage(cfg: &BambooConfig) -> Result<StorageBackend> {
-    Ok(build_object_store(&cfg.storage)?)
+/// Build the object store; for remote buckets, fail fast if conditional
+/// writes do not work instead of failing later at lease takeover.
+async fn storage(cfg: &BambooConfig) -> Result<StorageBackend> {
+    let b = build_object_store(&cfg.storage)?;
+    if !b.is_local() {
+        bamboo_storage::conformance::preflight(&b.store)
+            .await
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("storage `{}`", cfg.storage.redacted_url()))?;
+    }
+    Ok(b)
 }
 
 async fn cache(cfg: &BambooConfig) -> Result<BuiltCache> {
@@ -208,9 +242,10 @@ async fn run_front_ends(
 async fn run(cli: Cli) -> Result<()> {
     let started = Instant::now();
     match cli.cmd {
-        Cmd::Serve { config } => {
-            let cfg = load(&config)?;
-            let backend = storage(&cfg)?;
+        Cmd::Serve { src, listen } => {
+            let cfg = load(&src, &listen)?;
+            cfg.check_exposure(Exposure::Gateway)?;
+            let backend = storage(&cfg).await?;
             let cache = cache(&cfg).await?;
             let parts = cfg.engine.partitions.clone();
             let engine = Arc::new(
@@ -236,9 +271,10 @@ async fn run(cli: Cli) -> Result<()> {
             cache.cache.close().await.ok();
             res
         }
-        Cmd::Gateway { config } => {
-            let cfg = load(&config)?;
-            let backend = storage(&cfg)?;
+        Cmd::Gateway { src, listen } => {
+            let cfg = load(&src, &listen)?;
+            cfg.check_exposure(Exposure::Gateway)?;
+            let backend = storage(&cfg).await?;
             let router = Router::new(
                 None,
                 Some(backend.store.clone()),
@@ -256,13 +292,14 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Cmd::Writer {
-            config,
+            src,
             partition,
             listen,
         } => {
-            let cfg = load(&config)?;
+            let cfg = load(&src, &Listen::default())?;
+            cfg.check_exposure(Exposure::EngineRole { listen: &listen })?;
             let parts = partitions_or_all(&cfg, &partition)?;
-            let backend = storage(&cfg)?;
+            let backend = storage(&cfg).await?;
             let cache = cache(&cfg).await?;
             let (listener, addr) = bind(&listen).await?;
             let endpoint = if cfg.gateway.advertise_endpoint.is_empty() {
@@ -287,13 +324,14 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Reader {
-            config,
+            src,
             partition,
             listen,
         } => {
-            let cfg = load(&config)?;
+            let cfg = load(&src, &Listen::default())?;
+            cfg.check_exposure(Exposure::EngineRole { listen: &listen })?;
             let parts = partitions_or_all(&cfg, &partition)?;
-            let backend = storage(&cfg)?;
+            let backend = storage(&cfg).await?;
             let cache = cache(&cfg).await?;
             let (listener, _) = bind(&listen).await?;
             let engine = Arc::new(
@@ -312,13 +350,13 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Compactor {
-            config,
+            src,
             partition,
             gc_interval_secs,
         } => {
-            let cfg = load(&config)?;
+            let cfg = load(&src, &Listen::default())?;
             let parts = partitions_or_all(&cfg, &partition)?;
-            let backend = storage(&cfg)?;
+            let backend = storage(&cfg).await?;
             let rx = shutdown_channel();
             let mut tasks = Vec::new();
             for p in parts {
@@ -343,9 +381,10 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Conformance { config, json } => {
-            let cfg = load(&config)?;
-            let backend = storage(&cfg)?;
+        Cmd::Conformance { src, json } => {
+            let cfg = load(&src, &Listen::default())?;
+            // No preflight here: the full suite reports each check itself.
+            let backend = build_object_store(&cfg.storage)?;
             let report = bamboo_storage::conformance::run_conformance(backend.store.clone()).await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -358,13 +397,13 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Inspect {
-            config,
+            src,
             prefix,
             partition,
             limit,
         } => {
-            let cfg = load(&config)?;
-            let backend = storage(&cfg)?;
+            let cfg = load(&src, &Listen::default())?;
+            let backend = build_object_store(&cfg.storage)?;
             let p = match partition {
                 Some(p) => p,
                 None => cfg
@@ -390,6 +429,14 @@ async fn run(cli: Cli) -> Result<()> {
             reader.close().await.ok();
             Ok(())
         }
+        Cmd::Doctor { src, listen } => {
+            let (report, healthy) = settings::doctor(&src, &listen).await;
+            print!("{report}");
+            if !healthy {
+                bail!("bamboo doctor found problems (see [FAIL] lines above)");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -401,9 +448,8 @@ async fn serve_engine(
     started: Instant,
 ) -> Result<()> {
     if cfg.gateway.engine_token.is_empty() {
-        tracing::warn!(
-            "gateway.engine_token is empty: this {role} trusts any caller's asserted principal"
-        );
+        // Only reachable on loopback (`check_exposure` refused anything else).
+        tracing::warn!("no engine token: this {role} trusts any local caller's asserted principal");
     }
     let addr = listener.local_addr()?;
     let svc = Arc::new(EngineService::new(engine, role));

@@ -38,10 +38,10 @@ cargo build --release
 ```
 
 ```bash
-./target/release/bamboo serve --config config/local-dev.toml
+./target/release/bamboo serve
 ```
 
-The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`:
+No config file is needed (`--config config/local-dev.toml` applies the same defaults). The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`:
 
 ```text
 READY role=serve http=127.0.0.1:8080 grpc=127.0.0.1:9090 startup_ms=16
@@ -145,20 +145,56 @@ bamboo gateway   --config config/cloudflare-r2.toml
 * **Writers** advertise their gRPC endpoint (`gateway.advertise_endpoint`) in `_catalog/leases/<partition>.json`. Gateways read the lease to find the current writer.
 * **Readers** are listed in `gateway.reader_endpoints`.
 * **The gateway** asserts the caller's identity to the writers and readers it forwards to, and authenticates itself with `gateway.engine_token`. Always set this token in production.
+* **Writers and readers** that listen on anything other than localhost refuse to start without an engine token (`BAMBOO_ENGINE_TOKEN` or `gateway.engine_token`).
 * **`bamboo inspect --config … --prefix V/`** prints the decoded SlateDB keys and values of a partition without modifying anything.
+* **`bamboo doctor`** checks the configuration, storage access (including conditional writes), ports and exposure, and prints one line per check.
 
 ## Configuration
 
 | Section | Key settings |
 |---|---|
-| `[storage]` | `url` (`file:///abs/path`, `s3://bucket/prefix`, `memory://`), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http` |
+| `[storage]` | `url` (a connection string, see below), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http`. Optional. |
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
 | `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]` |
-| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token` |
+| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token` |
 
 See [`config/local-dev.toml`](../config/local-dev.toml) and [`config/cloudflare-r2.toml`](../config/cloudflare-r2.toml).
 
-> `allow_anonymous` and `anonymous_admin` both default to `true` for single-user local development. Set `allow_anonymous = false` anywhere the server can be reached by others.
+### Connection strings
+
+| Connection string | Storage |
+|---|---|
+| `file:///abs/path`, or just `/abs/path` | Local folder |
+| `s3://bucket/prefix?region=us-east-1` | AWS S3 |
+| `r2://ACCOUNT_ID/bucket/prefix` | Cloudflare R2 (endpoint `https://ACCOUNT_ID.r2.cloudflarestorage.com`, region `auto`) |
+| `s3://bucket/prefix?endpoint=http://host:8333&path_style=true` | SeaweedFS, RustFS, MinIO |
+| `memory://` | In-process memory, for tests |
+
+Parameters: `region`, `endpoint`, `path_style`, `allow_http`; they override the matching `[storage]` fields, and unknown ones are rejected. An `http://` endpoint turns on `allow_http`. Credentials come from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` or the platform's instance and workload roles; `s3://KEY:SECRET@bucket/…` also works (percent-encode `/` and `+` in the secret) and is always printed as `s3://***@bucket/…`.
+
+On startup with a bucket, `serve` and `writer` first try a conditional create, an `If-Match` update and a stale `If-Match`, and stop with an explanation if the bucket does not support them.
+
+### Where settings come from
+
+Highest first: command-line flags (`--storage`, `--http`, `--grpc`), then environment variables, then the config file (`--config` or `BAMBOO_CONFIG`), then defaults.
+
+| Variable | Sets |
+|---|---|
+| `BAMBOO_CONFIG` | Config file path |
+| `BAMBOO_STORAGE_URL` | `[storage] url` |
+| `BAMBOO_HTTP_LISTEN`, `BAMBOO_GRPC_LISTEN` | `gateway.http_listen`, `gateway.grpc_listen` |
+| `BAMBOO_ENGINE_TOKEN` | `gateway.engine_token` |
+| `BAMBOO_ADVERTISE_ENDPOINT` | `gateway.advertise_endpoint` |
+| `BAMBOO_PARTITIONS` | `engine.partitions` (comma-separated) |
+| `BAMBOO_CACHE_DIR`, `BAMBOO_CACHE_GB` | `cache.foyer.nvme_path`, `nvme_capacity_gb` (a directory alone enables a 10 GB disk cache) |
+| `BAMBOO_DATA_DIR` | The default data folder (see below) |
+
+When no storage is set anywhere, memory goes to `<data folder>/data`, where the data folder is `BAMBOO_DATA_DIR`, else `~/Library/Application Support/bamboo` on macOS and `$XDG_DATA_HOME/bamboo` or `~/.local/share/bamboo` on Linux.
+
+### Safety checks at startup
+
+* `serve` and `gateway` allow anonymous access only while both listeners are on localhost. On any other address they refuse to start unless `allow_anonymous = false` (with `[[gateway.tokens]]`) or, deliberately, `allow_anonymous_remote = true`. Anonymous callers are administrators by default (`anonymous_admin`), so this matters.
+* `writer` and `reader` refuse a non-localhost `--listen` without an engine token, because they trust the principal the gateway asserts.
 
 ## Storage layout
 
@@ -261,19 +297,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **89.5%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+Line coverage is **90.4%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
 
 | Crate | Line coverage |
 |---|---|
-| `bamboo-core` | 95.3% |
-| `bamboo-index` | 97.5% |
-| `bamboo-storage` | 87.1% |
-| `bamboo-cypher` | 92.6% |
-| `bamboo-engine` | 87.6% |
-| `bamboo-gateway` | 93.8% |
-| `bamboo-cli` | 53.3% |
-| `bamboo-bench` | 94.3% |
-| **Total** | **89.5%** |
+| `bamboo-core` | 96.2% |
+| `bamboo-index` | 97.6% |
+| `bamboo-storage` | 89.0% |
+| `bamboo-cypher` | 92.4% |
+| `bamboo-engine` | 88.6% |
+| `bamboo-gateway` | 94.5% |
+| `bamboo-cli` | 64.6% |
+| `bamboo-bench` | 95.0% |
+| **Total** | **90.4%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 

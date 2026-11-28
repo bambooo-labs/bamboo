@@ -9,6 +9,9 @@ use std::path::Path;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BambooConfig {
+    /// Optional: without it the connection string comes from `--storage`,
+    /// `BAMBOO_STORAGE_URL`, or the platform data folder.
+    #[serde(default = "StorageConfig::unset")]
     pub storage: StorageConfig,
     #[serde(default)]
     pub cache: CacheConfig,
@@ -41,6 +44,117 @@ impl BambooConfig {
                 ..StorageConfig::default()
             },
             ..BambooConfig::default()
+        }
+    }
+
+    /// Defaults with no storage chosen yet (the starting point when no
+    /// config file is given). Unlike `Default`, storage is not `memory://`.
+    pub fn unconfigured() -> Self {
+        BambooConfig {
+            storage: StorageConfig::unset(),
+            ..BambooConfig::default()
+        }
+    }
+
+    /// Overlay `BAMBOO_*` environment variables (see [`ENV_VARS`]).
+    /// `get` is the environment lookup, so this stays free of I/O.
+    /// Returns the names of the variables that were applied.
+    pub fn apply_env(&mut self, get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<&'static str>> {
+        let mut applied = Vec::new();
+        let mut take = |name: &'static str| -> Option<String> {
+            let v = get(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            if v.is_some() {
+                applied.push(name);
+            }
+            v
+        };
+        if let Some(v) = take("BAMBOO_STORAGE_URL") {
+            self.storage.url = v;
+        }
+        if let Some(v) = take("BAMBOO_HTTP_LISTEN") {
+            self.gateway.http_listen = v;
+        }
+        if let Some(v) = take("BAMBOO_GRPC_LISTEN") {
+            self.gateway.grpc_listen = v;
+        }
+        if let Some(v) = take("BAMBOO_ENGINE_TOKEN") {
+            self.gateway.engine_token = v;
+        }
+        if let Some(v) = take("BAMBOO_ADVERTISE_ENDPOINT") {
+            self.gateway.advertise_endpoint = v;
+        }
+        if let Some(v) = take("BAMBOO_PARTITIONS") {
+            self.engine.partitions = v
+                .split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+        }
+        let cache_gb = take("BAMBOO_CACHE_GB");
+        if let Some(dir) = take("BAMBOO_CACHE_DIR") {
+            self.cache.foyer.nvme_path = Some(dir);
+            if self.cache.foyer.nvme_capacity_bytes() == 0 && cache_gb.is_none() {
+                self.cache.foyer.nvme_capacity_gb = DEFAULT_CACHE_GB;
+            }
+        }
+        if let Some(gb) = cache_gb {
+            self.cache.foyer.nvme_capacity_gb = gb.parse().map_err(|_| {
+                BambooError::Config(format!(
+                    "BAMBOO_CACHE_GB must be a whole number, got `{gb}`"
+                ))
+            })?;
+            self.cache.foyer.nvme_capacity_mb = 0;
+        }
+        Ok(applied)
+    }
+
+    /// Fill in local storage under `data_dir` when no connection string was
+    /// given anywhere. Returns `true` if it did.
+    pub fn default_storage_to(&mut self, data_dir: &Path) -> bool {
+        if !self.storage.url.trim().is_empty() {
+            return false;
+        }
+        self.storage.url = format!("file://{}", data_dir.join("data").display());
+        true
+    }
+
+    /// Refuse configurations that would expose memory to the network
+    /// without authentication.
+    ///
+    /// * `serve` / `gateway`: anonymous access is only allowed when both the
+    ///   HTTP and gRPC listeners are on loopback, unless
+    ///   `gateway.allow_anonymous_remote` is set.
+    /// * `writer` / `reader` on a non-loopback `listen` address must have an
+    ///   engine token, since they trust the principal a gateway asserts.
+    pub fn check_exposure(&self, role: Exposure<'_>) -> Result<()> {
+        match role {
+            Exposure::Gateway => {
+                let g = &self.gateway;
+                if !g.allow_anonymous || g.allow_anonymous_remote {
+                    return Ok(());
+                }
+                for (what, addr) in [("HTTP", &g.http_listen), ("gRPC", &g.grpc_listen)] {
+                    if !is_loopback(addr) {
+                        return Err(BambooError::Config(format!(
+                            "refusing to start: anonymous access is on and the {what} listener `{addr}` is reachable from other machines. \
+                             Add [[gateway.tokens]] and set gateway.allow_anonymous = false, bind to 127.0.0.1, \
+                             or set gateway.allow_anonymous_remote = true if this is intended"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Exposure::EngineRole { listen } => {
+                if self.gateway.engine_token.is_empty() && !is_loopback(listen) {
+                    return Err(BambooError::Config(format!(
+                        "refusing to start: `{listen}` is reachable from other machines but no engine token is set. \
+                         Set BAMBOO_ENGINE_TOKEN (or gateway.engine_token) to the secret your gateways use"
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -110,11 +224,100 @@ impl BambooConfig {
     }
 }
 
+/// Disk cache size used when only `BAMBOO_CACHE_DIR` is given.
+pub const DEFAULT_CACHE_GB: u64 = 10;
+
+/// Environment variables understood by [`BambooConfig::apply_env`].
+pub const ENV_VARS: [(&str, &str); 9] = [
+    ("BAMBOO_CONFIG", "path of the TOML config file (optional)"),
+    (
+        "BAMBOO_STORAGE_URL",
+        "storage connection string (file://, s3://, r2://)",
+    ),
+    (
+        "BAMBOO_HTTP_LISTEN",
+        "HTTP listen address, e.g. 127.0.0.1:8080",
+    ),
+    (
+        "BAMBOO_GRPC_LISTEN",
+        "gRPC listen address, e.g. 127.0.0.1:9090",
+    ),
+    (
+        "BAMBOO_ENGINE_TOKEN",
+        "shared secret between gateways and writer/reader roles",
+    ),
+    (
+        "BAMBOO_ADVERTISE_ENDPOINT",
+        "gRPC endpoint a writer advertises in its lease",
+    ),
+    ("BAMBOO_PARTITIONS", "comma-separated partition names"),
+    (
+        "BAMBOO_CACHE_DIR",
+        "local disk cache folder (enables a 10 GB cache)",
+    ),
+    ("BAMBOO_CACHE_GB", "disk cache size in GB"),
+];
+
+/// Which listener an exposure check is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exposure<'a> {
+    /// `serve` or `gateway`: user-facing HTTP and gRPC.
+    Gateway,
+    /// `writer` or `reader`: internal gRPC on `listen`.
+    EngineRole { listen: &'a str },
+}
+
+/// Is a `host:port` listen address only reachable from this machine?
+pub fn is_loopback(addr: &str) -> bool {
+    let host = match addr.rsplit_once(':') {
+        Some((h, _)) => h,
+        None => addr,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// The platform's per-user data folder for Bamboo:
+///
+/// * `BAMBOO_DATA_DIR` if set;
+/// * macOS: `~/Library/Application Support/bamboo`;
+/// * Linux and others: `$XDG_DATA_HOME/bamboo`, else `~/.local/share/bamboo`.
+///
+/// `get` is the environment lookup; `None` when `HOME` is unknown.
+pub fn default_data_dir(
+    get: &dyn Fn(&str) -> Option<String>,
+    macos: bool,
+) -> Option<std::path::PathBuf> {
+    let nonempty = |k: &str| get(k).filter(|v| !v.trim().is_empty());
+    if let Some(d) = nonempty("BAMBOO_DATA_DIR") {
+        return Some(d.into());
+    }
+    if !macos {
+        if let Some(x) = nonempty("XDG_DATA_HOME") {
+            return Some(std::path::Path::new(&x).join("bamboo"));
+        }
+    }
+    let home = std::path::PathBuf::from(nonempty("HOME")?);
+    Some(if macos {
+        home.join("Library/Application Support/bamboo")
+    } else {
+        home.join(".local/share/bamboo")
+    })
+}
+
 /// `[storage]`
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
-    /// `file:///abs/path`, `s3://bucket/prefix` or `memory://`.
+    /// Connection string: `file:///abs/path`, `s3://bucket/prefix`,
+    /// `r2://ACCOUNT_ID/bucket/prefix` or `memory://` (see
+    /// [`crate::storage_url`]). Empty means "not configured yet".
+    #[serde(default)]
     pub url: String,
     /// Custom S3 endpoint (Cloudflare R2, SeaweedFS, RustFS). Empty for AWS.
     #[serde(default)]
@@ -137,6 +340,16 @@ fn default_region() -> String {
 
 fn default_conditional_put() -> String {
     "etag".into()
+}
+
+impl StorageConfig {
+    /// `[storage]` with no connection string yet.
+    pub fn unset() -> Self {
+        StorageConfig {
+            url: String::new(),
+            ..StorageConfig::default()
+        }
+    }
 }
 
 impl Default for StorageConfig {
@@ -364,6 +577,11 @@ pub struct GatewayConfig {
     /// Anonymous callers are administrators (single-user local dev only).
     #[serde(default = "default_true")]
     pub anonymous_admin: bool,
+    /// Allow anonymous access on non-loopback addresses. Off by default:
+    /// `serve`/`gateway` refuse to start otherwise (see
+    /// [`BambooConfig::check_exposure`]).
+    #[serde(default)]
+    pub allow_anonymous_remote: bool,
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
     /// gRPC endpoints of stateless readers (disaggregated mode).
@@ -395,6 +613,7 @@ impl Default for GatewayConfig {
             allow_anonymous: true,
             anonymous_principal: default_anon(),
             anonymous_admin: true,
+            allow_anonymous_remote: false,
             tokens: Vec::new(),
             reader_endpoints: Vec::new(),
             advertise_endpoint: String::new(),
@@ -464,7 +683,10 @@ grpc_listen       = "127.0.0.1:9090"
     fn shipped_profiles_parse_and_validate() {
         let local =
             BambooConfig::from_toml_str(include_str!("../../../config/local-dev.toml")).unwrap();
-        assert_eq!(local.storage.url, "file:///tmp/bamboo-local-dev");
+        assert_eq!(
+            local.storage.url, "",
+            "local profile uses the platform data folder"
+        );
         assert_eq!(local.cache.foyer.nvme_capacity_bytes(), 0);
         assert!(local.gateway.allow_anonymous);
         assert!(!local.engine.require_params);
@@ -524,15 +746,159 @@ grpc_listen       = "127.0.0.1:9090"
     }
 
     #[test]
-    fn storage_section_is_required() {
-        assert!(matches!(
-            BambooConfig::from_toml_str(""),
-            Err(BambooError::Config(_))
-        ));
-        assert!(matches!(
-            BambooConfig::from_toml_str("[storage]\n"),
-            Err(BambooError::Config(_))
-        ));
+    fn storage_section_is_optional() {
+        for doc in ["", "[storage]\n"] {
+            let c = BambooConfig::from_toml_str(doc).unwrap();
+            assert_eq!(c.storage.url, "");
+            assert!(
+                c.storage.resolve().is_err(),
+                "unset storage must not resolve"
+            );
+        }
+        assert_eq!(BambooConfig::unconfigured().storage.url, "");
+        // `Default` keeps the in-memory store used by tests.
+        assert_eq!(BambooConfig::default().storage.url, "memory://");
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k: &str| m.get(k).cloned()
+    }
+
+    #[test]
+    fn environment_overlays_the_file() {
+        let mut c = parse("[gateway]\nhttp_listen = '127.0.0.1:1'\n").unwrap();
+        let applied = c
+            .apply_env(&env(&[
+                ("BAMBOO_STORAGE_URL", "r2://acct/bucket"),
+                ("BAMBOO_HTTP_LISTEN", "0.0.0.0:8080"),
+                ("BAMBOO_ENGINE_TOKEN", "s3cret"),
+                ("BAMBOO_PARTITIONS", " p1, p2 ,"),
+                ("BAMBOO_CACHE_DIR", "/var/cache/bamboo"),
+                ("BAMBOO_GRPC_LISTEN", "   "),
+                ("UNRELATED", "x"),
+            ]))
+            .unwrap();
+        assert_eq!(c.storage.url, "r2://acct/bucket");
+        assert_eq!(c.gateway.http_listen, "0.0.0.0:8080");
+        assert_eq!(
+            c.gateway.grpc_listen, "127.0.0.1:9090",
+            "blank values are ignored"
+        );
+        assert_eq!(c.gateway.engine_token, "s3cret");
+        assert_eq!(c.engine.partitions, vec!["p1", "p2"]);
+        assert_eq!(
+            c.cache.foyer.nvme_path.as_deref(),
+            Some("/var/cache/bamboo")
+        );
+        assert_eq!(c.cache.foyer.nvme_capacity_gb, DEFAULT_CACHE_GB);
+        assert_eq!(applied.len(), 5);
+        assert!(!applied.contains(&"BAMBOO_GRPC_LISTEN"));
+        c.validate().unwrap();
+
+        let mut c = BambooConfig::unconfigured();
+        c.apply_env(&env(&[
+            ("BAMBOO_CACHE_DIR", "/c"),
+            ("BAMBOO_CACHE_GB", "3"),
+        ]))
+        .unwrap();
+        assert_eq!(c.cache.foyer.nvme_capacity_bytes(), 3 << 30);
+        assert!(BambooConfig::unconfigured()
+            .apply_env(&env(&[("BAMBOO_CACHE_GB", "lots")]))
+            .is_err());
+    }
+
+    #[test]
+    fn default_storage_goes_to_the_data_folder() {
+        let mut c = BambooConfig::unconfigured();
+        assert!(c.default_storage_to(Path::new("/home/me/.local/share/bamboo")));
+        assert_eq!(c.storage.url, "file:///home/me/.local/share/bamboo/data");
+        assert!(
+            !c.default_storage_to(Path::new("/elsewhere")),
+            "never overrides"
+        );
+    }
+
+    #[test]
+    fn platform_data_folders() {
+        let home = env(&[("HOME", "/Users/me")]);
+        assert_eq!(
+            default_data_dir(&home, true).unwrap(),
+            Path::new("/Users/me/Library/Application Support/bamboo")
+        );
+        assert_eq!(
+            default_data_dir(&env(&[("HOME", "/home/me")]), false).unwrap(),
+            Path::new("/home/me/.local/share/bamboo")
+        );
+        assert_eq!(
+            default_data_dir(
+                &env(&[("HOME", "/home/me"), ("XDG_DATA_HOME", "/data")]),
+                false
+            )
+            .unwrap(),
+            Path::new("/data/bamboo")
+        );
+        assert_eq!(
+            default_data_dir(
+                &env(&[("HOME", "/h"), ("BAMBOO_DATA_DIR", "/srv/bamboo")]),
+                true
+            )
+            .unwrap(),
+            Path::new("/srv/bamboo")
+        );
+        assert!(default_data_dir(&env(&[]), false).is_none());
+    }
+
+    #[test]
+    fn loopback_detection() {
+        for a in ["127.0.0.1:8080", "localhost:1", "[::1]:9090", "127.1.2.3:0"] {
+            assert!(is_loopback(a), "{a}");
+        }
+        for a in [
+            "0.0.0.0:8080",
+            "[::]:1",
+            "10.0.0.5:80",
+            "example.com:443",
+            "bad",
+        ] {
+            assert!(!is_loopback(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn exposure_rules() {
+        let mut c = BambooConfig::in_memory();
+        c.check_exposure(Exposure::Gateway).unwrap();
+        c.gateway.http_listen = "0.0.0.0:8080".into();
+        let e = c.check_exposure(Exposure::Gateway).unwrap_err().to_string();
+        assert!(e.contains("anonymous") && e.contains("0.0.0.0:8080"), "{e}");
+        c.gateway.allow_anonymous_remote = true;
+        c.check_exposure(Exposure::Gateway).unwrap();
+        c.gateway.allow_anonymous_remote = false;
+        c.gateway.allow_anonymous = false;
+        c.check_exposure(Exposure::Gateway).unwrap();
+
+        let c = BambooConfig::in_memory();
+        c.check_exposure(Exposure::EngineRole {
+            listen: "127.0.0.1:9092",
+        })
+        .unwrap();
+        let e = c
+            .check_exposure(Exposure::EngineRole {
+                listen: "0.0.0.0:9092",
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("BAMBOO_ENGINE_TOKEN"), "{e}");
+        let mut c = c;
+        c.gateway.engine_token = "t".into();
+        c.check_exposure(Exposure::EngineRole {
+            listen: "0.0.0.0:9092",
+        })
+        .unwrap();
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Bamboo — graph memory for AI agents, running on object storage
 
-[![Coverage](https://img.shields.io/badge/coverage-89.5%25-97ca00)](docs/REFERENCE.md#coverage)
+[![Coverage](https://img.shields.io/badge/coverage-90.4%25-97ca00)](docs/REFERENCE.md#coverage)
 [![License](https://img.shields.io/badge/license-Elastic--2.0-007ec6)](LICENSE)
 
 Bamboo gives your agents a long-term memory: facts, entities and their links, searchable by keyword, vector and graph through openCypher. Everything is stored in object storage, so a single bucket is the whole database.
@@ -51,10 +51,10 @@ This installs the `bamboo` command.
 ### 2. Run locally
 
 ```bash
-bamboo serve --config config/local-dev.toml
+bamboo serve
 ```
 
-This serves HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`, and stores data in `/tmp/bamboo-local-dev`.
+No config file is needed. This serves HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`, and keeps memory in your data folder: `~/Library/Application Support/bamboo` on macOS, `~/.local/share/bamboo` on Ubuntu. `bamboo doctor` checks the setup.
 
 ### 3. Store and recall a memory
 
@@ -74,19 +74,30 @@ curl -s localhost:8080/v1/cypher -H 'content-type: application/json' -d '{
 
 To add vector search, include a 768-float `embedding` property on facts and pass the query embedding as the second argument to `memory.recall`.
 
-### 4. Share it with your team (S3 / R2)
+### 4. Keep memory in S3 or R2
 
-Copy [`config/cloudflare-r2.toml`](config/cloudflare-r2.toml) to `my-team.toml` and edit it:
-
-- Set `[storage]` to your bucket and endpoint.
-- Under `[[gateway.tokens]]`, give each agent or person a token.
-- Set `allow_anonymous = false` and a `gateway.engine_token`.
-
-Export credentials and check the bucket supports everything Bamboo needs:
+One connection string moves the memory into a bucket:
 
 ```bash
 export AWS_ACCESS_KEY_ID=...
 export AWS_SECRET_ACCESS_KEY=...
+bamboo serve --storage r2://ACCOUNT_ID/my-bucket/memory
+```
+
+For AWS S3 use `s3://my-bucket/memory?region=us-east-1`; for SeaweedFS or RustFS add `?endpoint=http://host:8333&path_style=true`. `bamboo doctor --storage …` checks the bucket before you start.
+
+### 5. Share it with your team
+
+Copy [`config/cloudflare-r2.toml`](config/cloudflare-r2.toml) to `my-team.toml` and edit it:
+
+- Set `[storage] url` to your bucket.
+- Under `[[gateway.tokens]]`, give each agent or person a token.
+- Keep `allow_anonymous = false`.
+
+Set the secret the gateway and the other services share, and check the bucket:
+
+```bash
+export BAMBOO_ENGINE_TOKEN=...
 bamboo conformance --config my-team.toml
 ```
 

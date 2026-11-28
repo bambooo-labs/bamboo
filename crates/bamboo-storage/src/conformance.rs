@@ -335,6 +335,35 @@ async fn run_check(name: &str, store: &Arc<dyn ObjectStore>, root: &str) -> Chec
     }
 }
 
+/// Quick startup check that a backend supports the conditional writes Bamboo
+/// relies on (create-if-absent, If-Match update, stale If-Match rejected).
+/// Runs under `_preflight/{uuid}` and cleans up after itself. Three or four
+/// requests, so it is cheap enough for every remote start.
+pub async fn preflight(store: &Arc<dyn ObjectStore>) -> Result<(), String> {
+    let root = format!("_preflight/{}", uuid::Uuid::now_v7());
+    let mut failures = Vec::new();
+    for name in ["put-if-absent", "put-if-match", "conflicting-put"] {
+        if let Err(e) = run_check(name, store, &root).await {
+            failures.push(format!("{name}: {e}"));
+        }
+    }
+    let prefix = Path::from(root.as_str());
+    if let Ok(objs) = store.list(Some(&prefix)).try_collect::<Vec<_>>().await {
+        for o in objs {
+            let _ = store.delete(&o.location).await;
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "storage does not support the conditional writes Bamboo needs ({}). \
+             Check the endpoint, bucket and credentials; run `bamboo conformance` for details",
+            failures.join("; ")
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +386,30 @@ mod tests {
         let r = run_conformance(store).await;
         assert!(r.passed(), "{}", r.render());
         assert_eq!(r.checks.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn preflight_passes_on_good_backends_and_cleans_up() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        preflight(&store).await.unwrap();
+        let left: Vec<_> = store.list(None).try_collect().await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let local: Arc<dyn ObjectStore> = Arc::new(LocalConditionalStore::new(dir.path()).unwrap());
+        preflight(&local).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn preflight_explains_missing_conditional_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw: Arc<dyn ObjectStore> = Arc::new(
+            slatedb::object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+        );
+        let e = preflight(&raw).await.unwrap_err();
+        assert!(
+            e.contains("put-if-match") && e.contains("bamboo conformance"),
+            "{e}"
+        );
     }
 
     #[tokio::test]

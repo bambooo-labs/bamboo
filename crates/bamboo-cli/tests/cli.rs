@@ -196,3 +196,151 @@ fn rejects_bad_config() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported storage URL"));
 }
+
+// ----- zero-config start, connection strings and safe defaults -------------
+
+/// A `bamboo` command with every `BAMBOO_*` and data-folder variable cleared,
+/// so tests never pick up the developer's own environment.
+fn clean_cmd(args: &[&str]) -> Command {
+    let mut c = Command::new(bin());
+    c.args(args).env("RUST_LOG", "warn");
+    for k in [
+        "BAMBOO_CONFIG",
+        "BAMBOO_STORAGE_URL",
+        "BAMBOO_HTTP_LISTEN",
+        "BAMBOO_GRPC_LISTEN",
+        "BAMBOO_ENGINE_TOKEN",
+        "BAMBOO_ADVERTISE_ENDPOINT",
+        "BAMBOO_PARTITIONS",
+        "BAMBOO_CACHE_DIR",
+        "BAMBOO_CACHE_GB",
+        "BAMBOO_DATA_DIR",
+        "XDG_DATA_HOME",
+    ] {
+        c.env_remove(k);
+    }
+    c
+}
+
+/// Start a configured command and wait for its READY line.
+fn start_ready(mut cmd: Command) -> Serve {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let ready = loop {
+        let line = lines.next().expect("exited before READY").unwrap();
+        if line.starts_with("READY") {
+            break line;
+        }
+    };
+    let http = ready
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("http="))
+        .unwrap_or_default()
+        .to_string();
+    Serve { child, http }
+}
+
+#[test]
+fn serve_needs_no_config_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", dir.path().join("viaenv").display());
+    let mut cmd = clean_cmd(&["serve"]);
+    cmd.env("BAMBOO_STORAGE_URL", &url)
+        .env("BAMBOO_HTTP_LISTEN", "127.0.0.1:0")
+        .env("BAMBOO_GRPC_LISTEN", "127.0.0.1:0")
+        .env("HOME", dir.path());
+    let serve = start_ready(cmd);
+    let (s, r) = post(
+        &serve.http,
+        "/v1/cypher",
+        &serde_json::json!({"query": "CREATE (f:Fact {text: $t}) RETURN id(f) AS id", "params": {"t": "no config"}}),
+    );
+    assert_eq!(s, 200, "{r}");
+    drop(serve);
+    assert!(
+        dir.path().join("viaenv/part-01").is_dir(),
+        "data went to BAMBOO_STORAGE_URL"
+    );
+}
+
+#[test]
+fn default_data_folder_is_used_when_no_storage_is_given() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = clean_cmd(&["serve", "--http", "127.0.0.1:0", "--grpc", "127.0.0.1:0"]);
+    cmd.env("HOME", home.path());
+    let serve = start_ready(cmd);
+    drop(serve);
+    let expected = if cfg!(target_os = "macos") {
+        home.path()
+            .join("Library/Application Support/bamboo/data/part-01")
+    } else {
+        home.path().join(".local/share/bamboo/data/part-01")
+    };
+    assert!(expected.is_dir(), "expected data in {}", expected.display());
+}
+
+#[test]
+fn anonymous_access_is_refused_off_localhost() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = clean_cmd(&["serve", "--http", "0.0.0.0:0", "--grpc", "127.0.0.1:0"])
+        .args(["--storage", &format!("file://{}", dir.path().display())])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("refusing to start") && err.contains("0.0.0.0:0"),
+        "{err}"
+    );
+
+    let out = clean_cmd(&["writer", "--listen", "0.0.0.0:0"])
+        .args(["--storage", &format!("file://{}", dir.path().display())])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("BAMBOO_ENGINE_TOKEN"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn doctor_reports_on_the_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = clean_cmd(&["doctor", "--http", "127.0.0.1:0", "--grpc", "127.0.0.1:0"])
+        .args([
+            "--storage",
+            &format!("file://{}", dir.path().join("d").display()),
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    for want in [
+        "[ OK ] storage",
+        "local folder",
+        "conditional writes work",
+        "[ OK ] HTTP",
+        "[ OK ] access",
+    ] {
+        assert!(text.contains(want), "missing `{want}` in:\n{text}");
+    }
+
+    // A mistyped connection string fails with a clear reason and no secret.
+    let out = clean_cmd(&["doctor", "--storage", "s3://key:hunter2@bucket?regoin=x"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("[FAIL] config") && text.contains("regoin"),
+        "{text}"
+    );
+    assert!(!text.contains("hunter2"), "secret leaked:\n{text}");
+}

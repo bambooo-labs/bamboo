@@ -12,6 +12,7 @@
 use async_trait::async_trait;
 use bamboo_core::config::StorageConfig;
 use bamboo_core::error::{BambooError, Result};
+use bamboo_core::storage_url::{S3Location, StorageLocation};
 use futures::stream::BoxStream;
 use slatedb::object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use slatedb::object_store::local::LocalFileSystem;
@@ -62,64 +63,50 @@ pub fn map_os_err(e: slatedb::object_store::Error) -> BambooError {
     }
 }
 
-/// Build the object store described by `[storage]`.
+/// Build the object store described by `[storage]` (see
+/// [`bamboo_core::storage_url`] for the connection-string forms).
 pub fn build_object_store(cfg: &StorageConfig) -> Result<StorageBackend> {
-    let url = cfg.url.trim();
-    if url == "memory://" || url == "memory:" {
-        return Ok(StorageBackend {
+    match cfg.resolve()? {
+        StorageLocation::Memory => Ok(StorageBackend {
             store: Arc::new(InMemory::new()),
             kind: BackendKind::Memory,
-        });
-    }
-    if let Some(path) = url.strip_prefix("file://") {
-        if !path.starts_with('/') {
-            return Err(BambooError::Config(format!(
-                "file:// URLs must be absolute (file:///abs/path), got `{url}`"
-            )));
-        }
-        let root = PathBuf::from(path);
-        return Ok(StorageBackend {
+        }),
+        StorageLocation::Local { root } => Ok(StorageBackend {
             store: Arc::new(LocalConditionalStore::new(&root)?),
             kind: BackendKind::Local { root },
-        });
+        }),
+        StorageLocation::S3(loc) => build_s3(loc),
     }
-    if let Some(rest) = url.strip_prefix("s3://") {
-        let (bucket, prefix) = match rest.split_once('/') {
-            Some((b, p)) => (b.to_string(), p.trim_matches('/').to_string()),
-            None => (rest.to_string(), String::new()),
-        };
-        if bucket.is_empty() {
-            return Err(BambooError::Config(format!("missing bucket in `{url}`")));
-        }
-        if cfg.conditional_put != "etag" {
-            return Err(BambooError::Config(format!(
-                "storage.conditional_put must be \"etag\" (got `{}`); lease fencing requires If-Match",
-                cfg.conditional_put
-            )));
-        }
-        let mut b = AmazonS3Builder::from_env()
-            .with_bucket_name(&bucket)
-            .with_region(&cfg.region)
-            .with_conditional_put(S3ConditionalPut::ETagMatch)
-            .with_virtual_hosted_style_request(!cfg.path_style)
-            .with_allow_http(cfg.allow_http);
-        if !cfg.endpoint.is_empty() {
-            b = b.with_endpoint(&cfg.endpoint);
-        }
-        let s3 = b.build().map_err(map_os_err)?;
-        let store: Arc<dyn ObjectStore> = if prefix.is_empty() {
-            Arc::new(s3)
-        } else {
-            Arc::new(PrefixStore::new(s3, prefix.as_str()))
-        };
-        return Ok(StorageBackend {
-            store,
-            kind: BackendKind::S3 { bucket, prefix },
-        });
+}
+
+fn build_s3(loc: S3Location) -> Result<StorageBackend> {
+    let mut b = AmazonS3Builder::from_env()
+        .with_bucket_name(&loc.bucket)
+        .with_region(&loc.region)
+        .with_conditional_put(S3ConditionalPut::ETagMatch)
+        .with_virtual_hosted_style_request(!loc.path_style)
+        .with_allow_http(loc.allow_http);
+    if let Some(ep) = &loc.endpoint {
+        b = b.with_endpoint(ep);
     }
-    Err(BambooError::Config(format!(
-        "unsupported storage URL `{url}` (expected file://, s3:// or memory://)"
-    )))
+    if let Some(c) = &loc.credentials {
+        b = b
+            .with_access_key_id(&c.access_key_id)
+            .with_secret_access_key(&c.secret_access_key);
+    }
+    let s3 = b.build().map_err(map_os_err)?;
+    let store: Arc<dyn ObjectStore> = if loc.prefix.is_empty() {
+        Arc::new(s3)
+    } else {
+        Arc::new(PrefixStore::new(s3, loc.prefix.as_str()))
+    };
+    Ok(StorageBackend {
+        store,
+        kind: BackendKind::S3 {
+            bucket: loc.bucket,
+            prefix: loc.prefix,
+        },
+    })
 }
 
 /// `LocalFileSystem` with `PutMode::Update` (If-Match) support.
@@ -326,6 +313,44 @@ mod tests {
             };
             assert!(build_object_store(&cfg).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn connection_strings_build_without_network() {
+        for (url, bucket, prefix) in [
+            ("r2://0123abcd/bamboo-memory/prod", "bamboo-memory", "prod"),
+            (
+                "s3://AKID:se%2Fcret@team-bucket?region=eu-west-1",
+                "team-bucket",
+                "",
+            ),
+            (
+                "s3://local/p?endpoint=http://127.0.0.1:8333&path_style=true",
+                "local",
+                "p",
+            ),
+        ] {
+            let b = build_object_store(&StorageConfig {
+                url: url.into(),
+                ..StorageConfig::default()
+            })
+            .unwrap();
+            assert_eq!(
+                b.kind,
+                BackendKind::S3 {
+                    bucket: bucket.into(),
+                    prefix: prefix.into()
+                },
+                "{url}"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let bare = build_object_store(&StorageConfig {
+            url: dir.path().join("bare").display().to_string(),
+            ..StorageConfig::default()
+        })
+        .unwrap();
+        assert!(matches!(bare.kind, BackendKind::Local { .. }));
     }
 
     #[tokio::test]
