@@ -46,9 +46,11 @@ echo "[1/3] retrieval log from Bamboo rankings"
 
 echo "[2/3] reader: $MODEL, top-$TOPK sessions, Chain-of-Note (LongMemEval run_generation.py)"
 rm -f "$OUT"/retrieval_log.jsonl_testlog_*
-( cd "$LME/src/generation" && "$PY" run_generation.py \
+# The key stays in OPENAI_API_KEY: run_generation_env.py keeps it off the
+# command line and out of generation.log.
+( cd "$LME/src/generation" && "$PY" "$HERE/run_generation_env.py" "$LME/src/generation/run_generation.py" \
     --in_file "$OUT/retrieval_log.jsonl" --out_dir "$OUT" \
-    --model_name "$MODEL" --model_alias "$READER" --openai_key "$OPENAI_API_KEY" \
+    --model_name "$MODEL" --model_alias "$READER" \
     --retriever_type flat-session --topk_context "$TOPK" \
     --history_format json --useronly false --cot true ) > "$OUT/generation.log" 2>&1
 HYP=$(ls -t "$OUT"/retrieval_log.jsonl_testlog_* | grep -v 'eval-results' | head -1)
