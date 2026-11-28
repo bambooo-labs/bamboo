@@ -73,6 +73,10 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    env:
+      # A token that can push to bambooo-labs/homebrew-tap (repo secret).
+      # Without it the formula is still attached to the release.
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,3 +105,17 @@ jobs:
           tag_name: ${{ env.TAG }}
           files: dist/*
           generate_release_notes: true
+      # `brew install bambooo-labs/tap/bamboo` reads Formula/bamboo.rb there.
+      - name: Update the Homebrew tap
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        run: |
+          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/bambooo-labs/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp dist/bamboo.rb tap/Formula/bamboo.rb
+          cd tap
+          git config user.name "bamboo-release"
+          git config user.email "bamboo-release@users.noreply.github.com"
+          git add Formula/bamboo.rb
+          if git diff --cached --quiet; then echo "formula unchanged"; exit 0; fi
+          git commit -m "bamboo ${TAG#v}"
+          git push

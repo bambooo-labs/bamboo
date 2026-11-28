@@ -73,6 +73,35 @@ pub fn render_env_file(vars: &BTreeMap<String, String>) -> String {
     s
 }
 
+/// The path other programs should use to start this `bamboo`. A Homebrew
+/// install runs from a versioned `…/Cellar/bamboo/<version>/bin/bamboo`,
+/// which `brew upgrade` deletes, so point at the stable `…/bin/bamboo` link.
+pub fn stable_path(exe: &Path) -> PathBuf {
+    let s = exe.display().to_string();
+    if let Some((prefix, rest)) = s.split_once("/Cellar/bamboo/") {
+        let link = Path::new(prefix).join("bin/bamboo");
+        if rest.ends_with("/bin/bamboo") {
+            return link;
+        }
+    }
+    exe.to_path_buf()
+}
+
+/// [`stable_path`] of the running executable.
+pub fn stable_exe() -> Result<String> {
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .context("finding the bamboo executable")?;
+    let stable = stable_path(&exe);
+    // Use the link only if it exists (it always does after `brew install`).
+    let chosen = if stable != exe && stable.exists() {
+        stable
+    } else {
+        exe
+    };
+    Ok(chosen.display().to_string())
+}
+
 /// Where the service's files go.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -215,6 +244,24 @@ mod tests {
         assert!(parse_env_file("BAD-NAME=1").is_err());
         let back = parse_env_file(&render_env_file(&v)).unwrap();
         assert_eq!(back, v);
+    }
+
+    #[test]
+    fn homebrew_paths_survive_upgrades() {
+        assert_eq!(
+            stable_path(Path::new("/opt/homebrew/Cellar/bamboo/0.2.0/bin/bamboo")),
+            Path::new("/opt/homebrew/bin/bamboo")
+        );
+        assert_eq!(
+            stable_path(Path::new(
+                "/home/linuxbrew/.linuxbrew/Cellar/bamboo/0.3.1_1/bin/bamboo"
+            )),
+            Path::new("/home/linuxbrew/.linuxbrew/bin/bamboo")
+        );
+        assert_eq!(
+            stable_path(Path::new("/home/me/.local/bin/bamboo")),
+            Path::new("/home/me/.local/bin/bamboo")
+        );
     }
 
     #[test]

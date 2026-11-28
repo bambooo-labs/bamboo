@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Elastic-2.0
-# Homebrew formula for Bamboo. The release workflow fills in @VERSION@ and
-# the @SHA_*@ checksums and attaches the result (bamboo.rb) to the release;
-# copy it into a tap repository (for example bambooo-labs/homebrew-tap) to
-# publish:  brew install bambooo-labs/tap/bamboo && brew services start bamboo
+# Homebrew formula for Bamboo (macOS and Linux). The release workflow fills
+# in @VERSION@ and the @SHA_*@ checksums, attaches the result (bamboo.rb) to
+# the release and pushes it to bambooo-labs/homebrew-tap as Formula/bamboo.rb:
+#   brew install bambooo-labs/tap/bamboo && brew services start bamboo
 class Bamboo < Formula
   desc "Graph memory for AI agents, running on object storage"
   homepage "https://github.com/bambooo-labs/bamboo"
@@ -35,10 +35,9 @@ class Bamboo < Formula
     bin.install "bamboo"
   end
 
-  # `brew services start bamboo`: data in Homebrew's var folder.
+  # `brew services start bamboo`: the same data folder as `bamboo serve`.
   service do
     run [opt_bin/"bamboo", "serve"]
-    environment_variables BAMBOO_DATA_DIR: var/"bamboo"
     keep_alive successful_exit: false
     log_path var/"log/bamboo.log"
     error_log_path var/"log/bamboo.log"

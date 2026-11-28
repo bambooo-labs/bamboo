@@ -32,7 +32,7 @@ SDKs (no dependencies; CI also runs them against a live `bamboo serve` with `BAM
 (cd sdk/typescript && npx tsc --noEmit && npm test)   # Node 22
 ```
 
-Packaging lives in `install.sh` (tested offline by `packaging/test-install.sh`), `packaging/homebrew/bamboo.rb.in`, `packaging/debian/` and `[package.metadata.deb]` in `crates/bamboo-cli/Cargo.toml`; `.github/workflows/release.yml` builds and publishes on a `v<workspace version>` tag.
+Packaging lives in `install.sh` (tested offline by `packaging/test-install.sh`), `packaging/homebrew/bamboo.rb.in`, `packaging/debian/` and `[package.metadata.deb]` in `crates/bamboo-cli/Cargo.toml`; `.github/workflows/release.yml` builds and publishes on a `v<workspace version>` tag, and pushes the formula to `bambooo-labs/homebrew-tap` (secret `HOMEBREW_TAP_TOKEN`) so `brew install bambooo-labs/tap/bamboo` works on macOS and Linux.
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests under coverage, and fails below **89%** line coverage. When coverage changes, update the badge in `README.md` and the per-crate table in `docs/REFERENCE.md` (Coverage).
 

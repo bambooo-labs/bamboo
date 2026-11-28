@@ -785,11 +785,7 @@ fn service_cmd(cmd: ServiceCmd) -> Result<()> {
             if let Err(e) = Cli::try_parse_from(&check) {
                 bail!("invalid arguments for `bamboo serve`: {e}");
             }
-            let exe = std::env::current_exe()
-                .and_then(|p| p.canonicalize())
-                .context("finding the bamboo executable")?
-                .display()
-                .to_string();
+            let exe = service::stable_exe()?;
             let command = service::command(&exe, &layout.env_file, &serve_args);
             let unit = match &layout.log {
                 Some(log) => service::launchd_plist(&command, log),
@@ -1013,11 +1009,7 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
         .principal
         .clone()
         .unwrap_or_else(|| cfg.gateway.anonymous_principal.clone());
-    let exe = std::env::current_exe()
-        .and_then(|p| p.canonicalize())
-        .context("finding the bamboo executable")?
-        .display()
-        .to_string();
+    let exe = service::stable_exe()?;
     for app in &chosen {
         if a.dry_run {
             let entry = app.entry(&exe, &url, want_token.then_some("<new token>"));

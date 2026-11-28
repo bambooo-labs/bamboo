@@ -195,7 +195,7 @@ Bamboo is an MCP server with two tools:
 | Channel | What you get |
 |---|---|
 | `install.sh` | Detects macOS/Linux and x86_64/arm64, downloads `bamboo-<tag>-<target>.tar.gz` from the GitHub release, verifies its `.sha256`, installs to `~/.local/bin` (`--dir`, `BAMBOO_INSTALL_DIR`). `--version vX.Y.Z` pins a release; `--service` runs `bamboo service install`. `BAMBOO_DOWNLOAD_BASE` points at a mirror (`packaging/test-install.sh` tests it offline with `file://`). |
-| Homebrew | The release's `bamboo.rb` (rendered from `packaging/homebrew/bamboo.rb.in`), for a tap. `brew services start bamboo` runs `bamboo serve` with data in Homebrew's `var/bamboo`. |
+| Homebrew (macOS and Linux) | `brew install bambooo-labs/tap/bamboo`. The release workflow renders `packaging/homebrew/bamboo.rb.in` with the release checksums and pushes it to `bambooo-labs/homebrew-tap` (`Formula/bamboo.rb`) when the `HOMEBREW_TAP_TOKEN` secret is set. `brew services start bamboo` runs `bamboo serve` in the background, with the same data folder as running it by hand (logs in Homebrew's `var/log/bamboo.log`). |
 | `.deb` | Built with `cargo deb -p bamboo-cli`. Installs `/usr/bin/bamboo`, the `bamboo` system user, `/etc/bamboo/bamboo.env` (mode 0640) and `bamboo.service` (hardened: `ProtectSystem=strict`, `ProtectHome`, `NoNewPrivileges`; data in `/var/lib/bamboo`). Not enabled by default: `sudo systemctl enable --now bamboo`. |
 | Source | `cargo install --path crates/bamboo-cli`. |
 
@@ -498,7 +498,7 @@ Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion conne
 * The vector branch ranks every stored vector, with no similarity floor, so a weakly related memory can still fill a slot when few memories match. Use `k` and `token_budget` to keep the block short.
 * mTLS client principals (bearer tokens only today).
 * gRPC has no built-in TLS; only the HTTP API does.
-* Packages are built only for macOS and Linux (no Windows). Release builds, the `.deb` and the Homebrew formula are produced by the release workflow; no Homebrew tap is published yet.
+* Packages are built only for macOS and Linux (no Windows). Release builds, the `.deb` and the Homebrew formula are produced by the release workflow; `brew install` works once the `bambooo-labs/homebrew-tap` repository and its `HOMEBREW_TAP_TOKEN` secret exist and a release has been tagged.
 * Sign-in has no refresh tokens or token expiry, and no CORS headers, so browser-based MCP clients on other origins cannot complete it. Registration is open (as MCP clients expect); a registered client still needs a person's token to get access. Spent and expired codes stay in `_catalog/oauth/codes/`.
 * Vector recall is an exact SIMD scan of `VEC/` (no `VI/` clustering); scans are materialised per call and bounded by `max_scanned_keys`.
 * Fulltext indexing covers the `text` property; vector indexing covers `embedding`, with the dimension fixed per deployment by `default_vec_dims`.
