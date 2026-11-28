@@ -92,8 +92,10 @@ impl Embeddings {
             r.read_exact(&mut buf)
                 .with_context(|| format!("record {i} of {count}: truncated file"))?;
             let v = buf
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
                 .collect();
             map.insert(key, v);
         }

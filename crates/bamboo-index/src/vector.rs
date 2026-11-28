@@ -180,10 +180,10 @@ pub fn dot_scalar(a: &[i8], b: &[i8]) -> i32 {
 pub fn dot_portable(a: &[i8], b: &[i8]) -> i32 {
     const LANES: usize = 32;
     let mut acc = [0i32; LANES];
-    let ca = a.chunks_exact(LANES);
-    let cb = b.chunks_exact(LANES);
-    let tail = dot_scalar(ca.remainder(), cb.remainder());
-    for (x, y) in ca.zip(cb) {
+    let (ca, ra) = a.as_chunks::<LANES>();
+    let (cb, rb) = b.as_chunks::<LANES>();
+    let tail = dot_scalar(ra, rb);
+    for (x, y) in ca.iter().zip(cb) {
         for i in 0..LANES {
             acc[i] += i32::from(x[i]) * i32::from(y[i]);
         }
