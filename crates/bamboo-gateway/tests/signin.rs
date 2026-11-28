@@ -555,3 +555,121 @@ async fn https_with_a_certificate() {
     assert!(e.to_string().contains("no certificate"), "{e}");
     engine.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_in_rejects_bad_requests() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (engine, c) = engine(&store).await;
+    let app = app(state(&store, engine.clone(), &c, true));
+    const FORM: Option<&str> = Some("application/x-www-form-urlencoded");
+    let r = send(
+        &app,
+        "POST",
+        "/oauth/register",
+        Some("application/json"),
+        "{nope".into(),
+        None,
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_client_metadata");
+    let r = send(
+        &app,
+        "GET",
+        "/oauth/authorize?client_id=bmc_0000000000000000&redirect_uri=https://x/cb",
+        None,
+        String::new(),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    assert!(r.body.contains("Unknown client_id"));
+    let reg = send(
+        &app,
+        "POST",
+        "/oauth/register",
+        Some("application/json"),
+        json!({"redirect_uris": ["https://app.example/cb"]}).to_string(),
+        None,
+    )
+    .await
+    .json();
+    let id = reg["client_id"].as_str().unwrap();
+    assert_eq!(reg["client_name"], "MCP client");
+    let r = send(&app, "GET", &format!("/oauth/authorize?response_type=token&client_id={id}&redirect_uri=https://app.example/cb&state=s"), None, String::new(), None).await;
+    assert_eq!(
+        query_param(&r.location(), "error").as_deref(),
+        Some("unsupported_response_type")
+    );
+    for (body, err) in [
+        (
+            form(&[("grant_type", "client_credentials")]),
+            "unsupported_grant_type",
+        ),
+        (
+            form(&[
+                ("grant_type", "authorization_code"),
+                ("code_verifier", "short"),
+            ]),
+            "invalid_request",
+        ),
+        (
+            form(&[
+                ("grant_type", "authorization_code"),
+                ("code", "bmo_x"),
+                ("code_verifier", VERIFIER),
+            ]),
+            "invalid_grant",
+        ),
+    ] {
+        let r = send(&app, "POST", "/oauth/token", FORM, body, None).await;
+        assert_eq!((r.status, r.json()["error"].as_str()), (400, Some(err)));
+    }
+    // A code is bound to the client that asked for it.
+    let challenge = pkce_challenge(VERIFIER);
+    let ok = send(
+        &app,
+        "POST",
+        "/oauth/authorize",
+        FORM,
+        form(&[
+            ("response_type", "code"),
+            ("client_id", id),
+            ("redirect_uri", "https://app.example/cb"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("token", "alice-token"),
+            ("action", "allow"),
+        ]),
+        None,
+    )
+    .await;
+    let code = query_param(&ok.location(), "code").unwrap();
+    let r = send(
+        &app,
+        "POST",
+        "/oauth/token",
+        FORM,
+        form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", "bmc_1111111111111111"),
+            ("redirect_uri", "https://app.example/cb"),
+            ("code_verifier", VERIFIER),
+        ]),
+        None,
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+    let pr = send(
+        &app,
+        "GET",
+        "/.well-known/oauth-protected-resource",
+        None,
+        String::new(),
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(pr["resource"], PUBLIC);
+    engine.close().await.unwrap();
+}

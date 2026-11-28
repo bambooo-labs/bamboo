@@ -322,3 +322,114 @@ async fn call_tool(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::{CypherCall, GatewayResponse, HealthInfo};
+    use bamboo_core::error::Result;
+    use bamboo_core::ScopeSet;
+
+    /// Fails every query: only protocol handling is under test.
+    struct Down;
+
+    #[async_trait::async_trait]
+    impl QueryService for Down {
+        async fn execute(&self, _: &Caller, _: CypherCall) -> Result<GatewayResponse> {
+            Err(BambooError::Unavailable(
+                "partition writer is restarting".into(),
+            ))
+        }
+        async fn health(&self) -> HealthInfo {
+            HealthInfo {
+                status: "ok".into(),
+                role: "test".into(),
+                partitions: vec![],
+            }
+        }
+    }
+
+    fn caller() -> Caller {
+        Caller {
+            scope: ScopeSet::new("t"),
+            partitions: None,
+        }
+    }
+
+    async fn ask(msg: J) -> Option<J> {
+        handle(&Down, None, &caller(), msg).await
+    }
+
+    async fn call(name: &str, args: J) -> J {
+        ask(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn malformed_messages() {
+        assert_eq!(
+            ask(json!([])).await.unwrap()["error"]["code"],
+            INVALID_REQUEST
+        );
+        assert_eq!(
+            ask(json!(7)).await.unwrap()["error"]["code"],
+            INVALID_REQUEST
+        );
+        assert_eq!(
+            ask(json!({"jsonrpc": "2.0", "id": 3})).await.unwrap()["error"]["code"],
+            INVALID_REQUEST
+        );
+        assert!(
+            ask(json!({"jsonrpc": "2.0", "id": 3, "result": {}}))
+                .await
+                .is_none(),
+            "responses get no answer"
+        );
+        assert!(
+            ask(json!([{"jsonrpc": "2.0", "method": "notifications/x"}]))
+                .await
+                .is_none()
+        );
+        assert_eq!(parse_error("eof")["error"]["code"], PARSE_ERROR);
+        let r = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "prompts/list"}))
+            .await
+            .unwrap();
+        assert_eq!(r["result"]["prompts"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn argument_checks() {
+        for (name, args) in [
+            ("recall", json!([])),
+            ("recall", json!({})),
+            ("recall", json!({"query": 5})),
+            ("recall", json!({"query": "q", "k": 0})),
+            ("recall", json!({"query": "q", "extra": 1})),
+            ("remember", json!({})),
+            ("remember", json!({"text": "t", "about": "x"})),
+            ("remember", json!({"text": "t", "about": [1]})),
+            ("remember", json!({"text": "t", "confidence": "high"})),
+        ] {
+            let r = call(name, args.clone()).await;
+            assert_eq!(r["error"]["code"], INVALID_PARAMS, "{name} {args}: {r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn service_failures_are_tool_errors() {
+        let r = call("recall", json!({"query": "q", "k": 3, "as_of": null})).await;
+        assert_eq!(r["result"]["isError"], true);
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("UNAVAILABLE") && text.contains("try again"),
+            "{text}"
+        );
+        let r = call(
+            "remember",
+            json!({"text": "t", "about": ["a"], "confidence": 0.5, "supersedes": null}),
+        )
+        .await;
+        assert_eq!(r["result"]["isError"], true);
+    }
+}
