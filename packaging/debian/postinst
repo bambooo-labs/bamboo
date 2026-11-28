@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+  if ! getent passwd bamboo >/dev/null; then
+    adduser --system --group --home /var/lib/bamboo --no-create-home --quiet bamboo
+  fi
+  chown root:bamboo /etc/bamboo/bamboo.env
+  chmod 0640 /etc/bamboo/bamboo.env
+fi
+#DEBHELPER#

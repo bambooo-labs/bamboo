@@ -111,3 +111,13 @@ jobs:
           npm test
       - if: failure()
         run: cat "$RUNNER_TEMP/serve.log"
+
+  install-script:
+    name: install.sh (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh packaging/test-install.sh

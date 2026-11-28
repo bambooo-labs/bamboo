@@ -876,3 +876,109 @@ fn connect_registers_apps_that_work() {
     assert!(cursor["mcpServers"].get("bamboo").is_none());
     assert!(!run(&["token", "list"]).contains("cursor"));
 }
+
+#[test]
+fn service_install_writes_a_unit_that_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let data = format!("file://{}", dir.path().join("svc-data").display());
+    let run = |args: &[&str]| {
+        clean_cmd(args)
+            .env("HOME", &home)
+            .env("BAMBOO_STORAGE_URL", &data)
+            .output()
+            .unwrap()
+    };
+    let bad = run(&["service", "install", "--no-start", "--", "--stroage", "x"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid arguments"));
+
+    let printed = run(&[
+        "service",
+        "install",
+        "--print",
+        "--",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    let unit = String::from_utf8(printed.stdout).unwrap();
+    assert!(
+        unit.contains("--env-file") && unit.contains("serve"),
+        "{unit}"
+    );
+
+    let out = run(&[
+        "service",
+        "install",
+        "--no-start",
+        "--env",
+        "BAMBOO_STORAGE_URL",
+        "--",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (unit_path, env_path) = if cfg!(target_os = "macos") {
+        (
+            home.join("Library/LaunchAgents/bamboo.serve.plist"),
+            home.join("Library/Application Support/bamboo/bamboo.env"),
+        )
+    } else {
+        (
+            home.join(".config/systemd/user/bamboo.service"),
+            home.join(".config/bamboo/bamboo.env"),
+        )
+    };
+    assert!(unit_path.is_file());
+    let env_text = std::fs::read_to_string(&env_path).unwrap();
+    assert!(
+        env_text.contains(&format!("BAMBOO_STORAGE_URL={data}")),
+        "{env_text}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // The command the service runs: the storage comes only from the env file.
+    let mut cmd = clean_cmd(&[
+        "--env-file",
+        env_path.to_str().unwrap(),
+        "serve",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    cmd.env("HOME", &home);
+    let serve = start_ready(cmd);
+    drop(serve);
+    assert!(
+        dir.path().join("svc-data/part-01").is_dir(),
+        "storage came from the env file"
+    );
+
+    let out = run(&["service", "uninstall"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!unit_path.exists());
+    assert!(env_path.exists(), "the env file is kept");
+    let status = String::from_utf8(run(&["service", "status"]).stdout).unwrap();
+    assert!(status.contains("Not installed"), "{status}");
+}

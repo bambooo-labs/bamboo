@@ -40,13 +40,19 @@ For Bamboo, the model reads the **top 10 sessions** Bamboo retrieves. For **perf
 
 ### 1. Install
 
-Requires Rust 1.89 or later. `protoc` is not needed.
+On macOS or Linux (x86_64 or arm64):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bambooo-labs/bamboo/main/install.sh | sh
+```
+
+The script downloads the release for your machine, checks its SHA-256 and installs `bamboo` in `~/.local/bin`. Each release also ships a Homebrew formula (`bamboo.rb`) and `.deb` packages for Ubuntu (`sudo apt install ./bamboo_*.deb` installs a `bamboo` system service, configured in `/etc/bamboo/bamboo.env`).
+
+To build from source instead (Rust 1.89 or later; `protoc` is not needed):
 
 ```bash
 cargo install --path crates/bamboo-cli
 ```
-
-This installs the `bamboo` command.
 
 ### 2. Run locally
 
@@ -55,6 +61,12 @@ bamboo serve
 ```
 
 No config file is needed. This serves HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`, and keeps memory in your data folder: `~/Library/Application Support/bamboo` on macOS, `~/.local/share/bamboo` on Ubuntu. `bamboo doctor` checks the setup.
+
+To keep it running in the background and start it at login (launchd on macOS, systemd on Linux):
+
+```bash
+bamboo service install                      # bamboo service status | uninstall
+```
 
 ### 3. Store and recall a memory
 

@@ -33,3 +33,24 @@ rcgen.workspace = true
 reqwest.workspace = true
 axum.workspace = true
 tempfile.workspace = true
+
+# `cargo deb -p bamboo-cli` (used by the release workflow).
+[package.metadata.deb]
+name = "bamboo"
+maintainer = "bambooo-labs <https://github.com/bambooo-labs/bamboo>"
+copyright = "bambooo-labs"
+license-file = ["../../LICENSE", "0"]
+extended-description = """Graph memory for AI agents, stored in object storage (S3, R2 or a local \
+folder) and queried with openCypher over HTTP and gRPC. Runs as the `bamboo` \
+systemd service; settings go in /etc/bamboo/bamboo.env."""
+section = "database"
+priority = "optional"
+depends = "$auto, adduser"
+assets = [
+    ["target/release/bamboo", "usr/bin/", "755"],
+    ["../../README.md", "usr/share/doc/bamboo/README.md", "644"],
+    ["../../packaging/debian/bamboo.env", "etc/bamboo/bamboo.env", "640"],
+]
+conf-files = ["/etc/bamboo/bamboo.env"]
+maintainer-scripts = "../../packaging/debian/"
+systemd-units = { unit-name = "bamboo", unit-scripts = "../../packaging/debian/", enable = false, start = false }

@@ -4,7 +4,7 @@ Guidance for Claude Code when working in this repository.
 
 ## What this is
 
-Bamboo is graph memory for AI agents, stored in object storage (S3, R2, SeaweedFS, RustFS or a local folder). It is a Rust workspace queried with openCypher over HTTP/2 JSON and gRPC. The CLI binary is `bamboo` (`serve`, `gateway`, `writer`, `reader`, `compactor`, `conformance`, `inspect`, `doctor`, `token`, `mcp`, `proxy`, `connect`). A config file is optional: flags, then `BAMBOO_*` environment variables, then the file, then defaults (`crates/bamboo-cli/src/settings.rs`); storage is one connection string (`crates/bamboo-core/src/storage_url.rs`).
+Bamboo is graph memory for AI agents, stored in object storage (S3, R2, SeaweedFS, RustFS or a local folder). It is a Rust workspace queried with openCypher over HTTP/2 JSON and gRPC. The CLI binary is `bamboo` (`serve`, `gateway`, `writer`, `reader`, `compactor`, `conformance`, `inspect`, `doctor`, `token`, `mcp`, `proxy`, `connect`, `service`). A config file is optional: flags, then `BAMBOO_*` environment variables, then the file, then defaults (`crates/bamboo-cli/src/settings.rs`); storage is one connection string (`crates/bamboo-core/src/storage_url.rs`).
 
 Everything is named **Bamboo / `bamboo`**: crates, types (`BambooError`, `BambooConfig`), gRPC `bamboo.v1.Bamboo`, metrics `bamboo_*`. The old name `ogm` must not come back anywhere, except in the "Upgrading from `ogm`" notes in `docs/REFERENCE.md`.
 
@@ -31,6 +31,8 @@ SDKs (no dependencies; CI also runs them against a live `bamboo serve` with `BAM
 (cd sdk/python && PYTHONPATH=. python3 -m unittest discover -s tests)
 (cd sdk/typescript && npx tsc --noEmit && npm test)   # Node 22
 ```
+
+Packaging lives in `install.sh` (tested offline by `packaging/test-install.sh`), `packaging/homebrew/bamboo.rb.in`, `packaging/debian/` and `[package.metadata.deb]` in `crates/bamboo-cli/Cargo.toml`; `.github/workflows/release.yml` builds and publishes on a `v<workspace version>` tag.
 
 CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests under coverage, and fails below **89%** line coverage. When coverage changes, update the badge in `README.md` and the per-crate table in `docs/REFERENCE.md` (Coverage).
 

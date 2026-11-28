@@ -190,6 +190,24 @@ Bamboo is an MCP server with two tools:
 * `--list` shows each app, whether it is installed and connected, and its config path; `--dry-run` prints the entries without writing or issuing anything; `--remove` deletes the entries and revokes the tokens.
 * Restart an app after connecting it. Claude Code rewrites `~/.claude.json` while it runs, so quit it first (or use `claude mcp add bamboo -- bamboo mcp`).
 
+### Installing and running as a service
+
+| Channel | What you get |
+|---|---|
+| `install.sh` | Detects macOS/Linux and x86_64/arm64, downloads `bamboo-<tag>-<target>.tar.gz` from the GitHub release, verifies its `.sha256`, installs to `~/.local/bin` (`--dir`, `BAMBOO_INSTALL_DIR`). `--version vX.Y.Z` pins a release; `--service` runs `bamboo service install`. `BAMBOO_DOWNLOAD_BASE` points at a mirror (`packaging/test-install.sh` tests it offline with `file://`). |
+| Homebrew | The release's `bamboo.rb` (rendered from `packaging/homebrew/bamboo.rb.in`), for a tap. `brew services start bamboo` runs `bamboo serve` with data in Homebrew's `var/bamboo`. |
+| `.deb` | Built with `cargo deb -p bamboo-cli`. Installs `/usr/bin/bamboo`, the `bamboo` system user, `/etc/bamboo/bamboo.env` (mode 0640) and `bamboo.service` (hardened: `ProtectSystem=strict`, `ProtectHome`, `NoNewPrivileges`; data in `/var/lib/bamboo`). Not enabled by default: `sudo systemctl enable --now bamboo`. |
+| Source | `cargo install --path crates/bamboo-cli`. |
+
+Pushing a tag that matches the workspace version (`v0.2.0`) runs `.github/workflows/release.yml`: archives for `x86_64`/`aarch64` Linux (built on Ubuntu 22.04 for an older glibc) and macOS, `.deb` packages (installed and checked on the runner), the Homebrew formula, `SHA256SUMS` and `install.sh`, published as a GitHub release.
+
+**`bamboo service`** runs `bamboo serve` for the current user, started at login:
+
+* `install [--env VAR]… [--no-start] [--print] [-- serve args]` writes a launchd agent (`~/Library/LaunchAgents/bamboo.serve.plist`, logs in `~/Library/Logs/bamboo/serve.log`) or a systemd user unit (`~/.config/systemd/user/bamboo.service`, logs in `journalctl --user -u bamboo`), then starts it. The `serve` arguments are checked first. On Linux, `loginctl enable-linger "$USER"` keeps it running after logout.
+* Secrets never go into the unit. It runs `bamboo --env-file <file> serve …`, and the env file (mode 0600: `~/Library/Application Support/bamboo/bamboo.env` or `~/.config/bamboo/bamboo.env`) holds only the variables named with `--env`, copied from the current environment (for example `--env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY`).
+* `status` shows whether it is installed and running; `uninstall` stops and removes it and keeps the env file.
+* `--env-file PATH` works with every command: it loads `KEY=VALUE` lines (`#` comments, `export`, quotes) before anything else, and variables already set win.
+
 ### Memory proxy
 
 `bamboo proxy` gives an existing app memory by changing only its API base URL (for example `OPENAI_BASE_URL=http://127.0.0.1:8787/v1`, or `ANTHROPIC_BASE_URL=http://127.0.0.1:8787`).
@@ -480,6 +498,7 @@ Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion conne
 * The vector branch ranks every stored vector, with no similarity floor, so a weakly related memory can still fill a slot when few memories match. Use `k` and `token_budget` to keep the block short.
 * mTLS client principals (bearer tokens only today).
 * gRPC has no built-in TLS; only the HTTP API does.
+* Packages are built only for macOS and Linux (no Windows). Release builds, the `.deb` and the Homebrew formula are produced by the release workflow; no Homebrew tap is published yet.
 * Sign-in has no refresh tokens or token expiry, and no CORS headers, so browser-based MCP clients on other origins cannot complete it. Registration is open (as MCP clients expect); a registered client still needs a person's token to get access. Spent and expired codes stay in `_catalog/oauth/codes/`.
 * Vector recall is an exact SIMD scan of `VEC/` (no `VI/` clustering); scans are materialised per call and bounded by `max_scanned_keys`.
 * Fulltext indexing covers the `text` property; vector indexing covers `embedding`, with the dimension fixed per deployment by `default_vec_dims`.

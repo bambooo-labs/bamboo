@@ -1,0 +1,29 @@
+[Unit]
+Description=Bamboo graph memory for AI agents
+Documentation=https://github.com/bambooo-labs/bamboo
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bamboo
+Group=bamboo
+# Settings and secrets (BAMBOO_STORAGE_URL, AWS_*, BAMBOO_EMBEDDING_API_KEY, ...).
+EnvironmentFile=-/etc/bamboo/bamboo.env
+Environment=BAMBOO_DATA_DIR=/var/lib/bamboo
+ExecStart=/usr/bin/bamboo serve
+Restart=on-failure
+RestartSec=2
+StateDirectory=bamboo
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/bamboo
+
+[Install]
+WantedBy=multi-user.target

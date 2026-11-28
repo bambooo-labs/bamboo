@@ -13,6 +13,7 @@
 //! * `bamboo mcp`         — MCP server on stdio for desktop AI apps
 //! * `bamboo proxy`       — add memory to an OpenAI/Anthropic app via its base URL
 //! * `bamboo connect`     — register Bamboo with the AI apps on this machine
+//! * `bamboo service`     — run `bamboo serve` in the background (launchd/systemd)
 //!
 //! A config file is optional: see [`settings`] for how flags, `BAMBOO_*`
 //! environment variables, the file and defaults combine.
@@ -21,6 +22,7 @@ mod connect;
 mod inspect;
 mod mcp_bridge;
 mod proxy;
+mod service;
 mod settings;
 
 use anyhow::{bail, Context, Result};
@@ -48,8 +50,36 @@ use tokio::sync::watch;
     about = "Bamboo: graph memory for AI agents, running on object storage"
 )]
 struct Cli {
+    /// Load KEY=VALUE environment variables from this file first (variables
+    /// already set win). Used by `bamboo service`.
+    #[arg(long, global = true, value_name = "PATH")]
+    env_file: Option<std::path::PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum ServiceCmd {
+    /// Install and start the service. Arguments after `--` go to `bamboo serve`.
+    Install {
+        /// Copy this variable's current value into the service's env file (repeatable),
+        /// e.g. --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY.
+        #[arg(long = "env", value_name = "VAR")]
+        env: Vec<String>,
+        /// Write the files but do not start the service.
+        #[arg(long)]
+        no_start: bool,
+        /// Print the unit instead of installing it.
+        #[arg(long)]
+        print: bool,
+        /// Arguments for `bamboo serve`, e.g. -- --storage r2://ACCOUNT/bucket.
+        #[arg(last = true)]
+        serve_args: Vec<String>,
+    },
+    /// Stop the service and remove it (the env file is kept).
+    Uninstall,
+    /// Show whether the service is installed and running.
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -192,6 +222,12 @@ enum Cmd {
         /// Show which apps are installed and connected.
         #[arg(long)]
         list: bool,
+    },
+    /// Run `bamboo serve` in the background, started at login
+    /// (launchd on macOS, a systemd user unit on Linux).
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
     },
     /// Issue, list and revoke access tokens (stored hashed in the bucket).
     Token {
@@ -688,6 +724,7 @@ async fn run(cli: Cli) -> Result<()> {
             })
             .await
         }
+        Cmd::Service { cmd } => service_cmd(cmd),
         Cmd::Mcp { url, token } => {
             let bridge = mcp_bridge::Bridge::new(&url, token)?;
             bridge
@@ -703,6 +740,172 @@ async fn run(cli: Cli) -> Result<()> {
             if !healthy {
                 bail!("bamboo doctor found problems (see [FAIL] lines above)");
             }
+            Ok(())
+        }
+    }
+}
+
+/// Run a service-manager command, returning whether it succeeded.
+fn run_manager(prog: &str, args: &[&str], quiet: bool) -> Result<bool> {
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .with_context(|| format!("running `{prog}` (is it installed?)"))?;
+    if !out.status.success() && !quiet {
+        eprintln!(
+            "`{prog} {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.status.success())
+}
+
+fn user_id() -> Result<String> {
+    let out = std::process::Command::new("id").arg("-u").output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn service_cmd(cmd: ServiceCmd) -> Result<()> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .context("HOME is not set")?;
+    let macos = cfg!(target_os = "macos");
+    let layout = service::Layout::new(&home, macos);
+    match cmd {
+        ServiceCmd::Install {
+            env,
+            no_start,
+            print,
+            serve_args,
+        } => {
+            // Catch typos now rather than in a crash-looping service.
+            let mut check = vec!["bamboo".to_string(), "serve".to_string()];
+            check.extend(serve_args.iter().cloned());
+            if let Err(e) = Cli::try_parse_from(&check) {
+                bail!("invalid arguments for `bamboo serve`: {e}");
+            }
+            let exe = std::env::current_exe()
+                .and_then(|p| p.canonicalize())
+                .context("finding the bamboo executable")?
+                .display()
+                .to_string();
+            let command = service::command(&exe, &layout.env_file, &serve_args);
+            let unit = match &layout.log {
+                Some(log) => service::launchd_plist(&command, log),
+                None => service::systemd_unit(&command),
+            };
+            if print {
+                print!("{unit}");
+                return Ok(());
+            }
+            let mut vars = match std::fs::read_to_string(&layout.env_file) {
+                Ok(t) => service::parse_env_file(&t)
+                    .with_context(|| format!("in {}", layout.env_file.display()))?,
+                Err(_) => Default::default(),
+            };
+            for name in &env {
+                let v = std::env::var(name)
+                    .with_context(|| format!("--env {name}: the variable is not set"))?;
+                vars.insert(name.clone(), v);
+            }
+            if !layout.env_file.exists() || !env.is_empty() {
+                service::write_file(&layout.env_file, &service::render_env_file(&vars), 0o600)?;
+            }
+            if let Some(log) = &layout.log {
+                if let Some(d) = log.parent() {
+                    std::fs::create_dir_all(d)?;
+                }
+            }
+            service::write_file(&layout.unit, &unit, 0o644)?;
+            println!("Installed {}", layout.unit.display());
+            println!("Environment: {} (mode 0600)", layout.env_file.display());
+            if no_start {
+                return Ok(());
+            }
+            if macos {
+                let target = format!("gui/{}", user_id()?);
+                let _ = run_manager(
+                    "launchctl",
+                    &["bootout", &format!("{target}/{}", service::LABEL)],
+                    true,
+                );
+                let plist = layout.unit.display().to_string();
+                if !run_manager("launchctl", &["bootstrap", &target, &plist], false)? {
+                    bail!("could not start the service; check {plist}");
+                }
+                println!(
+                    "Started. Logs: {}",
+                    layout
+                        .log
+                        .as_ref()
+                        .map(|l| l.display().to_string())
+                        .unwrap_or_default()
+                );
+            } else {
+                run_manager("systemctl", &["--user", "daemon-reload"], false)?;
+                if !run_manager(
+                    "systemctl",
+                    &["--user", "enable", "--now", service::UNIT],
+                    false,
+                )? {
+                    bail!(
+                        "could not start the service; see `systemctl --user status {}`",
+                        service::UNIT
+                    );
+                }
+                println!("Started. Logs: journalctl --user -u {}", service::UNIT);
+                println!("To keep it running after you log out: loginctl enable-linger \"$USER\"");
+            }
+            Ok(())
+        }
+        ServiceCmd::Uninstall => {
+            if macos {
+                let target = format!("gui/{}/{}", user_id()?, service::LABEL);
+                let _ = run_manager("launchctl", &["bootout", &target], true);
+            } else {
+                let _ = run_manager(
+                    "systemctl",
+                    &["--user", "disable", "--now", service::UNIT],
+                    true,
+                );
+            }
+            match std::fs::remove_file(&layout.unit) {
+                Ok(()) => println!("Removed {}", layout.unit.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    println!("The service was not installed.")
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if !macos {
+                let _ = run_manager("systemctl", &["--user", "daemon-reload"], true);
+            }
+            if layout.env_file.exists() {
+                println!(
+                    "Kept {} (delete it if you no longer need it).",
+                    layout.env_file.display()
+                );
+            }
+            Ok(())
+        }
+        ServiceCmd::Status => {
+            if !layout.unit.exists() {
+                println!("Not installed. Install with: bamboo service install");
+                return Ok(());
+            }
+            println!("Installed: {}", layout.unit.display());
+            let running = if macos {
+                let target = format!("gui/{}/{}", user_id()?, service::LABEL);
+                run_manager("launchctl", &["print", &target], true).unwrap_or(false)
+            } else {
+                run_manager(
+                    "systemctl",
+                    &["--user", "is-active", "--quiet", service::UNIT],
+                    true,
+                )
+                .unwrap_or(false)
+            };
+            println!("Running: {}", if running { "yes" } else { "no" });
             Ok(())
         }
     }
@@ -993,13 +1196,27 @@ async fn serve_engine(
 }
 
 fn main() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    // Before any thread starts, so setting variables is safe.
+    if let Some(path) = &cli.env_file {
+        match service::read_env_file(path) {
+            Ok(vars) => {
+                for (k, v) in vars {
+                    std::env::set_var(k, v);
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {e:#}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,slatedb=warn,foyer=warn"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
