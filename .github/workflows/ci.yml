@@ -31,6 +31,17 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  deny:
+    name: licenses + bans (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Enforces deny.toml: license allow-list (no GPL/AGPL), banned crates
+      # (no C/C++ storage engines), advisories and allowed sources.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
   coverage:
     name: tests + coverage
     runs-on: ubuntu-latest
