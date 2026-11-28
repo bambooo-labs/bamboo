@@ -111,6 +111,15 @@ For apps configured with JSON (Claude Desktop, Cursor), add:
 
 `bamboo mcp` talks to the running `bamboo serve`. Remote MCP clients can use `http://<host>:8080/mcp` directly.
 
+For agents and apps you write, use the [Python](sdk/python) or [TypeScript](sdk/typescript) SDK:
+
+```python
+from bamboo_memory import Bamboo
+memory = Bamboo()
+memory.remember("Deploys freeze on Fridays", about=["deploys"])
+print(memory.context("can I deploy on Friday?"))
+```
+
 ### 5. Keep memory in S3 or R2
 
 One connection string moves the memory into a bucket:

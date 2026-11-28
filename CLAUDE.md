@@ -25,6 +25,13 @@ cargo run -p bamboo-cli -- token create my-agent         # issue a bearer token 
 BAMBOO_EMBEDDING_URL=ollama cargo run -p bamboo-cli -- serve   # server-side embeddings (or `openai` + BAMBOO_EMBEDDING_API_KEY)
 ```
 
+SDKs (no dependencies; CI also runs them against a live `bamboo serve` with `BAMBOO_E2E_URL`):
+
+```bash
+(cd sdk/python && PYTHONPATH=. python3 -m unittest discover -s tests)
+(cd sdk/typescript && npx tsc --noEmit && npm test)   # Node 22
+```
+
 CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests under coverage, and fails below **89%** line coverage. When coverage changes, update the badge in `README.md` and the per-crate table in `docs/REFERENCE.md` (Coverage).
 
 ## Workspace

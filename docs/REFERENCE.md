@@ -21,12 +21,14 @@ crates/
   bamboo-index     tokenizer, BM25, 772-byte int8 vectors + AVX2/NEON kernels, RRF ranking (no I/O)
   bamboo-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
   bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
-  bamboo-engine    partition writer, readers, graph transactions, executor, memory.* procedures
-  bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out
-  bamboo-cli       the `bamboo` binary
+  bamboo-engine    partition writer, readers, graph transactions, executor, memory.* procedures, embeddings
+  bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out, recall blocks, remember, MCP
+  bamboo-cli       the `bamboo` binary (including `bamboo mcp`)
   bamboo-bench     `bamboo-bench`, the retrieval benchmark harness (LongMemEval); not shipped
 proto/bamboo/v1/gateway.proto   gRPC service definition
 config/                      local-dev.toml (laptop) and cloudflare-r2.toml (cloud)
+sdk/python/                  `bamboo-memory` for Python (standard library only)
+sdk/typescript/              `bamboo-memory` for TypeScript (fetch, no dependencies)
 ```
 
 ## Local quick start (detailed)

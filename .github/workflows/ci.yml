@@ -75,3 +75,39 @@ jobs:
           name: lcov
           path: lcov.info
           if-no-files-found: ignore
+
+  sdks:
+    name: Python + TypeScript SDKs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: cargo build -p bamboo-cli
+      # Offline tests, then the same suites against a real `bamboo serve`.
+      - name: Start bamboo serve
+        run: |
+          ./target/debug/bamboo serve --storage "file://$RUNNER_TEMP/bamboo" \
+            --http 127.0.0.1:8080 --grpc 127.0.0.1:9090 > "$RUNNER_TEMP/serve.log" 2>&1 &
+          for _ in $(seq 50); do curl -fs localhost:8080/v1/health && break; sleep 0.2; done
+      - name: Python SDK
+        working-directory: sdk/python
+        env:
+          BAMBOO_E2E_URL: http://127.0.0.1:8080
+        run: PYTHONPATH=. python -m unittest discover -s tests -v
+      - name: TypeScript SDK
+        working-directory: sdk/typescript
+        env:
+          BAMBOO_E2E_URL: http://127.0.0.1:8080
+        run: |
+          npm install --no-save typescript@5.9.3
+          npx tsc -p tsconfig.json --noEmit
+          npm test
+      - if: failure()
+        run: cat "$RUNNER_TEMP/serve.log"
