@@ -285,7 +285,7 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `LB/{label}/{uuid}`, `PI/{index}/{value}/{uuid}` | Label index and property index |
 | `FT/{term}/{uuid}`, `FT$/{term}`, `FTS/stats` | BM25 postings, document frequencies and corpus statistics |
 | `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` (772 bytes at D = 768) |
-| `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta` | Idempotency records, schema, and format version / writer epoch |
+| `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta`, `CAT/seq` | Idempotency records, schema, format version / writer epoch, and the latest commit sequence (readers use it to wait for a write) |
 
 Key encoding rules:
 
@@ -376,19 +376,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **90.7%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+Line coverage is **90.2%** (on Rust 1.100, as in CI, measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
 
 | Crate | Line coverage |
 |---|---|
-| `bamboo-core` | 96.2% |
-| `bamboo-index` | 97.6% |
-| `bamboo-storage` | 90.5% |
-| `bamboo-cypher` | 92.3% |
-| `bamboo-engine` | 88.6% |
-| `bamboo-gateway` | 95.5% |
-| `bamboo-cli` | 65.0% |
-| `bamboo-bench` | 95.0% |
-| **Total** | **90.7%** |
+| `bamboo-core` | 95.9% |
+| `bamboo-index` | 97.5% |
+| `bamboo-storage` | 89.3% |
+| `bamboo-cypher` | 92.9% |
+| `bamboo-engine` | 87.7% |
+| `bamboo-gateway` | 95.0% |
+| `bamboo-cli` | 64.5% |
+| `bamboo-bench` | 94.3% |
+| **Total** | **90.2%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 

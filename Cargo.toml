@@ -16,7 +16,7 @@ version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Elastic-2.0"
-repository = "https://github.com/aronvel/mem-grpah"
+repository = "https://github.com/bambooo-labs/bamboo"
 
 # NOTE: the original blueprint pinned slatedb 0.4 / foyer 0.14. Those releases
 # predate SlateDB's DbReader, WriteHandle durability waiters and the

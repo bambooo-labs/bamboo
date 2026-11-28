@@ -401,6 +401,18 @@ pub fn decode_doc_freq(b: &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(arr4(b)?))
 }
 
+/// Value of `CAT/seq`: the commit sequence number (8 bytes, little endian).
+pub fn encode_seq(seq: u64) -> [u8; 8] {
+    seq.to_le_bytes()
+}
+
+pub fn decode_seq(b: &[u8]) -> Result<u64> {
+    if b.len() != 8 {
+        return Err(BambooError::Codec("CAT/seq must be 8 bytes".into()));
+    }
+    Ok(u64::from_le_bytes(arr8(b)?))
+}
+
 /// Value of `FTS/stats` (16 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct FtsStats {

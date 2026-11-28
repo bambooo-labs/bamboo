@@ -1,6 +1,6 @@
 # Bamboo — graph memory for AI agents, running on object storage
 
-[![Coverage](https://img.shields.io/badge/coverage-90.7%25-97ca00)](docs/REFERENCE.md#coverage)
+[![Coverage](https://img.shields.io/badge/coverage-90.2%25-97ca00)](docs/REFERENCE.md#coverage)
 [![License](https://img.shields.io/badge/license-Elastic--2.0-007ec6)](LICENSE)
 
 Bamboo gives your agents a long-term memory: facts, entities and their links, searchable by keyword, vector and graph through openCypher. Everything is stored in object storage, so a single bucket is the whole database.

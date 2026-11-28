@@ -454,9 +454,12 @@ async fn restart_and_fresh_reader_reconstruct_identical_state() {
     assert_eq!(w2.epoch(), 2);
     let mut after = dump(w2.db().as_ref()).await;
     let mut before_wo_meta = before.clone();
-    let meta_key = Bytes::from(Key::CatalogMeta.encode().unwrap());
-    before_wo_meta.remove(&meta_key);
-    after.remove(&meta_key);
+    // A starting writer rewrites both catalog keys (epoch and start seq).
+    for k in [Key::CatalogMeta, Key::CatalogSeq] {
+        let k = Bytes::from(k.encode().unwrap());
+        before_wo_meta.remove(&k);
+        after.remove(&k);
+    }
     assert_eq!(
         after, before_wo_meta,
         "restart reconstructs identical state"
@@ -671,4 +674,54 @@ async fn crashed_writer_is_fenced_after_takeover() {
     let kv: &dyn KvRead = db.as_ref();
     assert_eq!(count_prefix(kv, P_LABEL).await, 1);
     b.close().await.unwrap();
+}
+
+/// Regression: SlateDB publishes a reader's new `durable_seq` slightly before
+/// it installs the state holding those writes. `wait_for_seq` must only return
+/// once a read through the reader actually sees the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn min_seq_barrier_guarantees_read_your_writes() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let w = open(&store, "w1").await;
+    let reader = PartitionReader::open(
+        store.clone(),
+        "part-01",
+        &cfg(),
+        None,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    // The writer's starting sequence is already marked visible.
+    reader
+        .wait_for_seq(w.last_seq().await, Duration::from_secs(10))
+        .await
+        .unwrap();
+    for i in 0..100 {
+        let mut t = fresh(w.begin(None).await.unwrap());
+        let f =
+            t.tx.create_vertex(
+                NewVertex::new("agent")
+                    .label("Fact")
+                    .prop("text", Value::String(format!("barrier {i}"))),
+            )
+            .await
+            .unwrap();
+        let out = w.commit(t, "{}".into()).await.unwrap();
+        reader
+            .wait_for_seq(out.seq, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(
+            get_vertex(reader.kv().as_ref(), &f.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "commit {i} (seq {}) not visible after the barrier",
+            out.seq
+        );
+        assert!(reader.visible_seq().await.unwrap() >= out.seq);
+    }
+    reader.close().await.unwrap();
+    w.close().await.unwrap();
 }
