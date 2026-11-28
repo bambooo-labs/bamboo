@@ -48,6 +48,18 @@ async fn open(store: &Arc<dyn ObjectStore>, name: &str) -> Arc<PartitionWriter> 
         .unwrap()
 }
 
+/// A successor writer with a normal lease: with the short test TTL its lease
+/// could expire while it opens the database on a loaded CI runner.
+async fn open_successor(store: &Arc<dyn ObjectStore>, name: &str) -> Arc<PartitionWriter> {
+    let cfg = EngineConfig {
+        lease_ttl_ms: 10_000,
+        ..cfg()
+    };
+    PartitionWriter::open(store.clone(), "part-01", &cfg, None, ident(name))
+        .await
+        .unwrap()
+}
+
 fn fresh(b: Begin) -> Box<bamboo_engine::writer::WriteTxn> {
     match b {
         Begin::Fresh(t) => t,
@@ -438,7 +450,7 @@ async fn restart_and_fresh_reader_reconstruct_identical_state() {
     w.close().await.unwrap();
 
     // Restart the writer on the same directory.
-    let w2 = open(&store, "w2").await;
+    let w2 = open_successor(&store, "w2").await;
     assert_eq!(w2.epoch(), 2);
     let mut after = dump(w2.db().as_ref()).await;
     let mut before_wo_meta = before.clone();
@@ -642,7 +654,7 @@ async fn crashed_writer_is_fenced_after_takeover() {
     a.commit(t, result_with_id(f.id)).await.unwrap();
     a.crash().await;
 
-    let b = open(&store, "writer-b").await; // waits for A's lease to expire
+    let b = open_successor(&store, "writer-b").await; // waits for A's lease to expire
     assert_eq!(b.epoch(), a.epoch() + 1);
     assert!(matches!(a.begin(None).await, Err(BambooError::Fenced(_))));
 

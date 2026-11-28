@@ -601,8 +601,12 @@ async fn fault_kill_writer_mid_transaction() {
     // While A's lease is still live, the gateway reports the writer unavailable.
     let err = router.execute(&agent(), req2.clone()).await.unwrap_err();
     assert!(err.is_retryable(), "{err:?}");
-    // Writer B takes over after the lease expires (epoch + 1)...
-    let (_b_srv, b_engine) = start_writer_role(&store, &c).await;
+    // Writer B takes over after the lease expires (epoch + 1). B gets a
+    // normal lease: with the short test TTL it could expire while B opens its
+    // database on a loaded CI runner.
+    let mut c_b = c.clone();
+    c_b.engine.lease_ttl_ms = 10_000;
+    let (_b_srv, b_engine) = start_writer_role(&store, &c_b).await;
     let b_writer = b_engine.handle("part-01").unwrap().writer.clone().unwrap();
     assert_eq!(b_writer.epoch(), a_writer.epoch() + 1);
     assert!(matches!(
