@@ -2,7 +2,9 @@
 # Homebrew formula for Bamboo (macOS and Linux). The release workflow fills
 # in @VERSION@ and the @SHA_*@ checksums, attaches the result (bamboo.rb) to
 # the release and pushes it to bambooo-labs/homebrew-tap as Formula/bamboo.rb:
-#   brew install bambooo-labs/tap/bamboo && brew services start bamboo
+#   brew tap bambooo-labs/tap && brew install bamboo && brew services start bamboo
+# A tap is needed because homebrew-core only accepts open-source licenses;
+# see "Known limitations" in docs/REFERENCE.md for the path to `brew install bamboo`.
 class Bamboo < Formula
   desc "Graph memory for AI agents, running on object storage"
   homepage "https://github.com/bambooo-labs/bamboo"

@@ -105,7 +105,7 @@ jobs:
           tag_name: ${{ env.TAG }}
           files: dist/*
           generate_release_notes: true
-      # `brew install bambooo-labs/tap/bamboo` reads Formula/bamboo.rb there.
+      # `brew tap bambooo-labs/tap && brew install bamboo` reads Formula/bamboo.rb there.
       - name: Update the Homebrew tap
         if: env.HOMEBREW_TAP_TOKEN != ''
         run: |

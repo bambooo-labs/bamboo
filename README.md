@@ -25,7 +25,8 @@ All memory is kept in a folder on your computer or in a cloud storage bucket (Am
 **1. Install** with [Homebrew](https://brew.sh), on macOS or Linux (including Ubuntu):
 
 ```bash
-brew install bambooo-labs/tap/bamboo
+brew tap bambooo-labs/tap
+brew install bamboo
 ```
 
 No Homebrew? `curl -fsSL https://raw.githubusercontent.com/bambooo-labs/bamboo/main/install.sh | sh` does the same.
