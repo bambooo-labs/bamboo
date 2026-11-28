@@ -6,7 +6,7 @@ Guidance for Claude Code when working in this repository.
 
 Bamboo is graph memory for AI agents, stored in object storage (S3, R2, SeaweedFS, RustFS or a local folder). It is a Rust workspace queried with openCypher over HTTP/2 JSON and gRPC. The CLI binary is `bamboo` (`serve`, `gateway`, `writer`, `reader`, `compactor`, `conformance`, `inspect`).
 
-Everything is named **Bamboo / `bamboo`**: crates, types (`BambooError`, `BambooConfig`), gRPC `bamboo.v1.Bamboo`, metrics `bamboo_*`. The old name `ogm` must not come back anywhere.
+Everything is named **Bamboo / `bamboo`**: crates, types (`BambooError`, `BambooConfig`), gRPC `bamboo.v1.Bamboo`, metrics `bamboo_*`. The old name `ogm` must not come back anywhere, except in the "Upgrading from `ogm`" notes in `docs/REFERENCE.md`.
 
 ## Commands
 
@@ -46,7 +46,7 @@ Integration tests per phase: `crates/bamboo-storage/tests/gate2.rs`, `crates/bam
 - Library code must not use `.unwrap()`, `todo!()` or `unimplemented!()`.
 - No GPL/AGPL dependencies and no C/C++ storage engines (`deny.toml`).
 - New behaviour gets tests; keep tests offline (in-memory or temp-dir storage).
-- Parser changes must keep the depth limit (`MAX_DEPTH` 256) so deep input returns a `SYNTAX` error instead of overflowing the stack.
+- Parser changes must keep the depth limit (`MAX_DEPTH` 256) so deep input returns a `SYNTAX` error instead of overflowing the stack. `AND`/`OR`/`XOR` chains are built as balanced trees (`⌈log2 n⌉` levels); other operator chains count one level per link.
 
 ## Docs
 

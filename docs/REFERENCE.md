@@ -107,7 +107,7 @@ The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, and
 * `id` cannot be set or removed.
 * With `require_params = true`, string and list literals are rejected, so values have to be passed as `$parameters`. This stops prompt-injected text from turning into query structure.
 * Every query is subject to `timeout_ms`, `max_rows`, `max_hops` and `max_scanned_keys`.
-* Queries are capped at 1 MiB. Expression trees are capped at 256 levels: nesting, `NOT` and unary-minus chains, `.prop` and `[i]` chains, and each link of an operator chain such as `a AND b AND c` all count. A deeper query gets a `SYNTAX` error instead of exhausting the stack.
+* Queries are capped at 1 MiB. Expression trees are capped at 256 levels: nesting, `NOT` and unary-minus chains, `.prop` and `[i]` chains, and each link of an operator chain such as `a + b + c` all count. A deeper query gets a `SYNTAX` error instead of exhausting the stack. `AND`, `OR` and `XOR` chains are built as balanced trees, so `n` conditions add only `⌈log2 n⌉` levels: a filter with thousands of `OR`ed conditions parses fine, though `x IN $list` is simpler for long lists of values.
 
 **Reserved property names:** `visibility`, `owner`, `confidence`, `valid_from` and `valid_to` set record metadata. `embedding` is quantized into the `VEC/` key and is never stored on the vertex itself. `text` is indexed for BM25.
 
@@ -208,6 +208,26 @@ The physical layout is identical on `file://` and `s3://`:
 | `object_store` via `slatedb::object_store` | The whole workspace compiles against one `object_store` version. |
 | `LocalConditionalStore` wrapper | `object_store`'s `LocalFileSystem` returns `NotImplemented` for `PutMode::Update`; the wrapper adds it with an OS file lock and ETag compare, so lease takeover works on `file://`. |
 | `protox` + `tonic-build` | Protobuf compiled in pure Rust; no system `protoc`. |
+
+## Upgrading from `ogm`
+
+Bamboo was previously named `ogm`. The data format is unchanged, so existing partitions open as they are, but these names changed:
+
+| Before | Now | What to do |
+|---|---|---|
+| `ogm` binary | `bamboo` | Update scripts and service units. |
+| gRPC `ogm.v1.Ogm`, header `x-ogm-code` | `bamboo.v1.Bamboo`, `x-bamboo-code` | Regenerate gRPC clients from `proto/bamboo/v1/gateway.proto`. |
+| Metrics `ogm_*` | `bamboo_*` | Update dashboards and alerts. |
+| Local-dev store `/tmp/ogm-local-dev` | `/tmp/bamboo-local-dev` | Move the data (below), or point `[storage] url` at the old folder. |
+| Lock folder `<root>/.ogm-locks` (`file://` stores) | `<root>/.bamboo-locks` | Stop every `ogm` process before starting `bamboo` on the same store (below). |
+
+Move a local-dev store, with every `ogm` process stopped first:
+
+```bash
+mv /tmp/ogm-local-dev /tmp/bamboo-local-dev
+```
+
+**Never run `ogm` and `bamboo` against the same `file://` store at the same time.** On local folders, writers serialise lease updates through an OS lock in the lock folder, and the two versions use different folders, so they would not exclude each other. After the switch, `<root>/.ogm-locks` can be deleted. Object-storage backends (`s3://`) use conditional puts instead and are not affected.
 
 ## Development
 

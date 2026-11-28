@@ -22,10 +22,10 @@ Bamboo gives your agents a long-term memory: facts, entities and their links, se
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-half-dark.svg">
-  <img alt="Smooth line chart of retrieval recall on LongMemEval-S as more sessions are returned. Bamboo: 76.4% in the top 3, 82.3% in the top 5, 89.3% in the top 10. BM25: 65.4%, 74.2% and 82.3%. At the top 10, Bamboo leads by 7.0 points." src="docs/assets/bench-half-light.svg">
+  <img alt="Smooth line chart of retrieval recall on LongMemEval-S as more sessions are returned, Bamboo keyword search vs BM25. Bamboo: 76.4% in the top 3, 82.3% in the top 5, 89.3% in the top 10. BM25: 65.4%, 74.2% and 82.3%. At the top 10, Bamboo finds all the evidence for 8.5% more questions." src="docs/assets/bench-half-light.svg">
 </picture>
 
-This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longmemeval): for what share of questions is all the evidence in the top *k* sessions returned? Both lines are real measurements on 419 questions, scored with LongMemEval's own code against its BM25 baseline. **In the top 10 sessions, Bamboo finds all the evidence for 89.3% of questions against 82.3% for BM25, 7.0 points more** (82.3% vs 74.2% in the top 5). The lead grows with history length: on 1M-token histories, Bamboo finds all the evidence for 70.9% of questions in the top 5, against 57.8% for BM25.
+This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longmemeval): for what share of questions is all the evidence in the top *k* sessions returned? Both lines are real measurements on 419 questions, scored with LongMemEval's own code against its BM25 baseline. The chart and the retrieval cards above use Bamboo's built-in keyword search (`memory.keyword`), with no embeddings. **In the top 10, Bamboo finds all the evidence for 8.5% more questions than BM25** (89.3% vs 82.3%), and the gain grows with history length: **22.7% more on 1M-token histories** (70.9% vs 57.8% in the top 5). With embeddings, plain vector search still beats Bamboo's hybrid search in the top 5 (90.5% vs 88.5%); see [the benchmark page](bench/longmemeval/README.md#with-embeddings-plain-vector-search-vs-bamboo).
 
 **Answer accuracy:** an LLM answers each question from the retrieved memory, and an LLM grades the answer, using LongMemEval's own prompts.
 
@@ -34,7 +34,7 @@ This chart shows retrieval on [LongMemEval](https://github.com/xiaowu0162/longme
 | **Bamboo, top 10 sessions** | **84.6%** |
 | Perfect memory (true evidence) | 91.0% |
 
-For Bamboo, the model reads the **top 10 sessions** Bamboo retrieves. For **perfect memory**, the same model reads only the sessions that hold the answer: a memory that never misses and adds nothing irrelevant, so it is the best score any memory can reach. Both were measured on all 500 questions with DeepSeek-V4.1-Flash. Bamboo is **6.4 points below perfect memory**, with a margin of error of about ±3.2 points. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
+For Bamboo, the model reads the **top 10 sessions** Bamboo retrieves. For **perfect memory**, the same model reads only the sessions that hold the answer: a memory that never misses and adds nothing irrelevant, so it is the best score any memory can reach. Both were measured on all 500 questions with DeepSeek-V4.1-Flash. Bamboo scores **84.6% against perfect memory's 91.0%**; each score has a margin of error of about ±3.2 percentage points. Details are in [`bench/longmemeval`](bench/longmemeval/README.md).
 
 ## Setup
 
