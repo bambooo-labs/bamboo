@@ -15,10 +15,14 @@ use bamboo_core::error::{BambooError, Result};
 ///
 /// Every level that becomes a level of the AST counts: parentheses and nested
 /// sub-expressions, `NOT`/unary-minus chains, each link of a left-associative
-/// operator chain (`a + b + c`, `x AND y AND z`), and each `.prop` / `[i]`
+/// operator chain (`a + b + c`, `a = b = c`), and each `.prop` / `[i]`
 /// postfix. Without counting chains, a flat query such as `RETURN 1+1+…+1`
 /// parses iteratively but produces a degenerate tree whose recursive
 /// planning, evaluation and `Drop` overflow the stack and abort the process.
+///
+/// `AND`, `OR` and `XOR` chains are associative, so they are built as
+/// balanced trees instead: `n` operands add only `⌈log2 n⌉` levels, and long
+/// filters such as `x = $p0 OR … OR x = $p300` stay well within the limit.
 pub const MAX_DEPTH: usize = 256;
 
 /// Parse one statement (an optional trailing `;` is allowed).
@@ -29,6 +33,7 @@ pub fn parse(src: &str) -> Result<Statement> {
         pos: 0,
         src,
         depth: 0,
+        peak: 0,
     };
     let stmt = p.statement()?;
     if p.peek() == &Tok::Semicolon {
@@ -45,6 +50,8 @@ struct Parser<'a> {
     pos: usize,
     src: &'a str,
     depth: usize,
+    /// Deepest AST level reached so far (see [`Parser::bool_chain`]).
+    peak: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -687,10 +694,41 @@ impl<'a> Parser<'a> {
     /// the whole parse is abandoned, so no restore is needed.
     fn descend(&mut self) -> Result<()> {
         self.depth += 1;
+        self.peak = self.peak.max(self.depth);
         if self.depth > MAX_DEPTH {
             return Err(self.err("expression nested too deeply"));
         }
         Ok(())
+    }
+
+    /// Parse `operand (KW operand)*` into a balanced tree of `op`.
+    ///
+    /// The operator is associative (Kleene logic), and evaluation still
+    /// visits operands left to right and stops at the same operand, so the
+    /// tree shape changes neither results nor errors. Each operand is parsed
+    /// at the chain's own depth; the chain then adds `⌈log2 n⌉` levels on top
+    /// of its deepest operand, which is checked against [`MAX_DEPTH`].
+    fn bool_chain(
+        &mut self,
+        kw: &str,
+        op: BinOp,
+        operand: fn(&mut Self) -> Result<Expr>,
+    ) -> Result<Expr> {
+        let base = self.depth;
+        let outer_peak = self.peak;
+        self.peak = base;
+        let mut items = vec![operand(self)?];
+        while self.eat_kw(kw) {
+            items.push(operand(self)?);
+        }
+        let levels = usize::BITS - (items.len() - 1).leading_zeros(); // ⌈log2 n⌉
+        let total = self.peak + levels as usize;
+        if total > MAX_DEPTH {
+            return Err(self.err("expression nested too deeply"));
+        }
+        self.peak = outer_peak.max(total);
+        self.depth = base;
+        balanced(op, items).ok_or_else(|| self.err("expected an expression"))
     }
 
     fn expr(&mut self) -> Result<Expr> {
@@ -701,36 +739,15 @@ impl<'a> Parser<'a> {
     }
 
     fn or(&mut self) -> Result<Expr> {
-        let base = self.depth;
-        let mut l = self.xor()?;
-        while self.eat_kw("OR") {
-            self.descend()?;
-            l = Expr::Binary(BinOp::Or, Box::new(l), Box::new(self.xor()?));
-        }
-        self.depth = base;
-        Ok(l)
+        self.bool_chain("OR", BinOp::Or, Self::xor)
     }
 
     fn xor(&mut self) -> Result<Expr> {
-        let base = self.depth;
-        let mut l = self.and()?;
-        while self.eat_kw("XOR") {
-            self.descend()?;
-            l = Expr::Binary(BinOp::Xor, Box::new(l), Box::new(self.and()?));
-        }
-        self.depth = base;
-        Ok(l)
+        self.bool_chain("XOR", BinOp::Xor, Self::and)
     }
 
     fn and(&mut self) -> Result<Expr> {
-        let base = self.depth;
-        let mut l = self.not()?;
-        while self.eat_kw("AND") {
-            self.descend()?;
-            l = Expr::Binary(BinOp::And, Box::new(l), Box::new(self.not()?));
-        }
-        self.depth = base;
-        Ok(l)
+        self.bool_chain("AND", BinOp::And, Self::not)
     }
 
     fn not(&mut self) -> Result<Expr> {
@@ -1075,6 +1092,20 @@ fn find_dims(e: &Expr) -> Option<u32> {
         }
     }
     found
+}
+
+/// A balanced binary tree of `op` over `items`, keeping their order
+/// (`None` only for an empty list).
+fn balanced(op: BinOp, mut items: Vec<Expr>) -> Option<Expr> {
+    if items.len() <= 1 {
+        return items.pop();
+    }
+    let right = items.split_off(items.len() / 2);
+    Some(Expr::Binary(
+        op,
+        Box::new(balanced(op, items)?),
+        Box::new(balanced(op, right)?),
+    ))
 }
 
 #[cfg(test)]

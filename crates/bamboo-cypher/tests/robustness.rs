@@ -105,9 +105,6 @@ fn degenerate_chains_are_rejected_instead_of_overflowing_the_stack() {
         ("subtraction", format!("RETURN 1{}", "-1".repeat(n))),
         ("multiplication", format!("RETURN 1{}", "*1".repeat(n))),
         ("power", format!("RETURN 1{}", "^1".repeat(n))),
-        ("AND", format!("RETURN true{}", " AND true".repeat(n))),
-        ("OR", format!("RETURN true{}", " OR true".repeat(n))),
-        ("XOR", format!("RETURN true{}", " XOR true".repeat(n))),
         ("comparison", format!("RETURN 1{}", " = 1".repeat(n))),
         ("IS NULL", format!("RETURN 1{}", " IS NULL".repeat(n))),
         ("IN", format!("RETURN 1{}", " IN [1]".repeat(n))),
@@ -133,13 +130,6 @@ fn degenerate_chains_are_rejected_instead_of_overflowing_the_stack() {
             "function",
             format!("RETURN {}1{}", "abs(".repeat(n), ")".repeat(n)),
         ),
-        (
-            "where",
-            format!(
-                "MATCH (n) WHERE n.a = 1{} RETURN n",
-                " AND n.a = 1".repeat(n)
-            ),
-        ),
     ];
     for (name, q) in shapes {
         assert!(q.len() <= MAX_QUERY_BYTES, "{name} exceeds the size cap");
@@ -158,9 +148,18 @@ fn depth_limit_is_exact_for_each_construct() {
             format!("RETURN 1{}", "+1".repeat(ok)),
             format!("RETURN 1{}", "+1".repeat(ok + 1)),
         ),
+        // A boolean chain adds ⌈log2 n⌉ levels: 2 operands add 1, 3 add 2.
         (
-            format!("RETURN true{}", " AND true".repeat(ok)),
-            format!("RETURN true{}", " AND true".repeat(ok + 1)),
+            format!(
+                "RETURN {}true AND true{}",
+                "(".repeat(ok - 1),
+                ")".repeat(ok - 1)
+            ),
+            format!(
+                "RETURN {}true AND true AND true{}",
+                "(".repeat(ok - 1),
+                ")".repeat(ok - 1)
+            ),
         ),
         (
             format!("RETURN {}true", "NOT ".repeat(ok)),
@@ -179,6 +178,71 @@ fn depth_limit_is_exact_for_each_construct() {
         assert!(parse(&good).is_ok(), "{}…", &good[..40.min(good.len())]);
         assert_too_deep(&bad);
     }
+}
+
+/// `AND`, `OR` and `XOR` chains are balanced trees: tens of thousands of
+/// operands parse at logarithmic depth, and everything downstream (planning,
+/// cloning, formatting, dropping) stays safe on a worker stack.
+#[test]
+fn boolean_chains_are_balanced_and_safe_at_any_length() {
+    let n = 60_000;
+    let queries = vec![
+        format!("RETURN true{}", " AND true".repeat(n)),
+        format!("RETURN true{}", " OR true".repeat(n)),
+        format!("RETURN true{}", " XOR true".repeat(n)),
+        format!(
+            "MATCH (n) WHERE n.a = 1{} RETURN n",
+            " AND n.a = 1".repeat(n)
+        ),
+        format!(
+            "MATCH (n) WHERE n.a = $p{} RETURN n",
+            " OR n.a = $p".repeat(n)
+        ),
+    ];
+    for q in queries {
+        assert!(q.len() <= MAX_QUERY_BYTES);
+        on_worker_stack(move || {
+            let stmt = parse(&q).unwrap_or_else(|e| panic!("{e}: {}", &q[..40]));
+            let copy = stmt.clone();
+            assert_eq!(copy, stmt);
+            let _ = format!("{stmt:?}");
+            let _ = plan(&stmt, &ctx());
+        });
+    }
+    // 1,024 operands: 10 levels of AND above the leaves.
+    let q = format!("RETURN true{}", " AND true".repeat(1023));
+    assert_eq!(expr_depth(&first_return_expr(&q)), 11);
+    // 1,025 operands need one more level.
+    let q = format!("RETURN true{}", " AND true".repeat(1024));
+    assert_eq!(expr_depth(&first_return_expr(&q)), 12);
+}
+
+/// Operands keep their order in a balanced chain.
+#[test]
+fn boolean_chains_keep_operand_order() {
+    use bamboo_cypher::ast::BinOp;
+    fn leaves(e: &Expr, out: &mut Vec<String>) {
+        match e {
+            Expr::Binary(BinOp::Or, a, b) => {
+                leaves(a, out);
+                leaves(b, out);
+            }
+            Expr::Param(p) => out.push(p.clone()),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let names: Vec<String> = (0..37).map(|i| format!("p{i}")).collect();
+    let q = format!(
+        "RETURN {}",
+        names
+            .iter()
+            .map(|n| format!("${n}"))
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    );
+    let mut got = Vec::new();
+    leaves(&first_return_expr(&q), &mut got);
+    assert_eq!(got, names);
 }
 
 /// Realistic queries are nowhere near the limit: a 200-condition filter and
