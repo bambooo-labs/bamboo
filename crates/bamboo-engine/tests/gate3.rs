@@ -106,7 +106,7 @@ async fn one_statement_writes_every_index_atomically() {
                 .prop(
                     "text",
                     Value::String(
-                        "Arun increased checkout-api timeout to 30 seconds after ERR_504".into(),
+                        "Alex increased checkout-api timeout to 30 seconds after ERR_504".into(),
                     ),
                 )
                 .prop(
@@ -520,7 +520,7 @@ async fn invalidate_supersedes_and_preserves_history() {
         .visibility(Visibility::Company)
         .prop(
             "text",
-            Value::String("Arun increased checkout-api timeout to 30 seconds after ERR_504".into()),
+            Value::String("Alex increased checkout-api timeout to 30 seconds after ERR_504".into()),
         );
     nv.valid_from = Some(at);
     let f2 = t.tx.create_vertex(nv).await.unwrap();

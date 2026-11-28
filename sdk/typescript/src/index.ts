@@ -5,7 +5,7 @@
  * ```ts
  * import { Bamboo } from "bamboo-memory";
  * const memory = new Bamboo(); // BAMBOO_URL / BAMBOO_TOKEN, default http://127.0.0.1:8080
- * await memory.remember("Arun raised the checkout-api timeout to 30 s", { about: ["checkout-api"] });
+ * await memory.remember("Alex raised the checkout-api timeout to 30 s", { about: ["checkout-api"] });
  * const block = await memory.context("why did checkout-api time out?");
  * ```
  *

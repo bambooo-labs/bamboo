@@ -54,7 +54,7 @@ Write a fact with its provenance. `default_vec_dims` is 768 in `local-dev.toml`,
 ```bash
 curl -s localhost:8080/v1/cypher -H 'content-type: application/json' -d '{
   "query": "MERGE (e:Entity {name: $svc}) CREATE (f:Fact {text: $text, visibility: \"company\"})-[:ABOUT]->(e), (f)-[:FROM]->(:Episode {source_uri: $src, visibility: \"company\"}) RETURN id(f) AS id",
-  "params": {"svc": "checkout-api", "text": "Arun increased checkout-api timeout to 30 seconds after ERR_504", "src": "jira://OPS-482"},
+  "params": {"svc": "checkout-api", "text": "Alex increased checkout-api timeout to 30 seconds after ERR_504", "src": "jira://OPS-482"},
   "idempotency_key": "ops-482-update"
 }'
 ```
@@ -113,7 +113,7 @@ Send `Authorization: Bearer <token>` with each request. A token maps to a princi
 `POST /v1/remember` (gRPC `Remember`) stores a memory from text alone:
 
 ```json
-{"text": "Arun increased checkout-api timeout to 30 seconds", "about": ["checkout-api", "Arun"],
+{"text": "Alex increased checkout-api timeout to 30 seconds", "about": ["checkout-api", "Alex"],
  "source": "jira://OPS-482", "visibility": "company", "confidence": 0.9,
  "valid_from": "2026-11-19T14:30:00Z", "supersedes": "<id of the memory this replaces>",
  "idempotency_key": "ops-482"}

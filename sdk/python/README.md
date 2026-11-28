@@ -12,8 +12,8 @@ from bamboo_memory import Bamboo
 memory = Bamboo()  # BAMBOO_URL and BAMBOO_TOKEN, default http://127.0.0.1:8080
 
 saved = memory.remember(
-    "Arun increased checkout-api timeout to 30 seconds after ERR_504",
-    about=["checkout-api", "Arun"],
+    "Alex increased checkout-api timeout to 30 seconds after ERR_504",
+    about=["checkout-api", "Alex"],
     source="jira://OPS-482",
     visibility="company",
 )

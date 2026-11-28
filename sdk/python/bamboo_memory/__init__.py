@@ -4,7 +4,7 @@
     from bamboo_memory import Bamboo
 
     memory = Bamboo()                      # BAMBOO_URL / BAMBOO_TOKEN, default http://127.0.0.1:8080
-    memory.remember("Arun raised the checkout-api timeout to 30 s", about=["checkout-api"])
+    memory.remember("Alex raised the checkout-api timeout to 30 s", about=["checkout-api"])
     prompt_block = memory.context("why did checkout-api time out?")
 
 Only the standard library is used. Every call raises `BambooError` on failure.

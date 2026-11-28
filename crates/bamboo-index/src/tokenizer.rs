@@ -56,11 +56,11 @@ mod tests {
 
     #[test]
     fn keeps_technical_tokens() {
-        let t = tokenize("Arun increased checkout-api timeout to 30 seconds after ERR_504.");
+        let t = tokenize("Alex increased checkout-api timeout to 30 seconds after ERR_504.");
         assert_eq!(
             t,
             vec![
-                "arun",
+                "alex",
                 "increased",
                 "checkout-api",
                 "timeout",

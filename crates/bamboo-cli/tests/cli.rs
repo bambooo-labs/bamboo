@@ -150,7 +150,7 @@ fn serve_starts_and_recalls_in_under_two_seconds() {
         "/v1/cypher",
         &serde_json::json!({
             "query": "CREATE (f:Fact {text: $t, embedding: $e, visibility: 'company'})-[:FROM]->(:Episode {source_uri: $src, visibility: 'company'}) RETURN id(f) AS id",
-            "params": {"t": "Arun increased checkout-api timeout to 30 seconds after ERR_504", "e": [0.1, 0.9, 0.0, 0.2], "src": "jira://OPS-482"},
+            "params": {"t": "Alex increased checkout-api timeout to 30 seconds after ERR_504", "e": [0.1, 0.9, 0.0, 0.2], "src": "jira://OPS-482"},
             "idempotency_key": "smoke-1"
         }),
     );

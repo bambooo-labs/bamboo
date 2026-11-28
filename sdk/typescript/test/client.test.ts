@@ -30,7 +30,7 @@ test("remember sends text, options and a generated key; retries reuse it", async
     [200, { id: "01a2", partition: "part-01", seq: 3, deduplicated: false, embedded: true }],
   ]);
   const b = new Bamboo({ url: m.url + "/", token: "bmb_t", backoffMs: 0 });
-  const r = await b.remember("Arun raised the timeout", { about: ["checkout-api"], confidence: 0.9 });
+  const r = await b.remember("Alex raised the timeout", { about: ["checkout-api"], confidence: 0.9 });
   assert.equal(r.id, "01a2");
   assert.equal(m.seen.length, 2);
   assert.equal(m.seen[0].path, "/v1/remember");

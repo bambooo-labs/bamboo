@@ -249,7 +249,7 @@ mod tests {
         let docs = [
             ("checkout-api timeout is 10 seconds", 1u128),
             (
-                "Arun increased checkout-api timeout to 30 seconds after ERR_504",
+                "Alex increased checkout-api timeout to 30 seconds after ERR_504",
                 2,
             ),
             ("payments-api latency dashboards", 3),

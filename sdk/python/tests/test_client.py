@@ -58,7 +58,7 @@ class Mock:
 FACT = {
     "n": 1,
     "id": "01a2",
-    "text": "Arun raised the timeout",
+    "text": "Alex raised the timeout",
     "score": 0.9,
     "valid_from": "2026-11-28T10:00:00Z",
     "valid_to": None,
@@ -80,7 +80,7 @@ class ClientTest(unittest.TestCase):
 
     def test_remember_sends_text_and_a_key(self):
         self.mock.replies = [(200, {"id": "01a2", "partition": "part-01", "seq": 3, "deduplicated": False, "embedded": True})]
-        r = self.client.remember("Arun raised the timeout", about=["checkout-api"], confidence=0.9)
+        r = self.client.remember("Alex raised the timeout", about=["checkout-api"], confidence=0.9)
         self.assertEqual((r.id, r.seq, r.embedded), ("01a2", 3, True))
         req = self.mock.requests[0]
         self.assertEqual((req["method"], req["path"]), ("POST", "/v1/remember"))

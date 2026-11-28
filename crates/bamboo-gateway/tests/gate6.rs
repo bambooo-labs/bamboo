@@ -570,7 +570,7 @@ async fn remember_text_and_recall_by_meaning() {
     });
     let first = json!({
         "text": "Card charges were declined at the till",
-        "about": ["payments-api", "Arun"],
+        "about": ["payments-api", "Alex"],
         "source": "jira://OPS-1",
         "visibility": "company",
         "confidence": 0.9,
@@ -613,7 +613,7 @@ async fn remember_text_and_recall_by_meaning() {
         f["via"].as_array().unwrap().contains(&json!("vector")),
         "{r}"
     );
-    assert_eq!(f["entities"], json!(["Arun", "payments-api"]));
+    assert_eq!(f["entities"], json!(["Alex", "payments-api"]));
     assert_eq!(f["sources"], json!(["jira://OPS-1"]));
     assert!(r["context"].as_str().unwrap().contains("confidence 0.90"));
 

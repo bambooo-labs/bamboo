@@ -28,7 +28,7 @@ pub const MAX_TEXT_BYTES: usize = 32 * 1024;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RememberCall {
     pub text: String,
-    /// Entity names the memory is about (e.g. `checkout-api`, `Arun`).
+    /// Entity names the memory is about (e.g. `checkout-api`, `Alex`).
     pub about: Vec<String>,
     /// Where it came from (e.g. `jira://OPS-482`).
     pub source: Option<String>,
@@ -242,8 +242,8 @@ mod tests {
         assert_eq!(p["text"], Value::String("plain".into()));
 
         let full = RememberCall {
-            text: "Arun raised the timeout".into(),
-            about: vec!["checkout-api".into(), "Arun".into(), "checkout-api".into()],
+            text: "Alex raised the timeout".into(),
+            about: vec!["checkout-api".into(), "Alex".into(), "checkout-api".into()],
             source: Some("jira://OPS-482".into()),
             visibility: Some("team:ops".into()),
             confidence: Some(0.9),

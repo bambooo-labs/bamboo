@@ -379,7 +379,7 @@ mod tests {
                     let who = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
                     let facts: Vec<J> = (0..facts).map(|i| json!({"n": i + 1})).collect();
                     axum::Json(json!({
-                        "context": format!("<memory query=\"{}\" who=\"{who}\">[1] Arun prefers tea</memory>", b["query"].as_str().unwrap()),
+                        "context": format!("<memory query=\"{}\" who=\"{who}\">[1] Alex prefers tea</memory>", b["query"].as_str().unwrap()),
                         "facts": facts,
                     }))
                 }),
@@ -430,7 +430,7 @@ mod tests {
                 {"role": "system", "content": "You are helpful."},
                 {"role": "user", "content": "old question"},
                 {"role": "assistant", "content": "old answer"},
-                {"role": "user", "content": [{"type": "text", "text": "what does Arun drink?"}, {"type": "image_url", "image_url": {"url": "x"}}]}
+                {"role": "user", "content": [{"type": "text", "text": "what does Alex drink?"}, {"type": "image_url", "image_url": {"url": "x"}}]}
             ]}))
             .send()
             .await
@@ -453,13 +453,13 @@ mod tests {
         );
         let block = msgs[1]["content"].as_str().unwrap();
         assert!(
-            block.contains("query=\"what does Arun drink?\"")
+            block.contains("query=\"what does Alex drink?\"")
                 && block.contains("Bearer bmb_default"),
             "{block}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
         let rem = remembered.lock().unwrap();
-        assert_eq!(rem[0].1["text"], "what does Arun drink?");
+        assert_eq!(rem[0].1["text"], "what does Alex drink?");
         assert_eq!(rem[0].1["source"], "proxy://gpt-x");
     }
 

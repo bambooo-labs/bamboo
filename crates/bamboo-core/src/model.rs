@@ -535,7 +535,7 @@ mod tests {
         let mut props = BTreeMap::new();
         props.insert(
             "text".to_string(),
-            Value::String("Arun increased checkout-api timeout to 30 seconds after ERR_504".into()),
+            Value::String("Alex increased checkout-api timeout to 30 seconds after ERR_504".into()),
         );
         props.insert(
             "tags".into(),
