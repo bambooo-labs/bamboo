@@ -466,19 +466,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **90.0%** (on Rust 1.100, as in CI, measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+Line coverage is **89.9%** (on Rust 1.100, as in CI, measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
 
 | Crate | Line coverage |
 |---|---|
 | `bamboo-core` | 95.5% |
 | `bamboo-index` | 97.5% |
-| `bamboo-storage` | 89.9% |
-| `bamboo-cypher` | 92.7% |
+| `bamboo-storage` | 90.2% |
+| `bamboo-cypher` | 92.6% |
 | `bamboo-engine` | 87.7% |
-| `bamboo-gateway` | 94.0% |
-| `bamboo-cli` | 77.4% |
+| `bamboo-gateway` | 93.3% |
+| `bamboo-cli` | 78.8% |
 | `bamboo-bench` | 94.3% |
-| **Total** | **90.0%** |
+| **Total** | **89.9%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 

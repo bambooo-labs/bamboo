@@ -1,6 +1,6 @@
 # Bamboo — long-term memory for AI
 
-[![Coverage](https://img.shields.io/badge/coverage-90.0%25-97ca00)](docs/REFERENCE.md#coverage)
+[![Coverage](https://img.shields.io/badge/coverage-89.9%25-97ca00)](docs/REFERENCE.md#coverage)
 [![License](https://img.shields.io/badge/license-Elastic--2.0-007ec6)](LICENSE)
 
 AI assistants forget everything when a conversation ends. **Bamboo remembers for them.** Your AI saves the facts worth keeping, and later, when a question comes up, Bamboo hands back the facts that matter, with their dates and sources.
