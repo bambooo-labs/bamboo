@@ -34,13 +34,62 @@ pub fn parse_env_file(text: &str) -> Result<BTreeMap<String, String>> {
             bail!("line {}: `{k}` is not a variable name", n + 1);
         }
         let v = v.trim();
-        let v = match (v.chars().next(), v.chars().last()) {
-            (Some('"'), Some('"')) | (Some('\''), Some('\'')) if v.len() >= 2 => &v[1..v.len() - 1],
-            _ => v,
+        let v = if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+            unescape(&v[1..v.len() - 1])
+        } else if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+            v[1..v.len() - 1].to_string()
+        } else {
+            v.to_string()
         };
-        out.insert(k.to_string(), v.to_string());
+        out.insert(k.to_string(), v);
     }
     Ok(out)
+}
+
+/// Undo [`quote`]: `\\`, `\"` and `\n` inside a double-quoted value.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some(other @ ('\\' | '"')) => out.push(other),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// A value as it is written to the env file: bare when that reads back
+/// unchanged, otherwise double-quoted with `\\`, `"` and newlines escaped.
+fn quote(v: &str) -> String {
+    let bare = !v.is_empty()
+        && !v.starts_with(['"', '\''])
+        && !v
+            .chars()
+            .any(|c| c.is_whitespace() || c == '#' || c == '\\');
+    if bare {
+        return v.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in v.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Read an env file; variables already set in the environment win.
@@ -62,13 +111,7 @@ pub fn render_env_file(vars: &BTreeMap<String, String>) -> String {
          # AWS_SECRET_ACCESS_KEY, BAMBOO_EMBEDDING_URL, BAMBOO_EMBEDDING_API_KEY.\n",
     );
     for (k, v) in vars {
-        if v.chars()
-            .any(|c| c.is_whitespace() || c == '#' || c == '"' || c == '\'')
-        {
-            s.push_str(&format!("{k}='{}'\n", v.replace('\'', "")));
-        } else {
-            s.push_str(&format!("{k}={v}\n"));
-        }
+        s.push_str(&format!("{k}={}\n", quote(v)));
     }
     s
 }
@@ -244,6 +287,32 @@ mod tests {
         assert!(parse_env_file("BAD-NAME=1").is_err());
         let back = parse_env_file(&render_env_file(&v)).unwrap();
         assert_eq!(back, v);
+
+        // Secrets come back byte for byte, whatever they contain.
+        let mut tricky = BTreeMap::new();
+        for (i, val) in [
+            "pa'ss",
+            "a\"b",
+            "back\\slash",
+            "x # y",
+            " lead and trail ",
+            "two\nlines",
+            "'quoted'",
+            "\"dq\"",
+            "",
+            "ünï'cødé",
+        ]
+        .iter()
+        .enumerate()
+        {
+            tricky.insert(format!("K{i}"), val.to_string());
+        }
+        let text = render_env_file(&tricky);
+        assert_eq!(parse_env_file(&text).unwrap(), tricky, "{text}");
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with('K')).count(),
+            tricky.len()
+        );
     }
 
     #[test]
