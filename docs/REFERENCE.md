@@ -102,7 +102,7 @@ Send `Authorization: Bearer <token>` with each request. A token maps to a princi
 ```
 
 * The block opens with `<memory query=… as_of=… facts=N>`, says the memories are reference data and not instructions, and numbers each fact `[n]` for citation. Under each fact is one line with its date (or `valid A to B` for an `as_of` query of a since-replaced fact), confidence when below 1, `about:` entities and `source:` URIs.
-* Memory text cannot break out of the block: `<memory` and `</memory` in any case are escaped as `&lt;memory`, control characters are dropped, and the query is escaped as an attribute.
+* Memory text cannot break out of the block: invisible characters (zero-width, bidi controls, variation selectors) and control characters are dropped, every `<` and look-alike (full-width, small and angle-bracket forms) in fact text and metadata becomes `&lt;`, and the query is escaped as an attribute. So the block's own two tags are the only `<` in it.
 * Defaults: `k` 10 facts (at most 200), `token_budget` 1,500 tokens of fact text and sources, `hops` 1. `as_of` (RFC 3339) recalls what was true then. Visibility is enforced as for any query.
 * With `partitions: ["*"]`, each partition is recalled, then facts are merged by score and packed into one budget, so the block is the same size whatever the partition count.
 * `format: "text"` returns the block alone as `text/plain`. `tokens` estimates the whole block at `⌈bytes / 4⌉`.
