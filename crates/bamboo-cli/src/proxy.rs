@@ -116,13 +116,48 @@ fn content_text(c: &J) -> String {
 /// The latest user message's text.
 fn last_user_text(body: &J) -> Option<String> {
     let msgs = body.get("messages")?.as_array()?;
-    let m = msgs
-        .iter()
+    // Skip user turns that only carry tool results (Anthropic tool loops).
+    msgs.iter()
         .rev()
-        .find(|m| m.get("role").and_then(J::as_str) == Some("user"))?;
-    let t = content_text(m.get("content")?);
-    let t = t.trim();
-    (!t.is_empty()).then(|| t.chars().take(MAX_QUERY_CHARS).collect())
+        .filter(|m| m.get("role").and_then(J::as_str) == Some("user"))
+        .find_map(|m| {
+            let t = content_text(m.get("content")?);
+            let t = t.trim();
+            (!t.is_empty()).then(|| t.chars().take(MAX_QUERY_CHARS).collect())
+        })
+}
+
+/// Does the request end with a new user message? Tool-calling round trips
+/// (OpenAI `tool` messages, Anthropic `tool_result` blocks) and retries
+/// resend old history, which must not be remembered again.
+fn ends_with_user_text(body: &J) -> bool {
+    let Some(last) = body
+        .get("messages")
+        .and_then(J::as_array)
+        .and_then(|m| m.last())
+    else {
+        return false;
+    };
+    last.get("role").and_then(J::as_str) == Some("user")
+        && last
+            .get("content")
+            .is_some_and(|c| !content_text(c).trim().is_empty())
+}
+
+/// Idempotency key for remembering `text` for `token`: the same message
+/// from the same caller is stored once, however often it is resent.
+fn remember_key(token: Option<&str>, text: &str) -> String {
+    let d = ring::digest::digest(
+        &ring::digest::SHA256,
+        format!("{}\n{text}", token.unwrap_or("")).as_bytes(),
+    );
+    let hex: String = d
+        .as_ref()
+        .iter()
+        .take(20)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("proxy-{hex}")
 }
 
 /// Add the memory block as system context.
@@ -214,11 +249,12 @@ impl Proxy {
     }
 
     fn remember(&self, text: String, model: String, token: Option<String>) {
+        let key = remember_key(token.as_deref(), &text);
         let req = self
             .client
             .post(format!("{}/v1/remember", self.cfg.memory))
             .timeout(RECALL_TIMEOUT)
-            .json(&json!({"text": text, "source": format!("proxy://{model}")}));
+            .json(&json!({"text": text, "source": format!("proxy://{model}"), "idempotency_key": key}));
         let req = match token {
             Some(t) => req.bearer_auth(t),
             None => req,
@@ -275,7 +311,7 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
                     Some(_) => status_header = Some("facts=0".into()),
                     None => status_header = Some("unavailable".into()),
                 }
-                if p.cfg.remember {
+                if p.cfg.remember && ends_with_user_text(&json_body) {
                     let model = json_body
                         .get("model")
                         .and_then(J::as_str)
@@ -461,6 +497,10 @@ mod tests {
         let rem = remembered.lock().unwrap();
         assert_eq!(rem[0].1["text"], "what does Alex drink?");
         assert_eq!(rem[0].1["source"], "proxy://gpt-x");
+        assert!(rem[0].1["idempotency_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("proxy-"));
     }
 
     #[tokio::test]
@@ -558,6 +598,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 502);
+    }
+
+    #[tokio::test]
+    async fn remember_only_new_user_turns() {
+        let seen: Seen = Arc::default();
+        let remembered: Seen = Arc::default();
+        let up = upstream(seen.clone()).await;
+        let mem = bamboo(1, remembered.clone()).await;
+        let px = proxy(&format!("{up}/v1"), &mem, true).await;
+        let ask = json!({"model": "m", "messages": [{"role": "user", "content": "book a table for two"}]});
+        // The same turn sent twice (a client retry).
+        for _ in 0..2 {
+            client()
+                .post(format!("{px}/v1/chat/completions"))
+                .json(&ask)
+                .send()
+                .await
+                .unwrap();
+        }
+        // A tool-calling round trip resends the history and ends with a tool result.
+        let tool_round = json!({"model": "m", "messages": [
+            {"role": "user", "content": "book a table for two"},
+            {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "book", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "booked"}
+        ]});
+        client()
+            .post(format!("{px}/v1/chat/completions"))
+            .json(&tool_round)
+            .send()
+            .await
+            .unwrap();
+        // Anthropic: a user turn that only carries a tool result.
+        let anthropic_round = json!({"model": "c", "messages": [
+            {"role": "user", "content": "book a table for two"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "book", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "booked"}]}
+        ]});
+        client()
+            .post(format!("{px}/v1/messages"))
+            .json(&anthropic_round)
+            .send()
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let rem = remembered.lock().unwrap().clone();
+        assert_eq!(rem.len(), 2, "only the two copies of the real user turn");
+        assert_eq!(
+            rem[0].1["idempotency_key"], rem[1].1["idempotency_key"],
+            "a resend carries the same key, so Bamboo stores it once"
+        );
+        // Memory is still added on the tool rounds.
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[2].1["messages"][0]["role"], "system");
+        assert!(seen[3].1["system"]
+            .as_str()
+            .unwrap()
+            .contains("book a table for two"));
+        assert_ne!(remember_key(Some("a"), "t"), remember_key(Some("b"), "t"));
+        assert!(!ends_with_user_text(&json!({"messages": []})));
     }
 
     #[test]

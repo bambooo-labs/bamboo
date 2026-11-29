@@ -218,7 +218,7 @@ Pushing a tag that matches the workspace version (`v0.2.0`) runs `.github/workfl
 | `--memory` / `BAMBOO_URL` | `http://127.0.0.1:8080` | The Bamboo to recall from. |
 | `--token` / `BAMBOO_TOKEN` | none | Whose memory to use. A request's `x-bamboo-token` header overrides it (multi-user apps). |
 | `--k`, `--token-budget` | 8, 1,200 | Size of the memory added to each request. |
-| `--remember` | off | Also store each latest user message as a private memory (`source: proxy://<model>`). |
+| `--remember` | off | Also store each new user message as a private memory (`source: proxy://<model>`). Only requests that end with a user message count, so tool-calling rounds do not store it again, and an idempotency key (from the token and the text) makes retries store it once. |
 | `--listen`, `--allow-remote` | `127.0.0.1:8787` | A non-loopback address needs `--allow-remote`, since anyone who can reach it would use your memory. |
 
 * For `POST …/chat/completions` (OpenAI-compatible), the `<memory>` block is inserted as a system message after the app's own system and developer messages. For `POST …/messages` (Anthropic), it is appended to `system` (a string or a list of blocks). The recall query is the latest user message's text (up to 2,000 characters).

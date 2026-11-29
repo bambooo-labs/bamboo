@@ -26,6 +26,7 @@ serde.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
 futures.workspace = true
+ring.workspace = true
 axum.workspace = true
 
 [dev-dependencies]
