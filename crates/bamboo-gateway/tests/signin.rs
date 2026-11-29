@@ -255,6 +255,12 @@ async fn remote_mcp_client_signs_in_with_oauth() {
     );
     assert!(!page.body.contains("<script>"));
     assert_eq!(page.headers["x-frame-options"], "DENY");
+    // Browsers apply form-action to the redirect after Allow/Deny.
+    let csp = page.headers["content-security-policy"].to_str().unwrap();
+    assert!(
+        csp.contains("form-action 'self' https://chatgpt.com;"),
+        "{csp}"
+    );
     let wrong = send(
         &app,
         "GET",

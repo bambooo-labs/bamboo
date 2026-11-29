@@ -163,9 +163,11 @@ pub async fn authorization_server(State(st): State<AppState>, headers: HeaderMap
 /// loopback only, or an app's own scheme (`cursor://…`); never a script,
 /// data or file URL, and no fragment.
 pub fn valid_redirect_uri(uri: &str) -> bool {
+    // `\\` is read as `/` by browsers, which would move the host part.
     if uri.is_empty()
         || uri.len() > MAX_URI_LEN
         || uri.contains('#')
+        || uri.contains('\\')
         || uri.contains(char::is_whitespace)
     {
         return false;
@@ -181,13 +183,19 @@ pub fn valid_redirect_uri(uri: &str) -> bool {
     {
         return false;
     }
+    // A browser reads `user@` before the host as credentials, so
+    // `http://localhost:80@evil.example/` really goes to evil.example.
+    let authority = rest
+        .strip_prefix("//")
+        .and_then(|r| r.split(['/', '?']).next())
+        .unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
     match scheme.as_str() {
-        "https" => rest.starts_with("//") && rest.len() > 2,
+        "https" => !authority.is_empty(),
         "http" => {
-            let host = rest
-                .strip_prefix("//")
-                .and_then(|r| r.split(['/', '?']).next())
-                .unwrap_or("");
+            let host = authority;
             let host = if let Some(v6) = host.strip_prefix('[') {
                 v6.split(']').next().unwrap_or("")
             } else {
@@ -300,17 +308,41 @@ const CARRIED: [&str; 6] = [
     "scope",
 ];
 
-fn page(status: StatusCode, body: String) -> Response {
+/// The CSP source for a redirect URI: its origin (`https://app.example`),
+/// or `scheme:` for an app's own scheme. `None` if it cannot be expressed
+/// safely in a header.
+pub fn csp_source(redirect_uri: &str) -> Option<String> {
+    let (scheme, _) = redirect_uri.split_once(':')?;
+    let scheme = scheme.to_ascii_lowercase();
+    let src = if scheme == "http" || scheme == "https" {
+        crate::auth::origin_of(redirect_uri)?
+    } else {
+        format!("{scheme}:")
+    };
+    let safe = src
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "+-.:/[]".contains(c));
+    safe.then_some(src)
+}
+
+/// A sign-in page. `back_to` is the registered redirect URI: browsers apply
+/// `form-action` to the redirect that follows a form post, so the app's
+/// origin must be allowed or the browser never returns to the app.
+fn page(status: StatusCode, body: String, back_to: Option<&str>) -> Response {
+    let form_action = match back_to.and_then(csp_source) {
+        Some(src) => format!("'self' {src}"),
+        None => "'self'".to_string(),
+    };
+    let csp = format!(
+        "default-src 'none'; style-src 'unsafe-inline'; form-action {form_action}; frame-ancestors 'none'"
+    );
     (
         status,
         [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::X_FRAME_OPTIONS, "DENY"),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
-            ),
-            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::X_FRAME_OPTIONS, "DENY".to_string()),
+            (header::CONTENT_SECURITY_POLICY, csp),
+            (header::REFERRER_POLICY, "no-referrer".to_string()),
         ],
         Html(format!(
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
@@ -331,6 +363,7 @@ fn error_page(status: StatusCode, msg: &str) -> Response {
     page(
         status,
         format!("<h1>Cannot sign in</h1><p class=\"err\">{}</p>", esc(msg)),
+        None,
     )
 }
 
@@ -470,7 +503,11 @@ pub async fn authorize_get(
             ],
         );
     }
-    page(StatusCode::OK, form(&client, &p, &o.base(&headers), None))
+    page(
+        StatusCode::OK,
+        form(&client, &p, &o.base(&headers), None),
+        Some(redirect),
+    )
 }
 
 pub async fn authorize_post(
@@ -527,6 +564,7 @@ pub async fn authorize_post(
                 &o.base(&headers),
                 Some("That token was not accepted. Check it and try again."),
             ),
+            Some(redirect),
         );
     };
     let grant = AuthCode {
@@ -710,6 +748,10 @@ mod tests {
             "data:text/html,hi",
             "http://evil.example/cb",
             "http://localhost.evil.example/cb",
+            "http://localhost:80@evil.example/cb",
+            "http://localhost@evil.example/cb",
+            "https://good.example@evil.example/cb",
+            "http://localhost\\@evil.example/cb",
             "https://x/cb#frag",
             "https:",
             "file:///etc/passwd",
@@ -718,6 +760,23 @@ mod tests {
         ] {
             assert!(!valid_redirect_uri(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn csp_sources_for_redirects() {
+        assert_eq!(
+            csp_source("https://ChatGPT.com/connector/oauth/cb?x=1").as_deref(),
+            Some("https://chatgpt.com")
+        );
+        assert_eq!(
+            csp_source("http://localhost:6274/cb").as_deref(),
+            Some("http://localhost:6274")
+        );
+        assert_eq!(
+            csp_source("cursor://anysphere.cursor-retrieval/oauth").as_deref(),
+            Some("cursor:")
+        );
+        assert_eq!(csp_source("https://a;b/cb"), None, "no header injection");
     }
 
     #[test]
