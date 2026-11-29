@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Settle time for writers without `CAT/seq` (see [`PartitionReader::wait_for_seq`]).
+const LEGACY_SETTLE: Duration = Duration::from_millis(5);
+
 /// How often the barrier re-reads `CAT/seq` once the status has caught up.
 const VISIBILITY_POLL: Duration = Duration::from_millis(2);
 
@@ -86,10 +89,16 @@ impl PartitionReader {
     /// Sequence of the latest commit this reader can actually read, from the
     /// `CAT/seq` marker the writer puts in every commit batch (`0` if absent).
     pub async fn visible_seq(&self) -> Result<u64> {
+        Ok(self.marker().await?.unwrap_or(0))
+    }
+
+    /// `CAT/seq`, or `None` if the writer never wrote it (writers from
+    /// before the marker existed).
+    async fn marker(&self) -> Result<Option<u64>> {
         let kv: &dyn KvRead = self.reader.as_ref();
         match kv.get(&Key::CatalogSeq.encode()?).await? {
-            Some(b) => decode_seq(&b),
-            None => Ok(0),
+            Some(b) => Ok(Some(decode_seq(&b)?)),
+            None => Ok(None),
         }
     }
 
@@ -101,7 +110,9 @@ impl PartitionReader {
     /// installs the state that holds those writes, so waiting on the status
     /// alone can return while reads still see the old state. The barrier
     /// therefore waits for the status, then confirms by reading `CAT/seq`,
-    /// which is written atomically with each commit.
+    /// which is written atomically with each commit. Against a writer that
+    /// predates the marker it falls back to the status and a short settle,
+    /// so readers can be upgraded before writers.
     pub async fn wait_for_seq(&self, min_seq: u64, timeout: Duration) -> Result<()> {
         if min_seq == 0 || self.confirmed_seq.load(Ordering::Acquire) >= min_seq {
             return Ok(());
@@ -118,10 +129,23 @@ impl PartitionReader {
             }
             // The status is ahead of the readable state for a moment; poll.
             loop {
-                let visible = self.visible_seq().await?;
-                if visible >= min_seq {
-                    self.confirmed_seq.fetch_max(visible, Ordering::AcqRel);
-                    return Ok(());
+                match self.marker().await? {
+                    Some(visible) if visible >= min_seq => {
+                        self.confirmed_seq.fetch_max(visible, Ordering::AcqRel);
+                        return Ok(());
+                    }
+                    Some(_) => {}
+                    // An older writer that never writes `CAT/seq` (a rolling
+                    // upgrade with readers first): fall back to the status
+                    // plus a short settle, as before the marker existed.
+                    None => {
+                        tracing::debug!(
+                            partition = %self.partition,
+                            "writer has no CAT/seq marker; using the status-only barrier"
+                        );
+                        tokio::time::sleep(LEGACY_SETTLE).await;
+                        return Ok(());
+                    }
                 }
                 tokio::time::sleep(VISIBILITY_POLL).await;
             }

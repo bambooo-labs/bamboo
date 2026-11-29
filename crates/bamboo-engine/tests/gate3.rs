@@ -725,3 +725,50 @@ async fn min_seq_barrier_guarantees_read_your_writes() {
     reader.close().await.unwrap();
     w.close().await.unwrap();
 }
+
+/// Rolling upgrade, readers first: a writer that predates `CAT/seq` never
+/// writes the marker, and `wait_for_seq` must not time out on its commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn min_seq_barrier_works_without_the_marker() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let w = open(&store, "old-writer").await;
+    let mut t = fresh(w.begin(None).await.unwrap());
+    t.tx.create_vertex(NewVertex::new("agent").label("Fact"))
+        .await
+        .unwrap();
+    let out = w.commit(t, "{}".into()).await.unwrap();
+    // Remove the marker, as an older writer would never have written it.
+    w.db()
+        .delete(Key::CatalogSeq.encode().unwrap())
+        .await
+        .unwrap();
+    let reader = PartitionReader::open(
+        store.clone(),
+        "part-01",
+        &cfg(),
+        None,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while reader.visible_seq().await.unwrap() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reader never saw the delete"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let started = std::time::Instant::now();
+    reader
+        .wait_for_seq(out.seq, Duration::from_secs(3))
+        .await
+        .expect("falls back instead of timing out");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    reader.close().await.unwrap();
+    w.close().await.unwrap();
+}
