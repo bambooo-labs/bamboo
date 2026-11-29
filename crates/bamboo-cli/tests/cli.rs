@@ -868,6 +868,29 @@ fn connect_registers_apps_that_work() {
     let _ = mcp.wait();
     drop(serve);
 
+    // A broken config fails before any token changes: the app keeps its token.
+    let good = std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap();
+    std::fs::write(home.join(".cursor/mcp.json"), r#"{"mcpServers": []}"#).unwrap();
+    let failed = clean_cmd(&["connect", "--app", "cursor", "--tokens", "always"])
+        .args(["--storage", &storage])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("not an object"));
+    let tokens = run(&["token", "list", "--json"]);
+    let active: Vec<serde_json::Value> = serde_json::from_str::<Vec<serde_json::Value>>(&tokens)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t["name"] == "cursor")
+        .collect();
+    assert_eq!(active.len(), 1, "{tokens}");
+    assert!(
+        token.contains(active[0]["id"].as_str().unwrap()),
+        "the app's token is still the active one"
+    );
+    std::fs::write(home.join(".cursor/mcp.json"), good).unwrap();
+
     let out = run(&["connect", "--remove"]);
     assert!(out.contains("Cursor: removed, token revoked"), "{out}");
     let cursor: serde_json::Value =

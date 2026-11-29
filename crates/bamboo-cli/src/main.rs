@@ -1021,6 +1021,9 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
             );
             continue;
         }
+        // Check the config (and open its temp file) before touching tokens, so
+        // a broken file never leaves the app with a revoked token.
+        let pending = connect::prepare(app, &home, macos)?;
         let token = if want_token {
             let ts = store()?;
             // Reconnecting replaces the app's previous token.
@@ -1042,7 +1045,19 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
         } else {
             None
         };
-        let file = connect::add(app, &home, macos, &app.entry(&exe, &url, token.as_deref()))?;
+        let file = match pending.commit(&app.entry(&exe, &url, token.as_deref())) {
+            Ok(f) => f,
+            Err(e) => {
+                // Do not leave a new token active that is stored nowhere.
+                if token.is_some() {
+                    let _ = store()?.revoke(app.id).await;
+                }
+                return Err(e.context(format!(
+                    "{} was not connected; run `bamboo connect --app {}` again",
+                    app.name, app.id
+                )));
+            }
+        };
         let with = if token.is_some() {
             format!(
                 " with its own token (revoke: bamboo token revoke {})",

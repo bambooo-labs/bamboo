@@ -134,50 +134,144 @@ fn read_config(path: &Path) -> Result<J> {
     }
 }
 
-/// Write via a temporary file and rename, keeping a one-time backup.
-fn write_config(path: &Path, v: &J, private: bool) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    let backup = PathBuf::from(format!("{}.bamboo-backup", path.display()));
-    if path.is_file() && !backup.exists() {
-        std::fs::copy(path, &backup).with_context(|| format!("backing up {}", path.display()))?;
-    }
-    let tmp = PathBuf::from(format!("{}.bamboo-tmp", path.display()));
-    let mut text = serde_json::to_string_pretty(v)?;
-    text.push('\n');
-    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if private {
-            0o600
-        } else {
-            std::fs::metadata(path)
-                .map(|m| m.permissions().mode() & 0o777)
-                .unwrap_or(0o644)
-        };
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
-    Ok(())
+/// A config file about to be rewritten. The temporary file next to it is
+/// already open, created fresh with mode 0600, so a failure to write shows
+/// up before anything else (such as issuing a token) happens. Dropping it
+/// without [`Pending::commit`] removes the temporary file.
+pub struct Pending {
+    file: PathBuf,
+    tmp: PathBuf,
+    handle: Option<std::fs::File>,
+    cfg: J,
+    key: &'static str,
 }
 
-/// Add or replace the Bamboo entry. Returns the file written.
+fn open_private(path: &Path) -> Result<std::fs::File> {
+    // A leftover from an interrupted run; never follow a planted symlink.
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+        .with_context(|| format!("creating {}", path.display()))
+}
+
+/// Check that `file` can be rewritten: it parses, `key` holds an object
+/// (or is absent), and the temporary file can be created.
+fn prepare_file(file: PathBuf, key: &'static str) -> Result<Pending> {
+    let cfg = read_config(&file)?;
+    if cfg.get(key).is_some_and(|v| !v.is_object()) {
+        bail!(
+            "`{key}` in {} is not an object; fix it, then run again",
+            file.display()
+        );
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let tmp = PathBuf::from(format!("{}.bamboo-tmp", file.display()));
+    let handle = Some(open_private(&tmp)?);
+    Ok(Pending {
+        file,
+        tmp,
+        handle,
+        cfg,
+        key,
+    })
+}
+
+/// Validate an app's config and open its temporary file (see [`Pending`]).
+pub fn prepare(app: &App, home: &Path, macos: bool) -> Result<Pending> {
+    prepare_file(app.paths(home, macos).1, app.key)
+}
+
+impl Pending {
+    fn servers(&mut self) -> Result<&mut Map<String, J>> {
+        let (key, file) = (self.key, self.file.display().to_string());
+        self.cfg
+            .as_object_mut()
+            .map(|o| o.entry(key).or_insert_with(|| json!({})))
+            .and_then(J::as_object_mut)
+            .with_context(|| format!("`{key}` in {file} is not an object"))
+    }
+
+    /// Add or replace the Bamboo entry and write the file. Returns its path.
+    pub fn commit(mut self, entry: &J) -> Result<PathBuf> {
+        self.servers()?.insert(SERVER_NAME.into(), entry.clone());
+        let private = entry.pointer("/env/BAMBOO_TOKEN").is_some();
+        self.finish(private)
+    }
+
+    /// Remove the Bamboo entry (if present) and write the file.
+    pub fn remove(mut self) -> Result<bool> {
+        let removed = self.servers()?.remove(SERVER_NAME).is_some();
+        if removed {
+            self.finish(false)?;
+        }
+        Ok(removed)
+    }
+
+    fn finish(&mut self, private: bool) -> Result<PathBuf> {
+        use std::io::Write;
+        let backup = PathBuf::from(format!("{}.bamboo-backup", self.file.display()));
+        if self.file.is_file() && !backup.exists() {
+            std::fs::copy(&self.file, &backup)
+                .with_context(|| format!("backing up {}", self.file.display()))?;
+        }
+        let mut text = serde_json::to_string_pretty(&self.cfg)?;
+        text.push('\n');
+        let mut handle = self
+            .handle
+            .take()
+            .with_context(|| format!("{} was already written", self.tmp.display()))?;
+        handle
+            .write_all(text.as_bytes())
+            .and_then(|()| handle.sync_all())
+            .with_context(|| format!("writing {}", self.tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Files that hold no token keep their original permissions.
+            let mode = if private {
+                0o600
+            } else {
+                std::fs::metadata(&self.file)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0o644)
+            };
+            handle.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        drop(handle);
+        std::fs::rename(&self.tmp, &self.file)
+            .with_context(|| format!("replacing {}", self.file.display()))?;
+        Ok(self.file.clone())
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            self.handle = None;
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// Add or replace the Bamboo entry in one step (tests; the CLI prepares
+/// first so it can issue a token in between).
+#[cfg(test)]
 pub fn add(app: &App, home: &Path, macos: bool, entry: &J) -> Result<PathBuf> {
-    let (_, file) = app.paths(home, macos);
-    let mut cfg = read_config(&file)?;
-    let servers = cfg
-        .as_object_mut()
-        .map(|o| o.entry(app.key).or_insert_with(|| json!({})))
-        .and_then(J::as_object_mut)
-        .with_context(|| format!("`{}` in {} is not an object", app.key, file.display()))?;
-    servers.insert(SERVER_NAME.into(), entry.clone());
-    let private = entry.pointer("/env/BAMBOO_TOKEN").is_some();
-    write_config(&file, &cfg, private)?;
-    Ok(file)
+    prepare(app, home, macos)?.commit(entry)
 }
 
 /// Remove the Bamboo entry. Returns whether there was one.
@@ -186,16 +280,7 @@ pub fn remove(app: &App, home: &Path, macos: bool) -> Result<bool> {
     if !file.is_file() {
         return Ok(false);
     }
-    let mut cfg = read_config(&file)?;
-    let removed = cfg
-        .get_mut(app.key)
-        .and_then(J::as_object_mut)
-        .and_then(|s| s.remove(SERVER_NAME))
-        .is_some();
-    if removed {
-        write_config(&file, &cfg, false)?;
-    }
-    Ok(removed)
+    prepare(app, home, macos)?.remove()
 }
 
 /// The current Bamboo entry, if any.
@@ -320,6 +405,51 @@ mod tests {
             .paths(h, true)
             .1
             .ends_with(".codeium/windsurf/mcp_config.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_file_is_private_from_the_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let cursor = App::by_id("cursor").unwrap();
+        let (_, file) = cursor.paths(home.path(), false);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // A leftover temp file (or a planted symlink) is replaced, not followed.
+        let tmp = PathBuf::from(format!("{}.bamboo-tmp", file.display()));
+        let target = home.path().join("elsewhere");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        let pending = prepare(&cursor, home.path(), false).unwrap();
+        let meta = std::fs::symlink_metadata(&tmp).unwrap();
+        assert!(meta.file_type().is_file(), "the symlink was replaced");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        drop(pending);
+        assert!(!tmp.exists(), "an unused temp file is removed");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        let e = cursor.entry("/b", "http://u", Some("bmb_x"));
+        prepare(&cursor, home.path(), false)
+            .unwrap()
+            .commit(&e)
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn bad_configs_fail_before_anything_is_written() {
+        let home = tempfile::tempdir().unwrap();
+        let cursor = App::by_id("cursor").unwrap();
+        let (_, file) = cursor.paths(home.path(), false);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for bad in [r#"{"mcpServers": []}"#, "{ nope", "[1]"] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(prepare(&cursor, home.path(), false).is_err(), "{bad}");
+            assert!(!PathBuf::from(format!("{}.bamboo-tmp", file.display())).exists());
+        }
     }
 
     #[test]
