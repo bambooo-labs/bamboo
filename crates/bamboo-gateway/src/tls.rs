@@ -71,7 +71,12 @@ pub async fn serve_https(
             _ = &mut shutdown => break,
         };
         let acceptor = acceptor.clone();
-        let svc = TowerToHyperService::new(router.clone());
+        // Same as `into_make_service_with_connect_info` on plain HTTP.
+        let svc = TowerToHyperService::new(
+            router
+                .clone()
+                .layer(axum::Extension(axum::extract::ConnectInfo(peer))),
+        );
         let watcher = graceful.watcher();
         tokio::spawn(async move {
             let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {

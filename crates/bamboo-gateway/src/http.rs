@@ -19,7 +19,7 @@
 use crate::auth::Authenticator;
 use crate::metrics::Metrics;
 use crate::service::{params_from_json, parse_temporal, CypherCall, QueryService};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -27,8 +27,14 @@ use axum::Json;
 use bamboo_core::error::{BambooError, Result};
 use serde::Deserialize;
 use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// The client's address, when the server knows it (tests often do not).
+pub fn ip(peer: &Option<ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
+    peer.as_ref().map(|c| c.0.ip())
+}
 
 /// Shared state of the HTTP app.
 #[derive(Clone)]
@@ -132,6 +138,7 @@ pub fn status_of(e: &BambooError) -> StatusCode {
         BambooError::NotFound(_) => StatusCode::NOT_FOUND,
         BambooError::Constraint(_) | BambooError::Precondition(_) => StatusCode::CONFLICT,
         BambooError::ResourceLimit(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        BambooError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
         BambooError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
         BambooError::Unavailable(_)
         | BambooError::Fenced(_)
@@ -155,6 +162,7 @@ fn error_response(e: &BambooError) -> Response {
 async fn cypher(
     State(st): State<AppState>,
     headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
     body: std::result::Result<Json<CypherBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let start = Instant::now();
@@ -167,7 +175,7 @@ async fn cypher(
     };
     let write = bamboo_engine::classify(&body.query).unwrap_or(false);
     let result: Result<crate::service::GatewayResponse> = async {
-        let caller = st.auth.resolve(auth).await?;
+        let caller = st.auth.resolve_from(auth, ip(&peer)).await?;
         let mut partitions = body.partitions.clone();
         if let Some(p) = &body.partition {
             partitions.push(p.clone());
@@ -218,6 +226,7 @@ fn body_error(e: axum::extract::rejection::JsonRejection) -> Response {
 async fn recall(
     State(st): State<AppState>,
     headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
     body: std::result::Result<Json<RecallBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let start = Instant::now();
@@ -238,7 +247,7 @@ async fn recall(
         }
     };
     let result = async {
-        let caller = st.auth.resolve(auth).await?;
+        let caller = st.auth.resolve_from(auth, ip(&peer)).await?;
         let mut partitions = body.partitions;
         if let Some(p) = body.partition {
             partitions.push(p);
@@ -282,6 +291,7 @@ async fn recall(
 async fn remember(
     State(st): State<AppState>,
     headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
     body: std::result::Result<Json<RememberBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let start = Instant::now();
@@ -299,7 +309,7 @@ async fn remember(
             .map(str::to_string)
     });
     let result = async {
-        let caller = st.auth.resolve(auth).await?;
+        let caller = st.auth.resolve_from(auth, ip(&peer)).await?;
         crate::remember::remember(
             st.svc.as_ref(),
             &caller,
@@ -339,11 +349,16 @@ pub fn www_authenticate(st: &AppState, headers: &HeaderMap) -> String {
     }
 }
 
-async fn mcp(State(st): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn mcp(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    body: axum::body::Bytes,
+) -> Response {
     let auth = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    let caller = match st.auth.resolve(auth).await {
+    let caller = match st.auth.resolve_from(auth, ip(&peer)).await {
         Ok(c) => c,
         Err(e @ BambooError::Unauthenticated(_)) => {
             let mut r = error_response(&e);
@@ -460,8 +475,11 @@ pub async fn serve_http(
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    axum::serve(listener, app(state))
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| BambooError::Unavailable(format!("HTTP server: {e}")))
+    axum::serve(
+        listener,
+        app(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .map_err(|e| BambooError::Unavailable(format!("HTTP server: {e}")))
 }

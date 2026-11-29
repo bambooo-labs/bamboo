@@ -170,6 +170,8 @@ Bamboo is an MCP server with two tools:
 3. The browser opens `GET /oauth/authorize` (authorization code, PKCE `S256` required). Bamboo's page names the client and where it will be sent back; the person pastes a Bamboo token and allows or denies. The page cannot be framed and sends no referrer. An unknown client or an unregistered `redirect_uri` is shown as an error and never redirected to.
 4. `POST /oauth/token` trades the code (one use, 5 minutes, bound to the client, redirect URI and PKCE verifier) for a new issued token, `oauth-<client>-<hex>`, with the signer's principal, teams, company scope and partitions, and never admin rights.
 
+Registration is rate limited per client address (5 at once, then one a minute; `429`). Every hour, and at startup, each gateway deletes spent or expired codes and clients registered more than a day ago that nobody ever signed in with.
+
 `<base>` is `--public-url` (`BAMBOO_PUBLIC_URL`, `gateway.public_url`), or the request's own host. Clients and codes are stored in `_catalog/oauth/` (codes hashed), so every gateway shares them. The issued tokens do not expire; there are no refresh tokens. Revoke them like any other token. With anonymous access on, the sign-in endpoints return 404 (there is nothing to sign in to).
 
 ### Connecting apps
@@ -236,10 +238,11 @@ bamboo token revoke claude-desktop                     # by name or id
 * Tokens look like `bmb_<16 hex id>_<48 hex secret>`. Only the SHA-256 of the secret is stored, at `_catalog/tokens/<id>.json`; the token itself is shown once.
 * `create` options: `--principal` (default: the name; memory the token writes is owned by it), `--team <id>` (repeatable), `--company`, `--admin`, `--partition <name>` (repeatable; default all). Names are unique among active tokens.
 * Revocation is a conditional update of the record (`revoked_at`), kept for audit. Gateways cache lookups for 30 s (unknown tokens for 5 s), so a revoked token stops working within 30 s.
+* Each lookup of an unknown token costs a bucket read, so failures are rate limited per client address (IPv6 per /64): 20 at once, then one every 3 seconds. Past that, uncached tokens from that address get `429 RATE_LIMITED` (retryable) without a read. Cached valid tokens are never limited.
 * Config tokens are checked first; a token that is neither a config token nor a valid issued token gets `401 UNAUTHENTICATED`. If the bucket cannot be read while checking a token, the request gets a retryable `503 UNAVAILABLE`.
 * Anonymous access stays on for local use until you pass `--require-token` (or set `BAMBOO_REQUIRE_TOKEN=true`, or `gateway.allow_anonymous = false`).
 
-Successful responses look like `{columns, rows, partitions: [{partition, seq}], stats, deduplicated, writes}`. Errors look like `{error: {code, message, retryable}}` and use a matching HTTP status. For example, `SYNTAX` returns 400, `FORBIDDEN` 403, `OUTCOME_UNKNOWN` 503 and `TIMEOUT` 504. Pass the `seq` you received as `min_seq` on a later read to make sure that read sees your write.
+Successful responses look like `{columns, rows, partitions: [{partition, seq}], stats, deduplicated, writes}`. Errors look like `{error: {code, message, retryable}}` and use a matching HTTP status. For example, `SYNTAX` returns 400, `FORBIDDEN` 403, `RATE_LIMITED` 429, `OUTCOME_UNKNOWN` 503 and `TIMEOUT` 504. Pass the `seq` you received as `min_seq` on a later read to make sure that read sees your write.
 
 The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Recall`, `Remember` and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
 
@@ -500,7 +503,7 @@ Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion conne
 * gRPC has no built-in TLS; only the HTTP API does.
 * Packages are built only for macOS and Linux (no Windows). Release builds, the `.deb` and the Homebrew formula are produced by the release workflow; `brew install` works once the `bambooo-labs/homebrew-tap` repository and its `HOMEBREW_TAP_TOKEN` secret exist and a release has been tagged.
 * Homebrew needs the tap step because Bamboo is not in Homebrew's main catalogue (homebrew-core), which only accepts OSI-approved open-source licenses; Elastic-2.0 is source-available. **Future:** if the license changes to an open-source one (for example Apache-2.0 or MIT), submit a from-source formula to homebrew-core so `brew install bamboo` works without a tap. Its other requirements are a stable tagged release, a build from source, and enough users to count as notable.
-* Sign-in has no refresh tokens or token expiry, and no CORS headers, so browser-based MCP clients on other origins cannot complete it. Registration is open (as MCP clients expect); a registered client still needs a person's token to get access. Spent and expired codes stay in `_catalog/oauth/codes/`.
+* Sign-in has no refresh tokens or token expiry, and no CORS headers, so browser-based MCP clients on other origins cannot complete it. Registration is open (as MCP clients expect); a registered client still needs a person's token to get access. Behind a reverse proxy, every request comes from the proxy's address, so the per-address limits on unknown tokens and registration are shared by all clients.
 * Vector recall is an exact SIMD scan of `VEC/` (no `VI/` clustering); scans are materialised per call and bounded by `max_scanned_keys`.
 * Fulltext indexing covers the `text` property; vector indexing covers `embedding`, with the dimension fixed per deployment by `default_vec_dims`.
 * Cypher subset: no `UNION`, named paths, list comprehensions or pattern predicates in `WHERE`; aggregates must be top-level projection items.

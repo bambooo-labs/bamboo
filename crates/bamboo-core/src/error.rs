@@ -54,6 +54,9 @@ pub enum BambooError {
     Forbidden(String),
     #[error("resource limit exceeded: {0}")]
     ResourceLimit(String),
+    /// Too many requests from one client; retry after a short wait.
+    #[error("rate limited: {0}")]
+    RateLimited(String),
     #[error("query timed out after {0} ms")]
     Timeout(u64),
     #[error("commit outcome unknown (retry with the same idempotency key): {0}")]
@@ -91,6 +94,7 @@ impl BambooError {
             BambooError::Unauthenticated(_) => "UNAUTHENTICATED",
             BambooError::Forbidden(_) => "FORBIDDEN",
             BambooError::ResourceLimit(_) => "RESOURCE_LIMIT",
+            BambooError::RateLimited(_) => "RATE_LIMITED",
             BambooError::Timeout(_) => "TIMEOUT",
             BambooError::OutcomeUnknown(_) => "OUTCOME_UNKNOWN",
             BambooError::NotFound(_) => "NOT_FOUND",
@@ -111,6 +115,7 @@ impl BambooError {
                 | BambooError::Fenced(_)
                 | BambooError::LeaseHeld { .. }
                 | BambooError::Timeout(_)
+                | BambooError::RateLimited(_)
         )
     }
 
@@ -136,6 +141,7 @@ impl BambooError {
             | BambooError::Unauthenticated(m)
             | BambooError::Forbidden(m)
             | BambooError::ResourceLimit(m)
+            | BambooError::RateLimited(m)
             | BambooError::OutcomeUnknown(m)
             | BambooError::NotFound(m)
             | BambooError::Constraint(m)
@@ -178,6 +184,7 @@ impl BambooError {
             "UNAUTHENTICATED" => BambooError::Unauthenticated(message),
             "FORBIDDEN" => BambooError::Forbidden(message),
             "RESOURCE_LIMIT" => BambooError::ResourceLimit(message),
+            "RATE_LIMITED" => BambooError::RateLimited(message),
             "TIMEOUT" => BambooError::Timeout(message.trim().parse().unwrap_or(0)),
             "OUTCOME_UNKNOWN" => BambooError::OutcomeUnknown(message),
             "NOT_FOUND" => BambooError::NotFound(message),
@@ -252,6 +259,7 @@ mod tests {
             BambooError::Constraint("x".into()),
             BambooError::InvalidArgument("x".into()),
             BambooError::Unavailable("x".into()),
+            BambooError::RateLimited("x".into()),
             BambooError::Internal("x".into()),
         ];
         for e in &v {
@@ -273,6 +281,7 @@ mod tests {
                 | BambooError::Unauthenticated(_)
                 | BambooError::Forbidden(_)
                 | BambooError::ResourceLimit(_)
+                | BambooError::RateLimited(_)
                 | BambooError::Timeout(_)
                 | BambooError::OutcomeUnknown(_)
                 | BambooError::NotFound(_)
@@ -308,6 +317,7 @@ mod tests {
         assert_eq!(
             retryable,
             HashSet::from([
+                "RATE_LIMITED",
                 "OUTCOME_UNKNOWN",
                 "UNAVAILABLE",
                 "FENCED",

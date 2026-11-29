@@ -34,6 +34,20 @@ pub struct OAuthClient {
     pub client_name: String,
     pub redirect_uris: Vec<String>,
     pub created_at: String,
+    /// Set when someone first signs in through this client; clients that
+    /// never get there are cleaned up by [`OAuthStore::gc`].
+    #[serde(default)]
+    pub used_at: Option<String>,
+}
+
+/// Registered clients nobody signs in with are deleted after this long.
+pub const UNUSED_CLIENT_TTL_MICROS: Micros = 24 * 3600 * 1_000_000;
+
+/// What [`OAuthStore::gc`] removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcReport {
+    pub codes: usize,
+    pub clients: usize,
 }
 
 /// What an authorization code grants once redeemed.
@@ -89,6 +103,7 @@ impl OAuthStore {
             client_name: client_name.to_string(),
             redirect_uris,
             created_at: format_micros(now_micros()),
+            used_at: None,
         };
         self.store
             .put_opts(
@@ -114,6 +129,88 @@ impl OAuthStore {
                 &r.bytes().await.map_err(map_os_err)?,
             )?)),
             Err(slatedb::object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(map_os_err(e)),
+        }
+    }
+
+    /// Record that someone signed in through `client` (once; best effort).
+    pub async fn mark_used(&self, client: &OAuthClient) -> Result<()> {
+        if client.used_at.is_some() {
+            return Ok(());
+        }
+        let mut c = client.clone();
+        c.used_at = Some(format_micros(now_micros()));
+        self.store
+            .put(
+                &Self::client_path(&c.client_id),
+                PutPayload::from(serde_json::to_vec_pretty(&c)?),
+            )
+            .await
+            .map_err(map_os_err)?;
+        Ok(())
+    }
+
+    /// Delete spent or expired codes, and clients registered more than
+    /// [`UNUSED_CLIENT_TTL_MICROS`] ago that nobody ever signed in with.
+    pub async fn gc(&self, now: Micros) -> Result<GcReport> {
+        use futures::TryStreamExt;
+        let mut report = GcReport::default();
+        let codes: Vec<_> = self
+            .store
+            .list(Some(&Path::from(format!("{OAUTH_DIR}/codes"))))
+            .try_collect()
+            .await
+            .map_err(map_os_err)?;
+        for m in codes {
+            let stale = match self.store.get(&m.location).await {
+                Ok(r) => {
+                    let bytes = r.bytes().await.map_err(map_os_err)?;
+                    serde_json::from_slice::<AuthCode>(&bytes)
+                        .map(|g| g.used || g.expires_at < now)
+                        .unwrap_or(true)
+                }
+                Err(slatedb::object_store::Error::NotFound { .. }) => false,
+                Err(e) => return Err(map_os_err(e)),
+            };
+            if stale {
+                self.delete(&m.location).await?;
+                report.codes += 1;
+            }
+        }
+        let clients: Vec<_> = self
+            .store
+            .list(Some(&Path::from(format!("{OAUTH_DIR}/clients"))))
+            .try_collect()
+            .await
+            .map_err(map_os_err)?;
+        for m in clients {
+            let unused = match self.store.get(&m.location).await {
+                Ok(r) => {
+                    let bytes = r.bytes().await.map_err(map_os_err)?;
+                    match serde_json::from_slice::<OAuthClient>(&bytes) {
+                        Ok(c) => {
+                            c.used_at.is_none()
+                                && bamboo_core::model::parse_rfc3339(&c.created_at)
+                                    .map(|t| t + UNUSED_CLIENT_TTL_MICROS < now)
+                                    .unwrap_or(true)
+                        }
+                        Err(_) => true,
+                    }
+                }
+                Err(slatedb::object_store::Error::NotFound { .. }) => false,
+                Err(e) => return Err(map_os_err(e)),
+            };
+            if unused {
+                self.delete(&m.location).await?;
+                report.clients += 1;
+            }
+        }
+        Ok(report)
+    }
+
+    async fn delete(&self, path: &Path) -> Result<()> {
+        match self.store.delete(path).await {
+            Ok(()) | Err(slatedb::object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(map_os_err(e)),
         }
     }
@@ -221,6 +318,49 @@ mod tests {
         old.expires_at = now_micros() - 1;
         let stale = s.issue_code(old).await.unwrap();
         assert_eq!(s.redeem(&stale).await.unwrap(), None, "expired");
+    }
+
+    #[tokio::test]
+    async fn gc_removes_spent_codes_and_unused_clients() {
+        let s = OAuthStore::new(Arc::new(InMemory::new()));
+        let unused = s
+            .register("never", vec!["https://a/cb".into()])
+            .await
+            .unwrap();
+        let used = s
+            .register("used", vec!["https://b/cb".into()])
+            .await
+            .unwrap();
+        s.mark_used(&used).await.unwrap();
+        let spent = s.issue_code(grant()).await.unwrap();
+        s.redeem(&spent).await.unwrap();
+        let live = s.issue_code(grant()).await.unwrap();
+        // Nothing is old enough yet: only the spent code goes.
+        let r = s.gc(now_micros()).await.unwrap();
+        assert_eq!(
+            r,
+            GcReport {
+                codes: 1,
+                clients: 0
+            }
+        );
+        assert!(s.client(&unused.client_id).await.unwrap().is_some());
+        // A day later the unused client and the expired code go too.
+        let later = now_micros() + UNUSED_CLIENT_TTL_MICROS + 1;
+        let r = s.gc(later).await.unwrap();
+        assert_eq!(
+            r,
+            GcReport {
+                codes: 1,
+                clients: 1
+            }
+        );
+        assert!(s.client(&unused.client_id).await.unwrap().is_none());
+        assert!(
+            s.client(&used.client_id).await.unwrap().is_some(),
+            "used clients stay"
+        );
+        assert_eq!(s.redeem(&live).await.unwrap(), None);
     }
 
     #[tokio::test]

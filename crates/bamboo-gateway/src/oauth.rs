@@ -16,7 +16,7 @@
 //! the bucket ([`bamboo_storage::oauth`]), so every gateway shares them.
 
 use crate::http::AppState;
-use axum::extract::{Form, Query, State};
+use axum::extract::{ConnectInfo, Form, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
@@ -26,6 +26,7 @@ use bamboo_storage::tokens::{NewToken, TokenStore};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::json;
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 /// Most redirect URIs per client.
@@ -41,7 +42,15 @@ pub struct OAuth {
     tokens: TokenStore,
     public_url: String,
     tls: bool,
+    /// Registrations per address: each writes an object to the bucket.
+    registrations: crate::limit::Limiter,
 }
+
+/// Registrations allowed per address at once, then one per minute.
+const REGISTRATION_BURST: u32 = 5;
+const REGISTRATION_REFILL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often [`OAuth::spawn_gc`] cleans up `_catalog/oauth/`.
+pub const GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 impl OAuth {
     pub fn new(
@@ -54,7 +63,33 @@ impl OAuth {
             tokens: TokenStore::new(store),
             public_url: public_url.trim().trim_end_matches('/').to_string(),
             tls,
+            registrations: crate::limit::Limiter::new(REGISTRATION_BURST, REGISTRATION_REFILL),
         }
+    }
+
+    /// Delete spent or expired codes and clients nobody signed in with.
+    pub async fn gc(&self) -> bamboo_core::error::Result<bamboo_storage::oauth::GcReport> {
+        self.store.gc(bamboo_core::model::now_micros()).await
+    }
+
+    /// Run [`OAuth::gc`] now and every [`GC_INTERVAL`] until the task is dropped.
+    pub fn spawn_gc(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(GC_INTERVAL);
+            loop {
+                tick.tick().await;
+                match me.gc().await {
+                    Ok(r) if r.codes + r.clients > 0 => tracing::info!(
+                        codes = r.codes,
+                        clients = r.clients,
+                        "removed stale sign-in records"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("sign-in cleanup failed: {e}"),
+                }
+            }
+        })
     }
 
     /// The issuer / base URL: `public_url`, else this request's host.
@@ -210,11 +245,24 @@ pub fn valid_redirect_uri(uri: &str) -> bool {
     }
 }
 
-pub async fn register(State(st): State<AppState>, body: axum::body::Bytes) -> Response {
+pub async fn register(
+    State(st): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    body: axum::body::Bytes,
+) -> Response {
     let o = match oauth_of(&st) {
         Ok(o) => o,
         Err(r) => return *r,
     };
+    if let Some(ip) = crate::http::ip(&peer) {
+        if !o.registrations.take(ip) {
+            return oauth_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "temporarily_unavailable",
+                "too many registrations from this address; try again in a minute",
+            );
+        }
+    }
     let req: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -513,6 +561,7 @@ pub async fn authorize_get(
 pub async fn authorize_post(
     State(st): State<AppState>,
     headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
     Form(p): Form<HashMap<String, String>>,
 ) -> Response {
     let o = match oauth_of(&st) {
@@ -549,9 +598,16 @@ pub async fn authorize_post(
     let caller = if token.is_empty() {
         None
     } else {
-        match st.auth.resolve(Some(&format!("Bearer {token}"))).await {
+        match st
+            .auth
+            .resolve_from(Some(&format!("Bearer {token}")), crate::http::ip(&peer))
+            .await
+        {
             Ok(c) => Some(c),
             Err(BambooError::Unauthenticated(_)) => None,
+            Err(e @ BambooError::RateLimited(_)) => {
+                return error_page(StatusCode::TOO_MANY_REQUESTS, &e.to_string())
+            }
             Err(e) => return error_page(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
         }
     };
@@ -579,7 +635,13 @@ pub async fn authorize_post(
         used: false,
     };
     match o.store.issue_code(grant).await {
-        Ok(code) => redirect_to(redirect, &[("code", &code), ("state", state)]),
+        Ok(code) => {
+            // Keeps the client from being cleaned up as never used.
+            if let Err(e) = o.store.mark_used(&client).await {
+                tracing::warn!("could not mark OAuth client as used: {e}");
+            }
+            redirect_to(redirect, &[("code", &code), ("state", state)])
+        }
         Err(e) => error_page(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
     }
 }

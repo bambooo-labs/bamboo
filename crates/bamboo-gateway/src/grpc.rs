@@ -62,9 +62,10 @@ impl GrpcService {
         &self,
         auth_header: Option<&str>,
         principal: Option<pb::Principal>,
+        peer: Option<std::net::IpAddr>,
     ) -> Result<Caller> {
         match &self.auth {
-            GrpcAuth::Users(a) => a.resolve(auth_header).await,
+            GrpcAuth::Users(a) => a.resolve_from(auth_header, peer).await,
             GrpcAuth::Internal { engine_token } => {
                 if !engine_token.is_empty() {
                     let tok = auth_header.and_then(bearer).unwrap_or("");
@@ -111,7 +112,7 @@ pub fn error_to_status(e: &BambooError) -> Status {
         BambooError::Forbidden(_) => Code::PermissionDenied,
         BambooError::NotFound(_) => Code::NotFound,
         BambooError::Constraint(_) | BambooError::Precondition(_) => Code::FailedPrecondition,
-        BambooError::ResourceLimit(_) => Code::ResourceExhausted,
+        BambooError::ResourceLimit(_) | BambooError::RateLimited(_) => Code::ResourceExhausted,
         BambooError::Timeout(_) => Code::DeadlineExceeded,
         BambooError::Unavailable(_)
         | BambooError::Fenced(_)
@@ -179,10 +180,13 @@ impl Bamboo for GrpcService {
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let peer = request.remote_addr().map(|a| a.ip());
         let req = request.into_inner();
         let write = bamboo_engine::classify(&req.query).unwrap_or(false);
         let result: Result<crate::service::GatewayResponse> = async {
-            let caller = self.caller(auth.as_deref(), req.principal.clone()).await?;
+            let caller = self
+                .caller(auth.as_deref(), req.principal.clone(), peer)
+                .await?;
             let params = if req.params_json.trim().is_empty() {
                 Default::default()
             } else {
@@ -260,9 +264,12 @@ impl Bamboo for GrpcService {
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let peer = request.remote_addr().map(|a| a.ip());
         let req = request.into_inner();
         let result = async {
-            let caller = self.caller(auth.as_deref(), req.principal.clone()).await?;
+            let caller = self
+                .caller(auth.as_deref(), req.principal.clone(), peer)
+                .await?;
             let opt = |n: u32| (n > 0).then(|| usize::try_from(n).unwrap_or(usize::MAX));
             let call = crate::context::RecallCall {
                 query: req.query,
@@ -296,9 +303,12 @@ impl Bamboo for GrpcService {
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let peer = request.remote_addr().map(|a| a.ip());
         let req = request.into_inner();
         let result = async {
-            let caller = self.caller(auth.as_deref(), req.principal.clone()).await?;
+            let caller = self
+                .caller(auth.as_deref(), req.principal.clone(), peer)
+                .await?;
             let some = |s: String| (!s.is_empty()).then_some(s);
             let call = crate::remember::RememberCall {
                 text: req.text,
@@ -411,11 +421,11 @@ mod tests {
             engine_token: "eng".into(),
         });
         for h in [None, Some("Bearer wrong"), Some("eng"), Some("Bearer ")] {
-            let e = s.caller(h, principal("alice")).await.unwrap_err();
+            let e = s.caller(h, principal("alice"), None).await.unwrap_err();
             assert_eq!(e.code(), "UNAUTHENTICATED", "{h:?}");
         }
         let c = s
-            .caller(Some("Bearer eng"), principal("alice"))
+            .caller(Some("Bearer eng"), principal("alice"), None)
             .await
             .unwrap();
         assert_eq!(c.scope.principal, "alice");
@@ -432,11 +442,14 @@ mod tests {
             engine_token: "eng".into(),
         });
         assert_eq!(
-            s.caller(Some("Bearer eng"), None).await.unwrap_err().code(),
+            s.caller(Some("Bearer eng"), None, None)
+                .await
+                .unwrap_err()
+                .code(),
             "UNAUTHENTICATED"
         );
         assert_eq!(
-            s.caller(Some("Bearer eng"), principal(""))
+            s.caller(Some("Bearer eng"), principal(""), None)
                 .await
                 .unwrap_err()
                 .code(),
@@ -454,7 +467,7 @@ mod tests {
         if let Some(p) = p.as_mut() {
             p.admin = true;
         }
-        let c = s.caller(None, p).await.unwrap();
+        let c = s.caller(None, p, None).await.unwrap();
         assert!(c.scope.admin);
     }
 
@@ -477,12 +490,15 @@ mod tests {
         if let Some(p) = forged.as_mut() {
             p.admin = true;
         }
-        let c = s.caller(Some("Bearer tok"), forged.clone()).await.unwrap();
+        let c = s
+            .caller(Some("Bearer tok"), forged.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(c.scope.principal, "agent");
         assert!(!c.scope.admin);
         assert_eq!(c.partitions, Some(vec!["p1".to_string()]));
         assert_eq!(
-            s.caller(None, forged).await.unwrap_err().code(),
+            s.caller(None, forged, None).await.unwrap_err().code(),
             "UNAUTHENTICATED"
         );
     }

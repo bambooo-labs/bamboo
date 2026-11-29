@@ -679,3 +679,36 @@ async fn sign_in_rejects_bad_requests() {
     assert_eq!(pr["resource"], PUBLIC);
     engine.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registrations_are_rate_limited_per_address() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (engine, c) = engine(&store).await;
+    let app = app(state(&store, engine.clone(), &c, true));
+    let register = |ip: &str| {
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/oauth/register")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"redirect_uris": ["https://app.example/cb"]}).to_string(),
+            ))
+            .unwrap();
+        let addr: std::net::SocketAddr = format!("{ip}:5000").parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        let app = app.clone();
+        async move { app.oneshot(req).await.unwrap().status().as_u16() }
+    };
+    let mut codes = Vec::new();
+    for _ in 0..7 {
+        codes.push(register("203.0.113.5").await);
+    }
+    assert_eq!(codes, [201, 201, 201, 201, 201, 429, 429]);
+    assert_eq!(
+        register("198.51.100.7").await,
+        201,
+        "other addresses are unaffected"
+    );
+    engine.close().await.unwrap();
+}

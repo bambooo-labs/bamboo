@@ -24,6 +24,7 @@ pub mod auth;
 pub mod context;
 pub mod grpc;
 pub mod http;
+pub mod limit;
 pub mod mcp;
 pub mod metrics;
 pub mod oauth;

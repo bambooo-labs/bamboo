@@ -22,6 +22,7 @@ use bamboo_core::ScopeSet;
 use bamboo_storage::tokens::{parse_token, TokenRecord, TokenStore};
 use slatedb::object_store::ObjectStore;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,10 @@ pub const ISSUED_TOKEN_TTL: Duration = Duration::from_secs(30);
 const NEGATIVE_TTL: Duration = Duration::from_secs(5);
 /// The cache is cleared when it grows past this many ids.
 const CACHE_CAP: usize = 10_000;
+/// Failed issued-token lookups allowed per address at once…
+const FAILURE_BURST: u32 = 20;
+/// …and how fast that budget refills.
+const FAILURE_REFILL: Duration = Duration::from_secs(3);
 
 /// Validates bearer tokens.
 #[derive(Clone, Debug)]
@@ -73,6 +78,8 @@ pub struct IssuedTokens {
     store: TokenStore,
     ttl: Duration,
     cache: tokio::sync::Mutex<HashMap<String, (Option<TokenRecord>, Instant)>>,
+    /// Unknown or wrong tokens per address: each costs a bucket read.
+    failures: crate::limit::Limiter,
 }
 
 impl std::fmt::Debug for IssuedTokens {
@@ -89,40 +96,59 @@ impl IssuedTokens {
             store: TokenStore::new(store),
             ttl,
             cache: tokio::sync::Mutex::new(HashMap::new()),
+            failures: crate::limit::Limiter::new(FAILURE_BURST, FAILURE_REFILL),
         }
     }
 
-    /// The active record matching `token`, if any.
-    async fn lookup(&self, token: &str) -> Result<Option<TokenRecord>> {
+    fn fresh(&self, rec: &Option<TokenRecord>, at: Instant) -> bool {
+        let ttl = if rec.is_some() {
+            self.ttl
+        } else {
+            self.ttl.min(NEGATIVE_TTL)
+        };
+        at.elapsed() < ttl
+    }
+
+    /// The active record matching `token`, if any. An address that keeps
+    /// sending unknown or wrong tokens is limited before the bucket read.
+    async fn lookup(&self, token: &str, peer: Option<IpAddr>) -> Result<Option<TokenRecord>> {
         let Some((id, _)) = parse_token(token) else {
             return Ok(None);
         };
         let cached = {
             let c = self.cache.lock().await;
-            c.get(id).and_then(|(rec, at)| {
-                let ttl = if rec.is_some() {
-                    self.ttl
-                } else {
-                    self.ttl.min(NEGATIVE_TTL)
-                };
-                (at.elapsed() < ttl).then(|| rec.clone())
-            })
+            c.get(id)
+                .and_then(|(rec, at)| self.fresh(rec, *at).then(|| rec.clone()))
         };
         let rec = match cached {
             Some(r) => r,
             None => {
+                if let Some(ip) = peer {
+                    if !self.failures.allows(ip) {
+                        return Err(BambooError::RateLimited(
+                            "too many unknown tokens from this address; try again shortly".into(),
+                        ));
+                    }
+                }
                 let r = self.store.get(id).await.map_err(|e| {
                     BambooError::Unavailable(format!("cannot read token records: {e}"))
                 })?;
                 let mut c = self.cache.lock().await;
                 if c.len() >= CACHE_CAP {
-                    c.clear();
+                    c.retain(|_, (rec, at)| self.fresh(rec, *at));
+                    if c.len() >= CACHE_CAP {
+                        c.clear();
+                    }
                 }
                 c.insert(id.to_string(), (r.clone(), Instant::now()));
                 r
             }
         };
-        Ok(rec.filter(|r| TokenStore::matches(r, token)))
+        let found = rec.filter(|r| TokenStore::matches(r, token));
+        if let (None, Some(ip)) = (&found, peer) {
+            self.failures.charge(ip);
+        }
+        Ok(found)
     }
 }
 
@@ -229,6 +255,17 @@ impl Authenticator {
     /// issued token. Storage failures while checking an issued token are
     /// `Unavailable` (retryable), not `Unauthenticated`.
     pub async fn resolve(&self, authorization: Option<&str>) -> Result<Caller> {
+        self.resolve_from(authorization, None).await
+    }
+
+    /// [`Authenticator::resolve`] for a request from `peer`: unknown issued
+    /// tokens from one address are rate limited (`RATE_LIMITED`, HTTP 429)
+    /// before they cost a bucket read.
+    pub async fn resolve_from(
+        &self,
+        authorization: Option<&str>,
+        peer: Option<IpAddr>,
+    ) -> Result<Caller> {
         let err = match self.authenticate(authorization) {
             Ok(c) => return Ok(c),
             Err(e) => e,
@@ -239,7 +276,7 @@ impl Authenticator {
         if parse_token(tok).is_none() {
             return Err(err);
         }
-        match issued.lookup(tok).await? {
+        match issued.lookup(tok, peer).await? {
             Some(r) => Ok(caller_of_record(&r)),
             None => Err(BambooError::Unauthenticated(
                 "unknown or revoked bearer token".into(),
@@ -377,6 +414,50 @@ mod tests {
         let last = wrong.pop().unwrap();
         wrong.push(if last == '0' { '1' } else { '0' });
         assert!(a.resolve(Some(&format!("Bearer {wrong}"))).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn unknown_tokens_are_rate_limited_per_address() {
+        use bamboo_storage::tokens::NewToken;
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let good = TokenStore::new(store.clone())
+            .create(NewToken {
+                name: "good".into(),
+                ..NewToken::default()
+            })
+            .await
+            .unwrap();
+        let a = Authenticator::from_config(&cfg(false))
+            .with_issued_tokens_ttl(store.clone(), Duration::from_secs(60));
+        let attacker: IpAddr = "203.0.113.9".parse().unwrap();
+        let other: IpAddr = "198.51.100.4".parse().unwrap();
+        // A valid token is cached and never counts as a failure.
+        let good_header = format!("Bearer {}", good.token);
+        a.resolve_from(Some(&good_header), Some(attacker))
+            .await
+            .unwrap();
+        let fake = |i: usize| format!("Bearer bmb_{i:016x}_{}", "0".repeat(48));
+        let mut limited = 0;
+        for i in 0..(FAILURE_BURST as usize + 5) {
+            match a.resolve_from(Some(&fake(i)), Some(attacker)).await {
+                Err(BambooError::Unauthenticated(_)) => {}
+                Err(BambooError::RateLimited(_)) => limited += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(
+            limited, 5,
+            "after {FAILURE_BURST} misses the bucket is not read"
+        );
+        assert!(matches!(
+            a.resolve_from(Some(&fake(999)), Some(other)).await,
+            Err(BambooError::Unauthenticated(_))
+        ));
+        assert!(a
+            .resolve_from(Some(&good_header), Some(attacker))
+            .await
+            .is_ok());
+        assert!(BambooError::RateLimited("x".into()).is_retryable());
     }
 
     #[test]

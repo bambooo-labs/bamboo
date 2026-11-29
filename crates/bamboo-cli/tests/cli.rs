@@ -433,6 +433,12 @@ fn issued_tokens_from_the_cli() {
     let (s, r) = post_auth(&serve.http, "/v1/cypher", &body, &token);
     assert_eq!(s, 200, "{r}");
     assert_eq!(r["rows"], serde_json::json!([["agent-a"]]));
+    // The server sees client addresses: a sixth registration in a row is refused.
+    let reg = serde_json::json!({"redirect_uris": ["https://app.example/cb"]});
+    let statuses: Vec<u16> = (0..6)
+        .map(|_| post(&serve.http, "/oauth/register", &reg).0)
+        .collect();
+    assert_eq!(statuses, [201, 201, 201, 201, 201, 429]);
     drop(serve);
 
     run(&["token", "revoke", "agent-a"]);
@@ -672,6 +678,18 @@ fn https_and_sign_in_from_flags() {
             .json()
             .await
             .unwrap();
+        // HTTPS connections carry the client address too.
+        let mut regs = Vec::new();
+        for _ in 0..6 {
+            let r = c
+                .post(format!("{base}/oauth/register"))
+                .json(&serde_json::json!({"redirect_uris": ["https://app.example/cb"]}))
+                .send()
+                .await
+                .unwrap();
+            regs.push(r.status().as_u16());
+        }
+        assert_eq!(regs, [201, 201, 201, 201, 201, 429]);
         (h, md)
     });
     let _ = child.kill();

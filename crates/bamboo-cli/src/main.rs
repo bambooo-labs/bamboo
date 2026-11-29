@@ -411,6 +411,8 @@ async fn run_front_ends(
             cfg.gateway.tls(),
         ))
     });
+    // Hourly cleanup of spent sign-in codes and never-used clients.
+    let gc = oauth.as_ref().map(|o| o.spawn_gc());
     let tls = if cfg.gateway.tls() {
         Some(bamboo_gateway::tls::load(
             &cfg.gateway.tls_cert,
@@ -448,6 +450,9 @@ async fn run_front_ends(
     );
     tracing::info!(%http_addr, %grpc_addr, "{role} ready");
     let (h, g) = tokio::join!(http_task, grpc_task);
+    if let Some(gc) = gc {
+        gc.abort();
+    }
     h??;
     g??;
     Ok(())
