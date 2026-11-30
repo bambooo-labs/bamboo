@@ -1,0 +1,121 @@
+name: Release
+
+# Push a tag matching the workspace version (e.g. v0.2.0) to build and
+# publish: macOS and Linux archives (x86_64, arm64) with checksums, .deb
+# packages, the Homebrew formula and install.sh.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, e.g. v0.2.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, deb: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, deb: true }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Check the tag matches the workspace version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG does not match version $version"; exit 1; }
+      - run: cargo build --release --locked -p bamboo-cli --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name="bamboo-$TAG-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/bamboo" LICENSE README.md "dist/$name/"
+          "dist/$name/bamboo" --version
+          tar -czf "dist/$name.tar.gz" -C dist "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          rm -rf "dist/$name"
+      - name: Debian package
+        if: matrix.deb
+        run: |
+          cargo install cargo-deb --locked --version 3.6.0
+          cargo deb -p bamboo-cli --no-build --target ${{ matrix.target }} --output dist/
+          sudo apt-get install -y ./dist/*.deb
+          /usr/bin/bamboo --version
+          systemctl cat bamboo.service
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      # A token that can push to bambooo-labs/homebrew-tap (repo secret).
+      # Without it the formula is still attached to the release.
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Homebrew formula and checksums
+        run: |
+          version="${TAG#v}"
+          cp packaging/homebrew/bamboo.rb.in dist/bamboo.rb
+          sed -i "s/@VERSION@/$version/g" dist/bamboo.rb
+          for t in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
+            sha=$(cut -d ' ' -f 1 "dist/bamboo-$TAG-$t.tar.gz.sha256")
+            key=$(echo "$t" | tr 'a-z-' 'A-Z_')
+            sed -i "s/@SHA_${key}@/$sha/" dist/bamboo.rb
+          done
+          if grep -n '@[A-Z_]*@' dist/bamboo.rb; then echo 'unfilled placeholders in bamboo.rb'; exit 1; fi
+          cp install.sh dist/
+          (cd dist && sha256sum *.tar.gz *.deb > SHA256SUMS)
+          ls -l dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          files: dist/*
+          generate_release_notes: true
+      # `brew tap bambooo-labs/tap && brew install bamboo` reads Formula/bamboo.rb there.
+      - name: Update the Homebrew tap
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        run: |
+          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/bambooo-labs/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp dist/bamboo.rb tap/Formula/bamboo.rb
+          cd tap
+          git config user.name "bamboo-release"
+          git config user.email "bamboo-release@users.noreply.github.com"
+          git add Formula/bamboo.rb
+          if git diff --cached --quiet; then echo "formula unchanged"; exit 0; fi
+          git commit -m "bamboo ${TAG#v}"
+          git push

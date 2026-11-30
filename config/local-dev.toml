@@ -1,8 +1,14 @@
 # Tier 1: native macOS (APFS) / Linux (ext4/XFS) single-binary profile.
 #   bamboo serve --config config/local-dev.toml
+# The same defaults apply with no config file at all: `bamboo serve`.
 
-[storage]
-url = "file:///tmp/bamboo-local-dev"
+# No [storage] section: data goes to the platform data folder
+#   macOS:  ~/Library/Application Support/bamboo/data
+#   Ubuntu: ~/.local/share/bamboo/data   (or $XDG_DATA_HOME/bamboo/data)
+# Override with `--storage`, BAMBOO_STORAGE_URL or a [storage] section, e.g.
+#   [storage]
+#   url = "file:///Users/me/bamboo-data"
+#   url = "r2://ACCOUNT_ID/bucket/prefix"     # keys from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
 
 [cache.foyer]
 memory_capacity_mb = 1024       # L1 RAM holds decompressed SSTs & int8 VEC blocks
@@ -15,7 +21,14 @@ lease_ttl_ms      = 10000
 require_params    = false
 default_vec_dims  = 768
 
+# Server-side embeddings (off when url is empty). Presets: "ollama", "openai".
+# The API key is read only from BAMBOO_EMBEDDING_API_KEY.
+# [embedding]
+# url   = "ollama"                # http://127.0.0.1:11434/v1, model nomic-embed-text (768 dims)
+# model = "nomic-embed-text"
+
 [gateway]
 http_listen       = "127.0.0.1:8080"
 grpc_listen       = "127.0.0.1:9090"
-allow_anonymous   = true        # local dev: unauthenticated callers act as `local`
+allow_anonymous   = true        # local dev: unauthenticated callers act as `local`;
+                                # only allowed while both listeners are on 127.0.0.1

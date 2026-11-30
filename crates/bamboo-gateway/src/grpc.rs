@@ -35,24 +35,37 @@ pub struct GrpcService {
     svc: Arc<dyn QueryService>,
     auth: GrpcAuth,
     metrics: Arc<Metrics>,
+    embedder: Option<Arc<dyn bamboo_engine::embed::Embedder>>,
 }
 
 impl GrpcService {
     pub fn new(svc: Arc<dyn QueryService>, auth: GrpcAuth, metrics: Arc<Metrics>) -> Self {
-        GrpcService { svc, auth, metrics }
+        GrpcService {
+            svc,
+            auth,
+            metrics,
+            embedder: None,
+        }
+    }
+
+    /// Embed `Remember` text with `e`.
+    pub fn with_embedder(mut self, e: Option<Arc<dyn bamboo_engine::embed::Embedder>>) -> Self {
+        self.embedder = e;
+        self
     }
 
     pub fn into_server(self) -> pb::bamboo_server::BambooServer<GrpcService> {
         pb::bamboo_server::BambooServer::new(self)
     }
 
-    fn caller(
+    async fn caller(
         &self,
         auth_header: Option<&str>,
         principal: Option<pb::Principal>,
+        peer: Option<std::net::IpAddr>,
     ) -> Result<Caller> {
         match &self.auth {
-            GrpcAuth::Users(a) => a.authenticate(auth_header),
+            GrpcAuth::Users(a) => a.resolve_from(auth_header, peer).await,
             GrpcAuth::Internal { engine_token } => {
                 if !engine_token.is_empty() {
                     let tok = auth_header.and_then(bearer).unwrap_or("");
@@ -99,7 +112,7 @@ pub fn error_to_status(e: &BambooError) -> Status {
         BambooError::Forbidden(_) => Code::PermissionDenied,
         BambooError::NotFound(_) => Code::NotFound,
         BambooError::Constraint(_) | BambooError::Precondition(_) => Code::FailedPrecondition,
-        BambooError::ResourceLimit(_) => Code::ResourceExhausted,
+        BambooError::ResourceLimit(_) | BambooError::RateLimited(_) => Code::ResourceExhausted,
         BambooError::Timeout(_) => Code::DeadlineExceeded,
         BambooError::Unavailable(_)
         | BambooError::Fenced(_)
@@ -115,6 +128,39 @@ pub fn error_to_status(e: &BambooError) -> Status {
     // rebuilds the identical error with `BambooError::from_code`.
     let msg = e.detail();
     Status::with_metadata(code, msg, md)
+}
+
+fn recall_response(r: crate::context::RecallContext) -> pb::RecallResponse {
+    let n32 = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    pb::RecallResponse {
+        tokens: n32(r.tokens),
+        facts: r
+            .facts
+            .into_iter()
+            .map(|f| pb::RecallFact {
+                n: n32(f.n),
+                id: f.id,
+                text: f.text,
+                score: f.score,
+                valid_from: f.valid_from,
+                valid_to: f.valid_to.unwrap_or_default(),
+                confidence: f.confidence,
+                entities: f.entities,
+                sources: f.sources,
+                via: f.via,
+                tokens: n32(f.tokens),
+            })
+            .collect(),
+        partitions: r
+            .partitions
+            .into_iter()
+            .map(|p| pb::PartitionSeq {
+                partition: p.partition,
+                seq: p.seq,
+            })
+            .collect(),
+        context: r.context,
+    }
 }
 
 type ChunkStream =
@@ -134,10 +180,13 @@ impl Bamboo for GrpcService {
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let peer = request.remote_addr().map(|a| a.ip());
         let req = request.into_inner();
         let write = bamboo_engine::classify(&req.query).unwrap_or(false);
         let result: Result<crate::service::GatewayResponse> = async {
-            let caller = self.caller(auth.as_deref(), req.principal.clone())?;
+            let caller = self
+                .caller(auth.as_deref(), req.principal.clone(), peer)
+                .await?;
             let params = if req.params_json.trim().is_empty() {
                 Default::default()
             } else {
@@ -203,6 +252,92 @@ impl Bamboo for GrpcService {
         }
         let stream = tokio_stream::iter(chunks.into_iter().map(Ok));
         Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn recall(
+        &self,
+        request: Request<pb::RecallRequest>,
+    ) -> std::result::Result<Response<pb::RecallResponse>, Status> {
+        let start = Instant::now();
+        let auth = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let peer = request.remote_addr().map(|a| a.ip());
+        let req = request.into_inner();
+        let result = async {
+            let caller = self
+                .caller(auth.as_deref(), req.principal.clone(), peer)
+                .await?;
+            let opt = |n: u32| (n > 0).then(|| usize::try_from(n).unwrap_or(usize::MAX));
+            let call = crate::context::RecallCall {
+                query: req.query,
+                vector: (!req.vector.is_empty()).then_some(req.vector),
+                partitions: req.partitions,
+                k: opt(req.k),
+                token_budget: opt(req.token_budget),
+                hops: req.hops,
+                as_of: (!req.as_of.is_empty()).then_some(req.as_of),
+                min_seq: req.min_seq,
+            };
+            crate::context::recall(self.svc.as_ref(), &caller, call).await
+        }
+        .await;
+        self.metrics.record(
+            false,
+            start.elapsed(),
+            result.as_ref().err().map(|e| e.code()),
+        );
+        let r = result.map_err(|e| error_to_status(&e))?;
+        Ok(Response::new(recall_response(r)))
+    }
+
+    async fn remember(
+        &self,
+        request: Request<pb::RememberRequest>,
+    ) -> std::result::Result<Response<pb::RememberResponse>, Status> {
+        let start = Instant::now();
+        let auth = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let peer = request.remote_addr().map(|a| a.ip());
+        let req = request.into_inner();
+        let result = async {
+            let caller = self
+                .caller(auth.as_deref(), req.principal.clone(), peer)
+                .await?;
+            let some = |s: String| (!s.is_empty()).then_some(s);
+            let call = crate::remember::RememberCall {
+                text: req.text,
+                about: req.about,
+                source: some(req.source),
+                visibility: some(req.visibility),
+                confidence: req.confidence,
+                valid_from: some(req.valid_from),
+                supersedes: some(req.supersedes),
+                partition: some(req.partition),
+                idempotency_key: some(req.idempotency_key),
+            };
+            crate::remember::remember(self.svc.as_ref(), &caller, self.embedder.as_deref(), call)
+                .await
+        }
+        .await;
+        self.metrics.record(
+            true,
+            start.elapsed(),
+            result.as_ref().err().map(|e| e.code()),
+        );
+        let r = result.map_err(|e| error_to_status(&e))?;
+        Ok(Response::new(pb::RememberResponse {
+            id: r.id,
+            partition: r.partition,
+            seq: r.seq,
+            deduplicated: r.deduplicated,
+            embedded: r.embedded,
+        }))
     }
 
     async fn health(
@@ -280,16 +415,19 @@ mod tests {
         })
     }
 
-    #[test]
-    fn internal_auth_requires_the_engine_token() {
+    #[tokio::test]
+    async fn internal_auth_requires_the_engine_token() {
         let s = svc(GrpcAuth::Internal {
             engine_token: "eng".into(),
         });
         for h in [None, Some("Bearer wrong"), Some("eng"), Some("Bearer ")] {
-            let e = s.caller(h, principal("alice")).unwrap_err();
+            let e = s.caller(h, principal("alice"), None).await.unwrap_err();
             assert_eq!(e.code(), "UNAUTHENTICATED", "{h:?}");
         }
-        let c = s.caller(Some("Bearer eng"), principal("alice")).unwrap();
+        let c = s
+            .caller(Some("Bearer eng"), principal("alice"), None)
+            .await
+            .unwrap();
         assert_eq!(c.scope.principal, "alice");
         assert!(c.scope.teams.contains("sre") && c.scope.company && !c.scope.admin);
         assert!(
@@ -298,25 +436,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn internal_auth_requires_an_asserted_principal() {
+    #[tokio::test]
+    async fn internal_auth_requires_an_asserted_principal() {
         let s = svc(GrpcAuth::Internal {
             engine_token: "eng".into(),
         });
         assert_eq!(
-            s.caller(Some("Bearer eng"), None).unwrap_err().code(),
+            s.caller(Some("Bearer eng"), None, None)
+                .await
+                .unwrap_err()
+                .code(),
             "UNAUTHENTICATED"
         );
         assert_eq!(
-            s.caller(Some("Bearer eng"), principal(""))
+            s.caller(Some("Bearer eng"), principal(""), None)
+                .await
                 .unwrap_err()
                 .code(),
             "UNAUTHENTICATED"
         );
     }
 
-    #[test]
-    fn internal_auth_without_a_token_trusts_any_asserted_principal() {
+    #[tokio::test]
+    async fn internal_auth_without_a_token_trusts_any_asserted_principal() {
         // Documented: `gateway.engine_token` must be set in production.
         let s = svc(GrpcAuth::Internal {
             engine_token: String::new(),
@@ -325,12 +467,12 @@ mod tests {
         if let Some(p) = p.as_mut() {
             p.admin = true;
         }
-        let c = s.caller(None, p).unwrap();
+        let c = s.caller(None, p, None).await.unwrap();
         assert!(c.scope.admin);
     }
 
-    #[test]
-    fn user_auth_ignores_asserted_principals() {
+    #[tokio::test]
+    async fn user_auth_ignores_asserted_principals() {
         let cfg = GatewayConfig {
             allow_anonymous: false,
             tokens: vec![TokenConfig {
@@ -348,12 +490,15 @@ mod tests {
         if let Some(p) = forged.as_mut() {
             p.admin = true;
         }
-        let c = s.caller(Some("Bearer tok"), forged.clone()).unwrap();
+        let c = s
+            .caller(Some("Bearer tok"), forged.clone(), None)
+            .await
+            .unwrap();
         assert_eq!(c.scope.principal, "agent");
         assert!(!c.scope.admin);
         assert_eq!(c.partitions, Some(vec!["p1".to_string()]));
         assert_eq!(
-            s.caller(None, forged).unwrap_err().code(),
+            s.caller(None, forged, None).await.unwrap_err().code(),
             "UNAUTHENTICATED"
         );
     }

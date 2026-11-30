@@ -4,13 +4,22 @@
 //! * `POST /v1/cypher` — `{query, params?, partition?, partitions?,
 //!   idempotency_key?, temporal?, as_of?, min_seq?}`; the idempotency key may
 //!   also be sent as an `Idempotency-Key` header.
+//! * `POST /v1/recall` — `{query, vector?, partition?, partitions?, k?,
+//!   token_budget?, hops?, as_of?, min_seq?, format?}` → `{context, facts,
+//!   tokens, partitions}`, or the bare block as `text/plain` with
+//!   `format: "text"` (see [`crate::context`])
+//! * `POST /v1/remember` — `{text, about?, source?, visibility?, confidence?,
+//!   valid_from?, supersedes?, partition?, idempotency_key?}` → `{id,
+//!   partition, seq, deduplicated, embedded}` (see [`crate::remember`])
+//! * `POST /mcp` — Model Context Protocol (Streamable HTTP, JSON responses;
+//!   see [`crate::mcp`])
 //! * `GET /v1/health`
 //! * `GET /v1/metrics` — Prometheus text format
 
 use crate::auth::Authenticator;
 use crate::metrics::Metrics;
 use crate::service::{params_from_json, parse_temporal, CypherCall, QueryService};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -18,8 +27,14 @@ use axum::Json;
 use bamboo_core::error::{BambooError, Result};
 use serde::Deserialize;
 use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// The client's address, when the server knows it (tests often do not).
+pub fn ip(peer: &Option<ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
+    peer.as_ref().map(|c| c.0.ip())
+}
 
 /// Shared state of the HTTP app.
 #[derive(Clone)]
@@ -27,6 +42,10 @@ pub struct AppState {
     pub svc: Arc<dyn QueryService>,
     pub auth: Arc<Authenticator>,
     pub metrics: Arc<Metrics>,
+    /// Embeds `/v1/remember` text (`[embedding]`); `None` = keyword-only.
+    pub embedder: Option<Arc<dyn bamboo_engine::embed::Embedder>>,
+    /// OAuth sign-in for remote MCP clients (when anonymous access is off).
+    pub oauth: Option<Arc<crate::oauth::OAuth>>,
 }
 
 /// JSON request body of `POST /v1/cypher`.
@@ -52,6 +71,55 @@ pub struct CypherBody {
     pub min_seq: u64,
 }
 
+/// JSON request body of `POST /v1/recall`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecallBody {
+    pub query: String,
+    #[serde(default)]
+    pub vector: Option<Vec<f32>>,
+    #[serde(default)]
+    pub partition: Option<String>,
+    #[serde(default)]
+    pub partitions: Vec<String>,
+    #[serde(default)]
+    pub k: Option<usize>,
+    #[serde(default)]
+    pub token_budget: Option<usize>,
+    #[serde(default)]
+    pub hops: Option<u32>,
+    #[serde(default)]
+    pub as_of: Option<String>,
+    #[serde(default)]
+    pub min_seq: u64,
+    /// `"json"` (default) or `"text"` (the block alone, as `text/plain`).
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// JSON request body of `POST /v1/remember`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RememberBody {
+    pub text: String,
+    #[serde(default)]
+    pub about: Vec<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    #[serde(default)]
+    pub valid_from: Option<String>,
+    #[serde(default)]
+    pub supersedes: Option<String>,
+    #[serde(default)]
+    pub partition: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
 /// HTTP status for an error.
 pub fn status_of(e: &BambooError) -> StatusCode {
     match e {
@@ -70,6 +138,7 @@ pub fn status_of(e: &BambooError) -> StatusCode {
         BambooError::NotFound(_) => StatusCode::NOT_FOUND,
         BambooError::Constraint(_) | BambooError::Precondition(_) => StatusCode::CONFLICT,
         BambooError::ResourceLimit(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        BambooError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
         BambooError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
         BambooError::Unavailable(_)
         | BambooError::Fenced(_)
@@ -93,6 +162,7 @@ fn error_response(e: &BambooError) -> Response {
 async fn cypher(
     State(st): State<AppState>,
     headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
     body: std::result::Result<Json<CypherBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let start = Instant::now();
@@ -101,17 +171,11 @@ async fn cypher(
         .and_then(|v| v.to_str().ok());
     let body = match body {
         Ok(Json(b)) => b,
-        // An oversized body is not malformed: say so, with a 413.
-        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => {
-            let mut r = error_response(&BambooError::ResourceLimit(e.body_text()));
-            *r.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
-            return r;
-        }
-        Err(e) => return error_response(&BambooError::InvalidArgument(e.body_text())),
+        Err(e) => return body_error(e),
     };
     let write = bamboo_engine::classify(&body.query).unwrap_or(false);
     let result: Result<crate::service::GatewayResponse> = async {
-        let caller = st.auth.authenticate(auth)?;
+        let caller = st.auth.resolve_from(auth, ip(&peer)).await?;
         let mut partitions = body.partitions.clone();
         if let Some(p) = &body.partition {
             partitions.push(p.clone());
@@ -149,6 +213,212 @@ async fn cypher(
     }
 }
 
+fn body_error(e: axum::extract::rejection::JsonRejection) -> Response {
+    // An oversized body is not malformed: say so, with a 413.
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        let mut r = error_response(&BambooError::ResourceLimit(e.body_text()));
+        *r.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+        return r;
+    }
+    error_response(&BambooError::InvalidArgument(e.body_text()))
+}
+
+async fn recall(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    body: std::result::Result<Json<RecallBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let start = Instant::now();
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let body = match body {
+        Ok(Json(b)) => b,
+        Err(e) => return body_error(e),
+    };
+    let text = match body.format.as_deref() {
+        None | Some("json") => false,
+        Some("text") => true,
+        Some(other) => {
+            return error_response(&BambooError::InvalidArgument(format!(
+                "format must be \"json\" or \"text\", got `{other}`"
+            )))
+        }
+    };
+    let result = async {
+        let caller = st.auth.resolve_from(auth, ip(&peer)).await?;
+        let mut partitions = body.partitions;
+        if let Some(p) = body.partition {
+            partitions.push(p);
+        }
+        crate::context::recall(
+            st.svc.as_ref(),
+            &caller,
+            crate::context::RecallCall {
+                query: body.query,
+                vector: body.vector,
+                partitions,
+                k: body.k,
+                token_budget: body.token_budget,
+                hops: body.hops,
+                as_of: body.as_of,
+                min_seq: body.min_seq,
+            },
+        )
+        .await
+    }
+    .await;
+    st.metrics.record(
+        false,
+        start.elapsed(),
+        result.as_ref().err().map(|e| e.code()),
+    );
+    match result {
+        Ok(r) if text => (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            r.context,
+        )
+            .into_response(),
+        Ok(r) => (StatusCode::OK, Json(r)).into_response(),
+        Err(e) => error_response(&e),
+    }
+}
+
+async fn remember(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    body: std::result::Result<Json<RememberBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let start = Instant::now();
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let body = match body {
+        Ok(Json(b)) => b,
+        Err(e) => return body_error(e),
+    };
+    let idem = body.idempotency_key.or_else(|| {
+        headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    });
+    let result = async {
+        let caller = st.auth.resolve_from(auth, ip(&peer)).await?;
+        crate::remember::remember(
+            st.svc.as_ref(),
+            &caller,
+            st.embedder.as_deref(),
+            crate::remember::RememberCall {
+                text: body.text,
+                about: body.about,
+                source: body.source,
+                visibility: body.visibility,
+                confidence: body.confidence,
+                valid_from: body.valid_from,
+                supersedes: body.supersedes,
+                partition: body.partition,
+                idempotency_key: idem,
+            },
+        )
+        .await
+    }
+    .await;
+    st.metrics.record(
+        true,
+        start.elapsed(),
+        result.as_ref().err().map(|e| e.code()),
+    );
+    match result {
+        Ok(r) => (StatusCode::OK, Json(r)).into_response(),
+        Err(e) => error_response(&e),
+    }
+}
+
+/// `WWW-Authenticate` value for MCP clients that must sign in: points to
+/// the OAuth metadata when sign-in is enabled.
+pub fn www_authenticate(st: &AppState, headers: &HeaderMap) -> String {
+    match &st.oauth {
+        Some(o) => o.challenge(headers),
+        None => "Bearer realm=\"bamboo\"".to_string(),
+    }
+}
+
+async fn mcp(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let caller = match st.auth.resolve_from(auth, ip(&peer)).await {
+        Ok(c) => c,
+        Err(e @ BambooError::Unauthenticated(_)) => {
+            let mut r = error_response(&e);
+            if let Ok(v) = www_authenticate(&st, &headers).parse() {
+                r.headers_mut()
+                    .insert(axum::http::header::WWW_AUTHENTICATE, v);
+            }
+            return r;
+        }
+        Err(e) => return error_response(&e),
+    };
+    let msg: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(crate::mcp::parse_error(&e.to_string())),
+            )
+                .into_response()
+        }
+    };
+    match crate::mcp::handle(st.svc.as_ref(), st.embedder.as_deref(), &caller, msg).await {
+        Some(r) => (StatusCode::OK, Json(r)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn mcp_get() -> Response {
+    // No server-initiated stream: this server only answers requests.
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(axum::http::header::ALLOW, "POST")],
+    )
+        .into_response()
+}
+
+/// Refuse browser requests from origins that are neither loopback nor
+/// allowed (DNS-rebinding protection for a localhost server).
+async fn check_origin(
+    State(st): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let origin = req
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .map(|v| v.to_str().unwrap_or("null"));
+    // Sign-in endpoints expose no memory (the form needs a valid token), and
+    // browsers post the sign-in form from Bamboo's own, possibly unlisted, origin.
+    let path = req.uri().path();
+    let exempt = path.starts_with("/oauth/") || path.starts_with("/.well-known/");
+    if !exempt && !st.auth.origin_allowed(origin) {
+        return error_response(&BambooError::Forbidden(format!(
+            "origin `{}` is not allowed; add it to gateway.allowed_origins",
+            origin.unwrap_or_default()
+        )));
+    }
+    next.run(req).await
+}
+
 async fn health(State(st): State<AppState>) -> Response {
     Json(st.svc.health().await).into_response()
 }
@@ -168,9 +438,34 @@ async fn metrics(State(st): State<AppState>) -> Response {
 pub fn app(state: AppState) -> axum::Router {
     axum::Router::new()
         .route("/v1/cypher", post(cypher))
+        .route("/v1/recall", post(recall))
+        .route("/v1/remember", post(remember))
+        .route("/mcp", post(mcp).get(mcp_get).delete(mcp_get))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(crate::oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(crate::oauth::protected_resource_mcp),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(crate::oauth::authorization_server),
+        )
+        .route("/oauth/register", post(crate::oauth::register))
+        .route(
+            "/oauth/authorize",
+            get(crate::oauth::authorize_get).post(crate::oauth::authorize_post),
+        )
+        .route("/oauth/token", post(crate::oauth::token))
         .route("/v1/health", get(health))
         .route("/v1/metrics", get(metrics))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            check_origin,
+        ))
         .with_state(state)
 }
 
@@ -180,8 +475,11 @@ pub async fn serve_http(
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    axum::serve(listener, app(state))
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| BambooError::Unavailable(format!("HTTP server: {e}")))
+    axum::serve(
+        listener,
+        app(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .map_err(|e| BambooError::Unavailable(format!("HTTP server: {e}")))
 }

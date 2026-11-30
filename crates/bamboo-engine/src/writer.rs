@@ -19,8 +19,8 @@ use bamboo_core::config::EngineConfig;
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::keys::Key;
 use bamboo_core::model::{
-    decode_record, encode_record, now_micros, Micros, PartitionMeta, TxOutcomeRecord, TxStatus,
-    FORMAT_VERSION,
+    decode_record, encode_record, encode_seq, now_micros, Micros, PartitionMeta, TxOutcomeRecord,
+    TxStatus, FORMAT_VERSION,
 };
 use bamboo_core::IdempotencyKey;
 use bamboo_storage::cache::BuiltCache;
@@ -203,6 +203,16 @@ impl PartitionWriter {
         }
         let handle = db.write(batch).await.map_err(map_slate_err)?;
         handle.await_durable().await.map_err(map_slate_err)?;
+        // Record the starting sequence in `CAT/seq` under an explicit seqnum,
+        // so every seq this writer ever reports is visible to readers' barrier.
+        let start_seq = handle.seqnum() + 1;
+        let mut marker = WriteBatch::new();
+        marker.put(Key::CatalogSeq.encode()?, encode_seq(start_seq));
+        let handle = db
+            .write_with_options(marker, &WriteOptions { seqnum: start_seq })
+            .await
+            .map_err(map_slate_err)?;
+        handle.await_durable().await.map_err(map_slate_err)?;
         Ok(Arc::new(PartitionWriter {
             partition: partition.to_string(),
             db,
@@ -327,6 +337,8 @@ impl PartitionWriter {
         let seq = guard.last_seq + 1;
         let schema = tx.schema.clone();
         let mut batch = WriteBatch::new();
+        // Visible-commit marker for readers' `min_seq` barrier (same batch, same seq).
+        batch.put(Key::CatalogSeq.encode()?, encode_seq(seq));
         for (k, v) in tx.into_pending() {
             match v {
                 Some(v) => batch.put(&k, &v),

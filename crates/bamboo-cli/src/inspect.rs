@@ -3,8 +3,8 @@
 
 use bamboo_core::keys::{render_key, Key};
 use bamboo_core::model::{
-    decode_doc_freq, decode_record, EdgeHopHeader, EdgeRecord, FtPosting, FtsStats, PartitionMeta,
-    SchemaEntry, TxOutcomeRecord, VertexRecord,
+    decode_doc_freq, decode_record, decode_seq, EdgeHopHeader, EdgeRecord, FtPosting, FtsStats,
+    PartitionMeta, SchemaEntry, TxOutcomeRecord, VertexRecord,
 };
 
 fn json<T: serde::Serialize>(v: &T) -> String {
@@ -39,6 +39,7 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::Tx(_)) => decode_record::<TxOutcomeRecord>(value).map(|r| json(&r)),
         Ok(Key::Schema { .. }) => decode_record::<SchemaEntry>(value).map(|r| json(&r)),
         Ok(Key::CatalogMeta) => decode_record::<PartitionMeta>(value).map(|r| json(&r)),
+        Ok(Key::CatalogSeq) => decode_seq(value).map(|s| format!("seq = {s}")),
         Err(e) => Ok(format!("<undecodable key: {e}> {} bytes", value.len())),
     };
     match v {

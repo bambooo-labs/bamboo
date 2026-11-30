@@ -1,0 +1,4 @@
+#!/bin/sh
+set -e
+# Memory in /var/lib/bamboo is kept, even on purge: delete it by hand.
+#DEBHELPER#

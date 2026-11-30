@@ -9,6 +9,9 @@ use std::path::Path;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BambooConfig {
+    /// Optional: without it the connection string comes from `--storage`,
+    /// `BAMBOO_STORAGE_URL`, or the platform data folder.
+    #[serde(default = "StorageConfig::unset")]
     pub storage: StorageConfig,
     #[serde(default)]
     pub cache: CacheConfig,
@@ -16,6 +19,120 @@ pub struct BambooConfig {
     pub engine: EngineConfig,
     #[serde(default)]
     pub gateway: GatewayConfig,
+    #[serde(default)]
+    pub embedding: EmbeddingConfig,
+}
+
+/// `[embedding]`: turn text into vectors on the server, through any
+/// OpenAI-compatible `/embeddings` endpoint (OpenAI, Ollama, LM Studio,
+/// vLLM, llama.cpp). Off when `url` is empty. Vectors must have
+/// `engine.default_vec_dims` dimensions.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingConfig {
+    /// Base URL (the part before `/embeddings`), or a preset: `openai`
+    /// (`https://api.openai.com/v1`) or `ollama` (`http://127.0.0.1:11434/v1`).
+    #[serde(default)]
+    pub url: String,
+    /// Model name; presets default to `text-embedding-3-small` and `nomic-embed-text`.
+    #[serde(default)]
+    pub model: String,
+    /// Ask for `engine.default_vec_dims` dimensions (models that can shorten
+    /// their vectors, like OpenAI's `text-embedding-3-*`). On for `openai`.
+    #[serde(default)]
+    pub send_dimensions: Option<bool>,
+    /// Request timeout (default 10 s).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// API key. Only ever read from `BAMBOO_EMBEDDING_API_KEY`, never from a file.
+    #[serde(skip)]
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for EmbeddingConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddingConfig")
+            .field("url", &self.url)
+            .field("model", &self.model)
+            .field("send_dimensions", &self.send_dimensions)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// A resolved `[embedding]` section.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EmbeddingEndpoint {
+    /// Full URL of the embeddings call (`…/embeddings`).
+    pub url: String,
+    pub model: String,
+    pub send_dimensions: bool,
+    pub timeout_ms: u64,
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for EmbeddingEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddingEndpoint")
+            .field("url", &self.url)
+            .field("model", &self.model)
+            .field("send_dimensions", &self.send_dimensions)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+/// Default embedding request timeout.
+pub const DEFAULT_EMBEDDING_TIMEOUT_MS: u64 = 10_000;
+
+impl EmbeddingConfig {
+    pub fn enabled(&self) -> bool {
+        !self.url.trim().is_empty()
+    }
+
+    /// Expand presets and check the section. `Ok(None)` when off.
+    pub fn resolve(&self) -> Result<Option<EmbeddingEndpoint>> {
+        let url = self.url.trim();
+        if url.is_empty() {
+            return Ok(None);
+        }
+        let (base, model, dims) = match url.to_ascii_lowercase().as_str() {
+            "openai" => ("https://api.openai.com/v1", "text-embedding-3-small", true),
+            "ollama" => ("http://127.0.0.1:11434/v1", "nomic-embed-text", false),
+            _ => (url, "", false),
+        };
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            return Err(BambooError::Config(format!(
+                "embedding.url must be `openai`, `ollama` or an http(s):// URL, got `{url}`"
+            )));
+        }
+        let model = match self.model.trim() {
+            "" if model.is_empty() => return Err(BambooError::Config(
+                "embedding.model is required with a custom embedding.url (BAMBOO_EMBEDDING_MODEL)"
+                    .into(),
+            )),
+            "" => model.to_string(),
+            m => m.to_string(),
+        };
+        let base = base.trim_end_matches('/');
+        let url = if base.ends_with("/embeddings") {
+            base.to_string()
+        } else {
+            format!("{base}/embeddings")
+        };
+        Ok(Some(EmbeddingEndpoint {
+            url,
+            model,
+            send_dimensions: self.send_dimensions.unwrap_or(dims),
+            timeout_ms: self
+                .timeout_ms
+                .filter(|t| *t > 0)
+                .unwrap_or(DEFAULT_EMBEDDING_TIMEOUT_MS),
+            api_key: self.api_key.clone().filter(|k| !k.is_empty()),
+        }))
+    }
 }
 
 impl BambooConfig {
@@ -44,7 +161,160 @@ impl BambooConfig {
         }
     }
 
+    /// Defaults with no storage chosen yet (the starting point when no
+    /// config file is given). Unlike `Default`, storage is not `memory://`.
+    pub fn unconfigured() -> Self {
+        BambooConfig {
+            storage: StorageConfig::unset(),
+            ..BambooConfig::default()
+        }
+    }
+
+    /// Overlay `BAMBOO_*` environment variables (see [`ENV_VARS`]).
+    /// `get` is the environment lookup, so this stays free of I/O.
+    /// Returns the names of the variables that were applied.
+    pub fn apply_env(&mut self, get: &dyn Fn(&str) -> Option<String>) -> Result<Vec<&'static str>> {
+        let mut applied = Vec::new();
+        let mut take = |name: &'static str| -> Option<String> {
+            let v = get(name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            if v.is_some() {
+                applied.push(name);
+            }
+            v
+        };
+        if let Some(v) = take("BAMBOO_STORAGE_URL") {
+            self.storage.url = v;
+        }
+        if let Some(v) = take("BAMBOO_HTTP_LISTEN") {
+            self.gateway.http_listen = v;
+        }
+        if let Some(v) = take("BAMBOO_GRPC_LISTEN") {
+            self.gateway.grpc_listen = v;
+        }
+        if let Some(v) = take("BAMBOO_ENGINE_TOKEN") {
+            self.gateway.engine_token = v;
+        }
+        if let Some(v) = take("BAMBOO_ADVERTISE_ENDPOINT") {
+            self.gateway.advertise_endpoint = v;
+        }
+        if let Some(v) = take("BAMBOO_PARTITIONS") {
+            self.engine.partitions = v
+                .split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+        }
+        if let Some(v) = take("BAMBOO_TLS_CERT") {
+            self.gateway.tls_cert = v;
+        }
+        if let Some(v) = take("BAMBOO_TLS_KEY") {
+            self.gateway.tls_key = v;
+        }
+        if let Some(v) = take("BAMBOO_PUBLIC_URL") {
+            self.gateway.public_url = v;
+        }
+        if let Some(v) = take("BAMBOO_EMBEDDING_URL") {
+            self.embedding.url = v;
+        }
+        if let Some(v) = take("BAMBOO_EMBEDDING_MODEL") {
+            self.embedding.model = v;
+        }
+        if let Some(v) = take("BAMBOO_EMBEDDING_API_KEY") {
+            self.embedding.api_key = Some(v);
+        }
+        if let Some(v) = take("BAMBOO_VECTOR_DIMS") {
+            self.engine.default_vec_dims = v.parse().map_err(|_| {
+                BambooError::Config(format!(
+                    "BAMBOO_VECTOR_DIMS must be a whole number, got `{v}`"
+                ))
+            })?;
+        }
+        if let Some(v) = take("BAMBOO_REQUIRE_TOKEN") {
+            self.gateway.allow_anonymous = !parse_bool("BAMBOO_REQUIRE_TOKEN", &v)?;
+        }
+        let cache_gb = take("BAMBOO_CACHE_GB");
+        if let Some(dir) = take("BAMBOO_CACHE_DIR") {
+            self.cache.foyer.nvme_path = Some(dir);
+            if self.cache.foyer.nvme_capacity_bytes() == 0 && cache_gb.is_none() {
+                self.cache.foyer.nvme_capacity_gb = DEFAULT_CACHE_GB;
+            }
+        }
+        if let Some(gb) = cache_gb {
+            self.cache.foyer.nvme_capacity_gb = gb.parse().map_err(|_| {
+                BambooError::Config(format!(
+                    "BAMBOO_CACHE_GB must be a whole number, got `{gb}`"
+                ))
+            })?;
+            self.cache.foyer.nvme_capacity_mb = 0;
+        }
+        Ok(applied)
+    }
+
+    /// Fill in local storage under `data_dir` when no connection string was
+    /// given anywhere. Returns `true` if it did.
+    pub fn default_storage_to(&mut self, data_dir: &Path) -> bool {
+        if !self.storage.url.trim().is_empty() {
+            return false;
+        }
+        self.storage.url = format!("file://{}", data_dir.join("data").display());
+        true
+    }
+
+    /// Refuse configurations that would expose memory to the network
+    /// without authentication.
+    ///
+    /// * `serve` / `gateway`: anonymous access is only allowed when both the
+    ///   HTTP and gRPC listeners are on loopback, unless
+    ///   `gateway.allow_anonymous_remote` is set.
+    /// * `writer` / `reader` on a non-loopback `listen` address must have an
+    ///   engine token, since they trust the principal a gateway asserts.
+    pub fn check_exposure(&self, role: Exposure<'_>) -> Result<()> {
+        match role {
+            Exposure::Gateway => {
+                let g = &self.gateway;
+                if !g.allow_anonymous || g.allow_anonymous_remote {
+                    return Ok(());
+                }
+                for (what, addr) in [("HTTP", &g.http_listen), ("gRPC", &g.grpc_listen)] {
+                    if !is_loopback(addr) {
+                        return Err(BambooError::Config(format!(
+                            "refusing to start: anonymous access is on and the {what} listener `{addr}` is reachable from other machines. \
+                             Add [[gateway.tokens]] and set gateway.allow_anonymous = false, bind to 127.0.0.1, \
+                             or set gateway.allow_anonymous_remote = true if this is intended"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Exposure::EngineRole { listen } => {
+                if self.gateway.engine_token.is_empty() && !is_loopback(listen) {
+                    return Err(BambooError::Config(format!(
+                        "refusing to start: `{listen}` is reachable from other machines but no engine token is set. \
+                         Set BAMBOO_ENGINE_TOKEN (or gateway.engine_token) to the secret your gateways use"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        self.embedding.resolve()?;
+        let g = &self.gateway;
+        if g.tls_cert.trim().is_empty() != g.tls_key.trim().is_empty() {
+            return Err(BambooError::Config(
+                "HTTPS needs both gateway.tls_cert and gateway.tls_key (BAMBOO_TLS_CERT, BAMBOO_TLS_KEY)"
+                    .into(),
+            ));
+        }
+        let p = g.public_url.trim();
+        if !p.is_empty() && !(p.starts_with("https://") || p.starts_with("http://")) {
+            return Err(BambooError::Config(format!(
+                "gateway.public_url must start with https:// or http://, got `{p}`"
+            )));
+        }
         if self.engine.partitions.is_empty() {
             return Err(BambooError::Config(
                 "engine.partitions must not be empty".into(),
@@ -110,11 +380,134 @@ impl BambooConfig {
     }
 }
 
+/// Disk cache size used when only `BAMBOO_CACHE_DIR` is given.
+pub const DEFAULT_CACHE_GB: u64 = 10;
+
+/// Environment variables understood by [`BambooConfig::apply_env`].
+pub const ENV_VARS: [(&str, &str); 17] = [
+    ("BAMBOO_CONFIG", "path of the TOML config file (optional)"),
+    (
+        "BAMBOO_STORAGE_URL",
+        "storage connection string (file://, s3://, r2://)",
+    ),
+    (
+        "BAMBOO_HTTP_LISTEN",
+        "HTTP listen address, e.g. 127.0.0.1:8080",
+    ),
+    (
+        "BAMBOO_GRPC_LISTEN",
+        "gRPC listen address, e.g. 127.0.0.1:9090",
+    ),
+    (
+        "BAMBOO_ENGINE_TOKEN",
+        "shared secret between gateways and writer/reader roles",
+    ),
+    (
+        "BAMBOO_ADVERTISE_ENDPOINT",
+        "gRPC endpoint a writer advertises in its lease",
+    ),
+    ("BAMBOO_PARTITIONS", "comma-separated partition names"),
+    (
+        "BAMBOO_CACHE_DIR",
+        "local disk cache folder (enables a 10 GB cache)",
+    ),
+    ("BAMBOO_CACHE_GB", "disk cache size in GB"),
+    ("BAMBOO_TLS_CERT", "PEM certificate chain: serve HTTPS"),
+    ("BAMBOO_TLS_KEY", "PEM private key for HTTPS"),
+    (
+        "BAMBOO_PUBLIC_URL",
+        "public base URL, e.g. https://memory.example.com",
+    ),
+    (
+        "BAMBOO_EMBEDDING_URL",
+        "embeddings endpoint: openai, ollama, or an OpenAI-compatible base URL",
+    ),
+    ("BAMBOO_EMBEDDING_MODEL", "embedding model name"),
+    (
+        "BAMBOO_EMBEDDING_API_KEY",
+        "API key for the embeddings endpoint (never stored in files)",
+    ),
+    (
+        "BAMBOO_VECTOR_DIMS",
+        "vector dimensions (engine.default_vec_dims, default 768)",
+    ),
+    (
+        "BAMBOO_REQUIRE_TOKEN",
+        "true turns anonymous access off: every request needs a bearer token",
+    ),
+];
+
+/// Parse a boolean environment value (`true/false`, `1/0`, `yes/no`, `on/off`).
+fn parse_bool(name: &str, v: &str) -> Result<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(BambooError::Config(format!(
+            "{name} must be true or false, got `{v}`"
+        ))),
+    }
+}
+
+/// Which listener an exposure check is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exposure<'a> {
+    /// `serve` or `gateway`: user-facing HTTP and gRPC.
+    Gateway,
+    /// `writer` or `reader`: internal gRPC on `listen`.
+    EngineRole { listen: &'a str },
+}
+
+/// Is a `host:port` listen address only reachable from this machine?
+pub fn is_loopback(addr: &str) -> bool {
+    let host = match addr.rsplit_once(':') {
+        Some((h, _)) => h,
+        None => addr,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// The platform's per-user data folder for Bamboo:
+///
+/// * `BAMBOO_DATA_DIR` if set;
+/// * macOS: `~/Library/Application Support/bamboo`;
+/// * Linux and others: `$XDG_DATA_HOME/bamboo`, else `~/.local/share/bamboo`.
+///
+/// `get` is the environment lookup; `None` when `HOME` is unknown.
+pub fn default_data_dir(
+    get: &dyn Fn(&str) -> Option<String>,
+    macos: bool,
+) -> Option<std::path::PathBuf> {
+    let nonempty = |k: &str| get(k).filter(|v| !v.trim().is_empty());
+    if let Some(d) = nonempty("BAMBOO_DATA_DIR") {
+        return Some(d.into());
+    }
+    if !macos {
+        if let Some(x) = nonempty("XDG_DATA_HOME") {
+            return Some(std::path::Path::new(&x).join("bamboo"));
+        }
+    }
+    let home = std::path::PathBuf::from(nonempty("HOME")?);
+    Some(if macos {
+        home.join("Library/Application Support/bamboo")
+    } else {
+        home.join(".local/share/bamboo")
+    })
+}
+
 /// `[storage]`
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
-    /// `file:///abs/path`, `s3://bucket/prefix` or `memory://`.
+    /// Connection string: `file:///abs/path`, `s3://bucket/prefix`,
+    /// `r2://ACCOUNT_ID/bucket/prefix` or `memory://` (see
+    /// [`crate::storage_url`]). Empty means "not configured yet".
+    #[serde(default)]
     pub url: String,
     /// Custom S3 endpoint (Cloudflare R2, SeaweedFS, RustFS). Empty for AWS.
     #[serde(default)]
@@ -137,6 +530,16 @@ fn default_region() -> String {
 
 fn default_conditional_put() -> String {
     "etag".into()
+}
+
+impl StorageConfig {
+    /// `[storage]` with no connection string yet.
+    pub fn unset() -> Self {
+        StorageConfig {
+            url: String::new(),
+            ..StorageConfig::default()
+        }
+    }
 }
 
 impl Default for StorageConfig {
@@ -364,6 +767,11 @@ pub struct GatewayConfig {
     /// Anonymous callers are administrators (single-user local dev only).
     #[serde(default = "default_true")]
     pub anonymous_admin: bool,
+    /// Allow anonymous access on non-loopback addresses. Off by default:
+    /// `serve`/`gateway` refuse to start otherwise (see
+    /// [`BambooConfig::check_exposure`]).
+    #[serde(default)]
+    pub allow_anonymous_remote: bool,
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
     /// gRPC endpoints of stateless readers (disaggregated mode).
@@ -375,6 +783,28 @@ pub struct GatewayConfig {
     /// Shared secret the gateway presents to engine roles.
     #[serde(default)]
     pub engine_token: String,
+    /// Public base URL (e.g. `https://memory.example.com`), used in OAuth
+    /// metadata and allowed as a browser `Origin`.
+    #[serde(default)]
+    pub public_url: String,
+    /// Extra browser origins allowed to call the API (`https://app.example.com`).
+    /// Requests with any other non-loopback `Origin` are refused, which stops
+    /// DNS-rebinding attacks on a localhost server.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+    /// PEM certificate chain for HTTPS on `http_listen` (with `tls_key`).
+    #[serde(default)]
+    pub tls_cert: String,
+    /// PEM private key for HTTPS.
+    #[serde(default)]
+    pub tls_key: String,
+}
+
+impl GatewayConfig {
+    /// Is HTTPS configured?
+    pub fn tls(&self) -> bool {
+        !self.tls_cert.trim().is_empty()
+    }
 }
 
 fn default_http() -> String {
@@ -395,10 +825,15 @@ impl Default for GatewayConfig {
             allow_anonymous: true,
             anonymous_principal: default_anon(),
             anonymous_admin: true,
+            allow_anonymous_remote: false,
             tokens: Vec::new(),
             reader_endpoints: Vec::new(),
             advertise_endpoint: String::new(),
             engine_token: String::new(),
+            public_url: String::new(),
+            allowed_origins: Vec::new(),
+            tls_cert: String::new(),
+            tls_key: String::new(),
         }
     }
 }
@@ -464,7 +899,10 @@ grpc_listen       = "127.0.0.1:9090"
     fn shipped_profiles_parse_and_validate() {
         let local =
             BambooConfig::from_toml_str(include_str!("../../../config/local-dev.toml")).unwrap();
-        assert_eq!(local.storage.url, "file:///tmp/bamboo-local-dev");
+        assert_eq!(
+            local.storage.url, "",
+            "local profile uses the platform data folder"
+        );
         assert_eq!(local.cache.foyer.nvme_capacity_bytes(), 0);
         assert!(local.gateway.allow_anonymous);
         assert!(!local.engine.require_params);
@@ -524,15 +962,220 @@ grpc_listen       = "127.0.0.1:9090"
     }
 
     #[test]
-    fn storage_section_is_required() {
-        assert!(matches!(
-            BambooConfig::from_toml_str(""),
-            Err(BambooError::Config(_))
-        ));
-        assert!(matches!(
-            BambooConfig::from_toml_str("[storage]\n"),
-            Err(BambooError::Config(_))
-        ));
+    fn storage_section_is_optional() {
+        for doc in ["", "[storage]\n"] {
+            let c = BambooConfig::from_toml_str(doc).unwrap();
+            assert_eq!(c.storage.url, "");
+            assert!(
+                c.storage.resolve().is_err(),
+                "unset storage must not resolve"
+            );
+        }
+        assert_eq!(BambooConfig::unconfigured().storage.url, "");
+        // `Default` keeps the in-memory store used by tests.
+        assert_eq!(BambooConfig::default().storage.url, "memory://");
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k: &str| m.get(k).cloned()
+    }
+
+    #[test]
+    fn environment_overlays_the_file() {
+        let mut c = parse("[gateway]\nhttp_listen = '127.0.0.1:1'\n").unwrap();
+        let applied = c
+            .apply_env(&env(&[
+                ("BAMBOO_STORAGE_URL", "r2://acct/bucket"),
+                ("BAMBOO_HTTP_LISTEN", "0.0.0.0:8080"),
+                ("BAMBOO_ENGINE_TOKEN", "s3cret"),
+                ("BAMBOO_PARTITIONS", " p1, p2 ,"),
+                ("BAMBOO_CACHE_DIR", "/var/cache/bamboo"),
+                ("BAMBOO_GRPC_LISTEN", "   "),
+                ("UNRELATED", "x"),
+            ]))
+            .unwrap();
+        assert_eq!(c.storage.url, "r2://acct/bucket");
+        assert_eq!(c.gateway.http_listen, "0.0.0.0:8080");
+        assert_eq!(
+            c.gateway.grpc_listen, "127.0.0.1:9090",
+            "blank values are ignored"
+        );
+        assert_eq!(c.gateway.engine_token, "s3cret");
+        assert_eq!(c.engine.partitions, vec!["p1", "p2"]);
+        assert_eq!(
+            c.cache.foyer.nvme_path.as_deref(),
+            Some("/var/cache/bamboo")
+        );
+        assert_eq!(c.cache.foyer.nvme_capacity_gb, DEFAULT_CACHE_GB);
+        assert_eq!(applied.len(), 5);
+        assert!(!applied.contains(&"BAMBOO_GRPC_LISTEN"));
+        c.validate().unwrap();
+
+        let mut c = BambooConfig::unconfigured();
+        c.apply_env(&env(&[
+            ("BAMBOO_CACHE_DIR", "/c"),
+            ("BAMBOO_CACHE_GB", "3"),
+        ]))
+        .unwrap();
+        assert_eq!(c.cache.foyer.nvme_capacity_bytes(), 3 << 30);
+        assert!(BambooConfig::unconfigured()
+            .apply_env(&env(&[("BAMBOO_CACHE_GB", "lots")]))
+            .is_err());
+
+        let mut c = BambooConfig::unconfigured();
+        assert!(c.gateway.allow_anonymous);
+        c.apply_env(&env(&[("BAMBOO_REQUIRE_TOKEN", "Yes")]))
+            .unwrap();
+        assert!(!c.gateway.allow_anonymous);
+        c.apply_env(&env(&[("BAMBOO_REQUIRE_TOKEN", "0")])).unwrap();
+        assert!(c.gateway.allow_anonymous);
+        assert!(c
+            .apply_env(&env(&[("BAMBOO_REQUIRE_TOKEN", "maybe")]))
+            .is_err());
+    }
+
+    #[test]
+    fn embedding_presets_and_environment() {
+        let mut c = BambooConfig::unconfigured();
+        assert!(c.embedding.resolve().unwrap().is_none());
+        let applied = c
+            .apply_env(&env(&[
+                ("BAMBOO_EMBEDDING_URL", "openai"),
+                ("BAMBOO_EMBEDDING_API_KEY", "sk-test"),
+                ("BAMBOO_VECTOR_DIMS", "512"),
+            ]))
+            .unwrap();
+        assert_eq!(applied.len(), 3);
+        let e = c.embedding.resolve().unwrap().unwrap();
+        assert_eq!(e.url, "https://api.openai.com/v1/embeddings");
+        assert_eq!(e.model, "text-embedding-3-small");
+        assert!(e.send_dimensions);
+        assert_eq!(e.timeout_ms, DEFAULT_EMBEDDING_TIMEOUT_MS);
+        assert_eq!(e.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(c.engine.default_vec_dims, 512);
+        assert!(
+            !format!("{c:?}{e:?}").contains("sk-test"),
+            "key is redacted"
+        );
+
+        let mut o = parse("[embedding]\nurl = 'Ollama'\nmodel = 'mxbai-embed-large'\n").unwrap();
+        let e = o.embedding.resolve().unwrap().unwrap();
+        assert_eq!(
+            (e.url.as_str(), e.model.as_str(), e.send_dimensions),
+            (
+                "http://127.0.0.1:11434/v1/embeddings",
+                "mxbai-embed-large",
+                false
+            )
+        );
+        o.embedding.url = "http://gpu:8000/v1/embeddings/".into();
+        o.embedding.timeout_ms = Some(500);
+        let e = o.embedding.resolve().unwrap().unwrap();
+        assert_eq!(
+            (e.url.as_str(), e.timeout_ms),
+            ("http://gpu:8000/v1/embeddings", 500)
+        );
+
+        assert!(config_err("[embedding]\nurl = 'http://x/v1'\n").contains("embedding.model"));
+        assert!(config_err("[embedding]\nurl = 'ftp://x'\nmodel = 'm'\n").contains("http(s)"));
+        assert!(config_err("[embedding]\napi_key = 'sk'\n").contains("unknown field"));
+        assert!(BambooConfig::unconfigured()
+            .apply_env(&env(&[("BAMBOO_VECTOR_DIMS", "big")]))
+            .is_err());
+    }
+
+    #[test]
+    fn default_storage_goes_to_the_data_folder() {
+        let mut c = BambooConfig::unconfigured();
+        assert!(c.default_storage_to(Path::new("/home/me/.local/share/bamboo")));
+        assert_eq!(c.storage.url, "file:///home/me/.local/share/bamboo/data");
+        assert!(
+            !c.default_storage_to(Path::new("/elsewhere")),
+            "never overrides"
+        );
+    }
+
+    #[test]
+    fn platform_data_folders() {
+        let home = env(&[("HOME", "/Users/me")]);
+        assert_eq!(
+            default_data_dir(&home, true).unwrap(),
+            Path::new("/Users/me/Library/Application Support/bamboo")
+        );
+        assert_eq!(
+            default_data_dir(&env(&[("HOME", "/home/me")]), false).unwrap(),
+            Path::new("/home/me/.local/share/bamboo")
+        );
+        assert_eq!(
+            default_data_dir(
+                &env(&[("HOME", "/home/me"), ("XDG_DATA_HOME", "/data")]),
+                false
+            )
+            .unwrap(),
+            Path::new("/data/bamboo")
+        );
+        assert_eq!(
+            default_data_dir(
+                &env(&[("HOME", "/h"), ("BAMBOO_DATA_DIR", "/srv/bamboo")]),
+                true
+            )
+            .unwrap(),
+            Path::new("/srv/bamboo")
+        );
+        assert!(default_data_dir(&env(&[]), false).is_none());
+    }
+
+    #[test]
+    fn loopback_detection() {
+        for a in ["127.0.0.1:8080", "localhost:1", "[::1]:9090", "127.1.2.3:0"] {
+            assert!(is_loopback(a), "{a}");
+        }
+        for a in [
+            "0.0.0.0:8080",
+            "[::]:1",
+            "10.0.0.5:80",
+            "example.com:443",
+            "bad",
+        ] {
+            assert!(!is_loopback(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn exposure_rules() {
+        let mut c = BambooConfig::in_memory();
+        c.check_exposure(Exposure::Gateway).unwrap();
+        c.gateway.http_listen = "0.0.0.0:8080".into();
+        let e = c.check_exposure(Exposure::Gateway).unwrap_err().to_string();
+        assert!(e.contains("anonymous") && e.contains("0.0.0.0:8080"), "{e}");
+        c.gateway.allow_anonymous_remote = true;
+        c.check_exposure(Exposure::Gateway).unwrap();
+        c.gateway.allow_anonymous_remote = false;
+        c.gateway.allow_anonymous = false;
+        c.check_exposure(Exposure::Gateway).unwrap();
+
+        let c = BambooConfig::in_memory();
+        c.check_exposure(Exposure::EngineRole {
+            listen: "127.0.0.1:9092",
+        })
+        .unwrap();
+        let e = c
+            .check_exposure(Exposure::EngineRole {
+                listen: "0.0.0.0:9092",
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("BAMBOO_ENGINE_TOKEN"), "{e}");
+        let mut c = c;
+        c.gateway.engine_token = "t".into();
+        c.check_exposure(Exposure::EngineRole {
+            listen: "0.0.0.0:9092",
+        })
+        .unwrap();
     }
 
     #[test]

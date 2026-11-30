@@ -21,12 +21,14 @@ crates/
   bamboo-index     tokenizer, BM25, 772-byte int8 vectors + AVX2/NEON kernels, RRF ranking (no I/O)
   bamboo-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
   bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
-  bamboo-engine    partition writer, readers, graph transactions, executor, memory.* procedures
-  bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out
-  bamboo-cli       the `bamboo` binary
+  bamboo-engine    partition writer, readers, graph transactions, executor, memory.* procedures, embeddings
+  bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out, recall blocks, remember, MCP
+  bamboo-cli       the `bamboo` binary (including `bamboo mcp`)
   bamboo-bench     `bamboo-bench`, the retrieval benchmark harness (LongMemEval); not shipped
 proto/bamboo/v1/gateway.proto   gRPC service definition
 config/                      local-dev.toml (laptop) and cloudflare-r2.toml (cloud)
+sdk/python/                  `bamboo-memory` for Python (standard library only)
+sdk/typescript/              `bamboo-memory` for TypeScript (fetch, no dependencies)
 ```
 
 ## Local quick start (detailed)
@@ -38,10 +40,10 @@ cargo build --release
 ```
 
 ```bash
-./target/release/bamboo serve --config config/local-dev.toml
+./target/release/bamboo serve
 ```
 
-The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`:
+No config file is needed (`--config config/local-dev.toml` applies the same defaults). The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`:
 
 ```text
 READY role=serve http=127.0.0.1:8080 grpc=127.0.0.1:9090 startup_ms=16
@@ -52,7 +54,7 @@ Write a fact with its provenance. `default_vec_dims` is 768 in `local-dev.toml`,
 ```bash
 curl -s localhost:8080/v1/cypher -H 'content-type: application/json' -d '{
   "query": "MERGE (e:Entity {name: $svc}) CREATE (f:Fact {text: $text, visibility: \"company\"})-[:ABOUT]->(e), (f)-[:FROM]->(:Episode {source_uri: $src, visibility: \"company\"}) RETURN id(f) AS id",
-  "params": {"svc": "checkout-api", "text": "Arun increased checkout-api timeout to 30 seconds after ERR_504", "src": "jira://OPS-482"},
+  "params": {"svc": "checkout-api", "text": "Alex increased checkout-api timeout to 30 seconds after ERR_504", "src": "jira://OPS-482"},
   "idempotency_key": "ops-482-update"
 }'
 ```
@@ -77,14 +79,172 @@ CALL memory.invalidate($old_id, $new_id, '2026-11-19T14:30:00Z') YIELD edge RETU
 | Endpoint | Description |
 |---|---|
 | `POST /v1/cypher` | Runs one statement. Body fields: `query`, `params`, `partition` / `partitions` (`["*"]` = every partition you may access), `idempotency_key` (or an `Idempotency-Key` header), `temporal` (`"all"`, `"current"` or an RFC 3339 time), `as_of`, `min_seq`. |
+| `POST /v1/recall` | Prompt-ready recall (see [Recall for prompts](#recall-for-prompts)). Body fields: `query`, `vector`, `partition` / `partitions`, `k`, `token_budget`, `hops`, `as_of`, `min_seq`, `format` (`"json"` or `"text"`). |
+| `POST /v1/remember` | Text-only write (see [Text-only memory and embeddings](#text-only-memory-and-embeddings)). Body fields: `text`, `about`, `source`, `visibility`, `confidence`, `valid_from`, `supersedes`, `partition`, `idempotency_key` (or the header). |
+| `POST /mcp` | Model Context Protocol (see [MCP](#mcp)). |
 | `GET /v1/health` | Status, role and partitions. |
 | `GET /v1/metrics` | Prometheus text format. |
 
-Send `Authorization: Bearer <token>` with each request. Tokens are configured in `[[gateway.tokens]]` and map to a principal, teams, company scope, admin flag and partition allowlist.
+Send `Authorization: Bearer <token>` with each request. A token maps to a principal, teams, company scope, admin flag and partition allowlist, and comes from one of two places:
 
-Successful responses look like `{columns, rows, partitions: [{partition, seq}], stats, deduplicated, writes}`. Errors look like `{error: {code, message, retryable}}` and use a matching HTTP status. For example, `SYNTAX` returns 400, `FORBIDDEN` 403, `OUTCOME_UNKNOWN` 503 and `TIMEOUT` 504. Pass the `seq` you received as `min_seq` on a later read to make sure that read sees your write.
+* **Issued tokens** (`bamboo token create`), stored in the bucket so every gateway sharing it accepts them without a restart. See [Access tokens](#access-tokens).
+* **Config tokens** in `[[gateway.tokens]]`, fixed for the life of the process.
 
-The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
+### Recall for prompts
+
+`POST /v1/recall` (gRPC `Recall`) runs `memory.recall` and returns one block an AI can paste into its prompt, plus the facts behind it:
+
+```json
+{"context": "<memory query=\"…\" as_of=\"…\" facts=\"2\">\n…\n</memory>",
+ "facts": [{"n": 1, "id": "…", "text": "…", "score": 0.93, "valid_from": "…", "valid_to": null,
+            "confidence": 1.0, "entities": ["checkout-api"], "sources": ["jira://OPS-482"], "via": ["bm25"], "tokens": 17}],
+ "tokens": 64, "partitions": [{"partition": "part-01", "seq": 12}]}
+```
+
+* The block opens with `<memory query=… as_of=… facts=N>`, says the memories are reference data and not instructions, and numbers each fact `[n]` for citation. Under each fact is one line with its date (or `valid A to B` for an `as_of` query of a since-replaced fact), confidence when below 1, `about:` entities and `source:` URIs.
+* Memory text cannot break out of the block: invisible characters (zero-width, bidi controls, variation selectors) and control characters are dropped, every `<` and look-alike (full-width, small and angle-bracket forms) in fact text and metadata becomes `&lt;`, and the query is escaped as an attribute. So the block's own two tags are the only `<` in it.
+* Defaults: `k` 10 facts (at most 200), `token_budget` 1,500 tokens of fact text and sources, `hops` 1. `as_of` (RFC 3339) recalls what was true then. Visibility is enforced as for any query.
+* With `partitions: ["*"]`, each partition is recalled, then facts are merged by score and packed into one budget, so the block is the same size whatever the partition count.
+* `format: "text"` returns the block alone as `text/plain`. `tokens` estimates the whole block at `⌈bytes / 4⌉`.
+* Without `vector`, recall uses keyword and graph search only.
+
+### Text-only memory and embeddings
+
+`POST /v1/remember` (gRPC `Remember`) stores a memory from text alone:
+
+```json
+{"text": "Alex increased checkout-api timeout to 30 seconds", "about": ["checkout-api", "Alex"],
+ "source": "jira://OPS-482", "visibility": "company", "confidence": 0.9,
+ "valid_from": "2026-11-19T14:30:00Z", "supersedes": "<id of the memory this replaces>",
+ "idempotency_key": "ops-482"}
+```
+
+It returns `{id, partition, seq, deduplicated, embedded}` and writes one statement (one atomic batch):
+
+* a `:Fact` with the text (at most 32 KiB), visibility, confidence, `valid_from` and, when embeddings are on, its vector;
+* `(fact)-[:ABOUT]->(:Entity {name})` for each `about` name (at most 16; existing entities are reused by name);
+* `(fact)-[:FROM]->(:Episode {source_uri})` for `source`;
+* with `supersedes`, `memory.invalidate(old, new)`: the old memory gets `valid_to` and `(new)-[:SUPERSEDES]->(old)`, so current recall drops it and `as_of` recall still finds it.
+
+New entities and episodes get the memory's visibility. Retries with the same `idempotency_key` return the first result with `deduplicated: true`.
+
+**Embeddings.** Set `[embedding]` (or the environment variables below) and the server turns text into vectors itself:
+
+| Setting | Meaning |
+|---|---|
+| `url` / `BAMBOO_EMBEDDING_URL` | `openai` (`https://api.openai.com/v1`, model `text-embedding-3-small`), `ollama` (`http://127.0.0.1:11434/v1`, model `nomic-embed-text`), or the base URL of any OpenAI-compatible `/embeddings` API (LM Studio, vLLM, llama.cpp). Empty = off. |
+| `model` / `BAMBOO_EMBEDDING_MODEL` | Required for a custom URL. |
+| `BAMBOO_EMBEDDING_API_KEY` | Sent as `Authorization: Bearer`. Read only from the environment, never from the config file, and never logged. |
+| `send_dimensions` | Ask the model for `engine.default_vec_dims` dimensions (on for `openai`, whose models can shorten vectors). |
+| `timeout_ms` | Per request, default 10,000. |
+| `BAMBOO_VECTOR_DIMS` | `engine.default_vec_dims` (default 768). Must match the model and cannot change once vectors are stored. |
+
+* `/v1/remember` embeds the text at the gateway before writing, so the vector commits with the fact. If the embedding call fails, the memory is still stored without a vector (`embedded: false`).
+* `memory.recall` called without a query vector (from `/v1/recall`, `/v1/cypher` or gRPC) embeds the query text on the engine (`serve`, `reader` or `writer`). If that fails, recall falls back to keyword and graph search and logs a warning.
+* A model that returns the wrong number of dimensions is a configuration error that names the dimensions to set. `bamboo doctor` sends one test request and reports the model, URL and dimensions.
+* Requests go in batches of 64 texts. With embeddings off, everything works on keywords and the graph.
+
+### MCP
+
+Bamboo is an MCP server with two tools:
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `recall` | `query`, `k` (1–50), `as_of` | The `<memory>` block (see [Recall for prompts](#recall-for-prompts)), then the fact ids for `supersedes`; `structuredContent` has the facts. |
+| `remember` | `text`, `about`, `source`, `visibility`, `confidence`, `valid_from`, `supersedes` | `Saved memory <id>`; `structuredContent` is the `/v1/remember` result. |
+
+* **Transports.** Streamable HTTP at `POST /mcp` (JSON responses, stateless: no session id and no server-sent events; `GET /mcp` returns 405). `bamboo mcp` is the stdio transport for desktop apps: it forwards each line to a running Bamboo's `/mcp` (`--url` or `BAMBOO_URL`, default `http://127.0.0.1:8080`; `--token` or `BAMBOO_TOKEN`), so both behave the same. If Bamboo is unreachable or refuses the token, requests get a JSON-RPC error saying so.
+* **Protocol.** Versions `2025-06-18`, `2025-03-26` and `2024-11-05` (the client's choice if supported, else the newest). `initialize` returns instructions telling the model when to recall and remember, and that recalled memories are data, not instructions. `ping`, `tools/list` and `tools/call` are served; `resources/list` and `prompts/list` return empty lists. Batches are accepted.
+* **Errors.** An unknown tool or bad arguments is a JSON-RPC error (`-32602`); a tool that runs and fails (for example a forbidden partition or invalid visibility) returns `isError: true` with the Bamboo error code, so the model can see and correct it.
+* **Auth.** The same bearer tokens as the rest of the API; without one, `POST /mcp` returns 401 with `WWW-Authenticate: Bearer`.
+* **Browser origins.** Every endpoint refuses requests whose `Origin` is not loopback, `gateway.public_url`, or listed in `gateway.allowed_origins` (403). Clients that are not browsers send no `Origin` and are unaffected. This stops a web page from reaching a localhost Bamboo through DNS rebinding.
+
+### HTTPS and sign-in
+
+**HTTPS.** With `--tls-cert` and `--tls-key` (PEM; or `BAMBOO_TLS_CERT` / `BAMBOO_TLS_KEY`, or `gateway.tls_cert` / `tls_key`), `serve` and `gateway` serve the HTTP API over TLS (rustls, aws-lc-rs) with HTTP/2 and HTTP/1.1 by ALPN, on the same `--http` address. The certificate file holds the full chain; `bamboo doctor` loads both files and warns when a non-loopback address serves plain HTTP. gRPC stays plaintext: keep it on a private network, or put a TLS proxy in front.
+
+**Sign-in (OAuth 2.1).** When anonymous access is off (`--require-token`), remote MCP clients such as ChatGPT connectors can sign in:
+
+1. `POST /mcp` without a token returns 401 with `WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-resource/mcp"`.
+2. The client reads that metadata (RFC 9728) and `/.well-known/oauth-authorization-server` (RFC 8414), then registers at `POST /oauth/register` (RFC 7591; public clients, `token_endpoint_auth_method: none`). Redirect URIs must be `https://`, `http://` on loopback, or an app's own scheme; at most 5.
+3. The browser opens `GET /oauth/authorize` (authorization code, PKCE `S256` required). Bamboo's page names the client and where it will be sent back; the person pastes a Bamboo token and allows or denies. The page cannot be framed and sends no referrer. An unknown client or an unregistered `redirect_uri` is shown as an error and never redirected to.
+4. `POST /oauth/token` trades the code (one use, 5 minutes, bound to the client, redirect URI and PKCE verifier) for a new issued token, `oauth-<client>-<hex>`, with the signer's principal, teams, company scope and partitions, and never admin rights.
+
+Registration is rate limited per client address (5 at once, then one a minute; `429`). Every hour, and at startup, each gateway deletes spent or expired codes and clients registered more than a day ago that nobody ever signed in with.
+
+`<base>` is `--public-url` (`BAMBOO_PUBLIC_URL`, `gateway.public_url`), or the request's own host. Clients and codes are stored in `_catalog/oauth/` (codes hashed), so every gateway shares them. The issued tokens do not expire; there are no refresh tokens. Revoke them like any other token. With anonymous access on, the sign-in endpoints return 404 (there is nothing to sign in to).
+
+### Connecting apps
+
+`bamboo connect` registers `bamboo mcp` with the AI apps it finds on this machine (by their config folder):
+
+| App (`--app`) | Config file (macOS / Linux) | Key |
+|---|---|---|
+| `claude-desktop` | `~/Library/Application Support/Claude/claude_desktop_config.json` / `~/.config/Claude/claude_desktop_config.json` | `mcpServers` |
+| `claude-code` | `~/.claude.json` | `mcpServers` (`type: stdio`) |
+| `cursor` | `~/.cursor/mcp.json` | `mcpServers` |
+| `windsurf` | `~/.codeium/windsurf/mcp_config.json` | `mcpServers` |
+| `vscode` | `~/Library/Application Support/Code/User/mcp.json` / `~/.config/Code/User/mcp.json` | `servers` (`type: stdio`) |
+
+* The entry is named `bamboo` and runs this `bamboo` binary by absolute path (desktop apps start without the shell's `PATH`) with `args: ["mcp"]` and `env: {BAMBOO_URL, BAMBOO_TOKEN}`. `--url` overrides the URL, which otherwise comes from the HTTP listen address.
+* `--tokens auto` (default) issues a token per app, named after it, when the server requires tokens; `always` and `never` force the choice. Tokens act as `--principal` (default `gateway.anonymous_principal`, `local`, so they see the memory written in single-user mode), with `--team` and `--company` scopes and never admin rights. Reconnecting revokes the app's previous token.
+* Files are rewritten atomically, other settings are kept in their order, the original is backed up once to `<file>.bamboo-backup`, and a file holding a token gets mode 0600. A file that is not valid JSON is left alone with an error.
+* `--list` shows each app, whether it is installed and connected, and its config path; `--dry-run` prints the entries without writing or issuing anything; `--remove` deletes the entries and revokes the tokens.
+* Restart an app after connecting it. Claude Code rewrites `~/.claude.json` while it runs, so quit it first (or use `claude mcp add bamboo -- bamboo mcp`).
+
+### Installing and running as a service
+
+| Channel | What you get |
+|---|---|
+| `install.sh` | Detects macOS/Linux and x86_64/arm64, downloads `bamboo-<tag>-<target>.tar.gz` from the GitHub release, verifies its `.sha256`, installs to `~/.local/bin` (`--dir`, `BAMBOO_INSTALL_DIR`). `--version vX.Y.Z` pins a release; `--service` runs `bamboo service install`. `BAMBOO_DOWNLOAD_BASE` points at a mirror (`packaging/test-install.sh` tests it offline with `file://`). |
+| Homebrew (macOS and Linux) | `brew tap bambooo-labs/tap`, then `brew install bamboo` (or, in one step, `brew install bambooo-labs/tap/bamboo`). The release workflow renders `packaging/homebrew/bamboo.rb.in` with the release checksums and pushes it to `bambooo-labs/homebrew-tap` (`Formula/bamboo.rb`) when the `HOMEBREW_TAP_TOKEN` secret is set. `brew services start bamboo` runs `bamboo serve` in the background, with the same data folder as running it by hand (logs in Homebrew's `var/log/bamboo.log`). |
+| `.deb` | Built with `cargo deb -p bamboo-cli`. Installs `/usr/bin/bamboo`, the `bamboo` system user, `/etc/bamboo/bamboo.env` (mode 0640) and `bamboo.service` (hardened: `ProtectSystem=strict`, `ProtectHome`, `NoNewPrivileges`; data in `/var/lib/bamboo`). Not enabled by default: `sudo systemctl enable --now bamboo`. |
+| Source | `cargo install --path crates/bamboo-cli`. |
+
+Pushing a tag that matches the workspace version (`v0.2.0`) runs `.github/workflows/release.yml`: archives for `x86_64`/`aarch64` Linux (built on Ubuntu 22.04 for an older glibc) and macOS, `.deb` packages (installed and checked on the runner), the Homebrew formula, `SHA256SUMS` and `install.sh`, published as a GitHub release.
+
+**`bamboo service`** runs `bamboo serve` for the current user, started at login:
+
+* `install [--env VAR]… [--no-start] [--print] [-- serve args]` writes a launchd agent (`~/Library/LaunchAgents/bamboo.serve.plist`, logs in `~/Library/Logs/bamboo/serve.log`) or a systemd user unit (`~/.config/systemd/user/bamboo.service`, logs in `journalctl --user -u bamboo`), then starts it. The `serve` arguments are checked first. On Linux, `loginctl enable-linger "$USER"` keeps it running after logout.
+* Secrets never go into the unit. It runs `bamboo --env-file <file> serve …`, and the env file (mode 0600: `~/Library/Application Support/bamboo/bamboo.env` or `~/.config/bamboo/bamboo.env`) holds only the variables named with `--env`, copied from the current environment (for example `--env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY`).
+* `status` shows whether it is installed and running; `uninstall` stops and removes it and keeps the env file.
+* `--env-file PATH` works with every command: it loads `KEY=VALUE` lines (`#` comments, `export`, quotes) before anything else, and variables already set win.
+
+### Memory proxy
+
+`bamboo proxy` gives an existing app memory by changing only its API base URL (for example `OPENAI_BASE_URL=http://127.0.0.1:8787/v1`, or `ANTHROPIC_BASE_URL=http://127.0.0.1:8787`).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--upstream` | `openai` | `openai` (`https://api.openai.com/v1`), `anthropic` (`https://api.anthropic.com/v1`), or any OpenAI-compatible base URL (for example a local model server). |
+| `--memory` / `BAMBOO_URL` | `http://127.0.0.1:8080` | The Bamboo to recall from. |
+| `--token` / `BAMBOO_TOKEN` | none | Whose memory to use. A request's `x-bamboo-token` header overrides it (multi-user apps). |
+| `--k`, `--token-budget` | 8, 1,200 | Size of the memory added to each request. |
+| `--remember` | off | Also store each new user message as a private memory (`source: proxy://<model>`). Only requests that end with a user message count, so tool-calling rounds do not store it again, and an idempotency key (from the token and the text) makes retries store it once. |
+| `--listen`, `--allow-remote` | `127.0.0.1:8787` | A non-loopback address needs `--allow-remote`, since anyone who can reach it would use your memory. |
+
+* For `POST …/chat/completions` (OpenAI-compatible), the `<memory>` block is inserted as a system message after the app's own system and developer messages. For `POST …/messages` (Anthropic), it is appended to `system` (a string or a list of blocks). The recall query is the latest user message's text (up to 2,000 characters).
+* The request then goes to the upstream with the app's own headers, API key included (hop-by-hop and `x-bamboo-*` headers are dropped), and the answer, streamed or not, comes back unchanged with an `x-bamboo-memory: facts=N` header. Every other path passes through as is; `/v1` is stripped from the incoming path because the upstream base already includes it.
+* If Bamboo is unreachable, slower than 5 seconds or finds nothing, the request is forwarded unmodified (`x-bamboo-memory: unavailable` or `facts=0`). `x-bamboo-memory: off` on a request skips memory.
+
+### Access tokens
+
+```bash
+bamboo token create claude-desktop --team support      # prints the token once, on stdout
+bamboo token list                                      # active tokens (--all adds revoked, --json for scripts)
+bamboo token revoke claude-desktop                     # by name or id
+```
+
+* Tokens look like `bmb_<16 hex id>_<48 hex secret>`. Only the SHA-256 of the secret is stored, at `_catalog/tokens/<id>.json`; the token itself is shown once.
+* `create` options: `--principal` (default: the name; memory the token writes is owned by it), `--team <id>` (repeatable), `--company`, `--admin`, `--partition <name>` (repeatable; default all). Names are unique among active tokens.
+* Revocation is a conditional update of the record (`revoked_at`), kept for audit. Gateways cache lookups for 30 s (unknown tokens for 5 s), so a revoked token stops working within 30 s.
+* Each lookup of an unknown token costs a bucket read, so failures are rate limited per client address (IPv6 per /64): 20 at once, then one every 3 seconds. Past that, uncached tokens from that address get `429 RATE_LIMITED` (retryable) without a read. Cached valid tokens are never limited.
+* Config tokens are checked first; a token that is neither a config token nor a valid issued token gets `401 UNAUTHENTICATED`. If the bucket cannot be read while checking a token, the request gets a retryable `503 UNAVAILABLE`.
+* Anonymous access stays on for local use until you pass `--require-token` (or set `BAMBOO_REQUIRE_TOKEN=true`, or `gateway.allow_anonymous = false`).
+
+Successful responses look like `{columns, rows, partitions: [{partition, seq}], stats, deduplicated, writes}`. Errors look like `{error: {code, message, retryable}}` and use a matching HTTP status. For example, `SYNTAX` returns 400, `FORBIDDEN` 403, `RATE_LIMITED` 429, `OUTCOME_UNKNOWN` 503 and `TIMEOUT` 504. Pass the `seq` you received as `min_seq` on a later read to make sure that read sees your write.
+
+The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Recall`, `Remember` and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
 
 ## openCypher support
 
@@ -145,20 +305,63 @@ bamboo gateway   --config config/cloudflare-r2.toml
 * **Writers** advertise their gRPC endpoint (`gateway.advertise_endpoint`) in `_catalog/leases/<partition>.json`. Gateways read the lease to find the current writer.
 * **Readers** are listed in `gateway.reader_endpoints`.
 * **The gateway** asserts the caller's identity to the writers and readers it forwards to, and authenticates itself with `gateway.engine_token`. Always set this token in production.
+* **Writers and readers** that listen on anything other than localhost refuse to start without an engine token (`BAMBOO_ENGINE_TOKEN` or `gateway.engine_token`).
 * **`bamboo inspect --config … --prefix V/`** prints the decoded SlateDB keys and values of a partition without modifying anything.
+* **`bamboo doctor`** checks the configuration, storage access (including conditional writes), ports and exposure, and prints one line per check.
 
 ## Configuration
 
 | Section | Key settings |
 |---|---|
-| `[storage]` | `url` (`file:///abs/path`, `s3://bucket/prefix`, `memory://`), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http` |
+| `[storage]` | `url` (a connection string, see below), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http`. Optional. |
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
 | `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]` |
-| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token` |
+| `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
+| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key` |
 
 See [`config/local-dev.toml`](../config/local-dev.toml) and [`config/cloudflare-r2.toml`](../config/cloudflare-r2.toml).
 
-> `allow_anonymous` and `anonymous_admin` both default to `true` for single-user local development. Set `allow_anonymous = false` anywhere the server can be reached by others.
+### Connection strings
+
+| Connection string | Storage |
+|---|---|
+| `file:///abs/path`, or just `/abs/path` | Local folder |
+| `s3://bucket/prefix?region=us-east-1` | AWS S3 |
+| `r2://ACCOUNT_ID/bucket/prefix` | Cloudflare R2 (endpoint `https://ACCOUNT_ID.r2.cloudflarestorage.com`, region `auto`) |
+| `s3://bucket/prefix?endpoint=http://host:8333&path_style=true` | SeaweedFS, RustFS, MinIO |
+| `memory://` | In-process memory, for tests |
+
+Parameters: `region`, `endpoint`, `path_style`, `allow_http`; they override the matching `[storage]` fields, and unknown ones are rejected. An `http://` endpoint turns on `allow_http`. Credentials come from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` or the platform's instance and workload roles; `s3://KEY:SECRET@bucket/…` also works (percent-encode `/` and `+` in the secret) and is always printed as `s3://***@bucket/…`.
+
+On startup with a bucket, `serve` and `writer` first try a conditional create, an `If-Match` update and a stale `If-Match`, and stop with an explanation if the bucket does not support them.
+
+### Where settings come from
+
+Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-token`, `--tls-cert`, `--tls-key`, `--public-url`), then environment variables, then the config file (`--config` or `BAMBOO_CONFIG`), then defaults.
+
+| Variable | Sets |
+|---|---|
+| `BAMBOO_CONFIG` | Config file path |
+| `BAMBOO_STORAGE_URL` | `[storage] url` |
+| `BAMBOO_HTTP_LISTEN`, `BAMBOO_GRPC_LISTEN` | `gateway.http_listen`, `gateway.grpc_listen` |
+| `BAMBOO_ENGINE_TOKEN` | `gateway.engine_token` |
+| `BAMBOO_ADVERTISE_ENDPOINT` | `gateway.advertise_endpoint` |
+| `BAMBOO_PARTITIONS` | `engine.partitions` (comma-separated) |
+| `BAMBOO_REQUIRE_TOKEN` | `true` sets `gateway.allow_anonymous = false` |
+| `BAMBOO_PUBLIC_URL` | `gateway.public_url` |
+| `BAMBOO_TLS_CERT`, `BAMBOO_TLS_KEY` | `gateway.tls_cert`, `gateway.tls_key` |
+| `BAMBOO_EMBEDDING_URL`, `BAMBOO_EMBEDDING_MODEL` | `embedding.url`, `embedding.model` |
+| `BAMBOO_EMBEDDING_API_KEY` | The embeddings API key (environment only) |
+| `BAMBOO_VECTOR_DIMS` | `engine.default_vec_dims` |
+| `BAMBOO_CACHE_DIR`, `BAMBOO_CACHE_GB` | `cache.foyer.nvme_path`, `nvme_capacity_gb` (a directory alone enables a 10 GB disk cache) |
+| `BAMBOO_DATA_DIR` | The default data folder (see below) |
+
+When no storage is set anywhere, memory goes to `<data folder>/data`, where the data folder is `BAMBOO_DATA_DIR`, else `~/Library/Application Support/bamboo` on macOS and `$XDG_DATA_HOME/bamboo` or `~/.local/share/bamboo` on Linux.
+
+### Safety checks at startup
+
+* `serve` and `gateway` allow anonymous access only while both listeners are on localhost. On any other address they refuse to start unless anonymous access is off (`--require-token`, `BAMBOO_REQUIRE_TOKEN=true` or `allow_anonymous = false`) or, deliberately, `allow_anonymous_remote = true`. Anonymous callers are administrators by default (`anonymous_admin`), so this matters.
+* `writer` and `reader` refuse a non-localhost `--listen` without an engine token, because they trust the principal the gateway asserts.
 
 ## Storage layout
 
@@ -171,7 +374,7 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `LB/{label}/{uuid}`, `PI/{index}/{value}/{uuid}` | Label index and property index |
 | `FT/{term}/{uuid}`, `FT$/{term}`, `FTS/stats` | BM25 postings, document frequencies and corpus statistics |
 | `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` (772 bytes at D = 768) |
-| `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta` | Idempotency records, schema, and format version / writer epoch |
+| `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta`, `CAT/seq` | Idempotency records, schema, format version / writer epoch, and the latest commit sequence (readers use it to wait for a write) |
 
 Key encoding rules:
 
@@ -187,7 +390,9 @@ The physical layout is identical on `file://` and `s3://`:
 <root_prefix>/
 ├── _catalog/
 │   ├── databases.json
-│   └── leases/<partition>.json     # If-None-Match: * / If-Match: <etag>
+│   ├── leases/<partition>.json     # If-None-Match: * / If-Match: <etag>
+│   ├── tokens/<id>.json            # issued tokens: SHA-256 of the secret, scopes, revoked_at
+│   └── oauth/                      # sign-in: clients/<client_id>.json, codes/<sha256>.json
 └── <partition>/                    # managed by unmodified SlateDB
 ```
 
@@ -261,19 +466,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **89.5%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+Line coverage is **89.9%** (on Rust 1.100, as in CI, measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
 
 | Crate | Line coverage |
 |---|---|
-| `bamboo-core` | 95.3% |
+| `bamboo-core` | 95.5% |
 | `bamboo-index` | 97.5% |
-| `bamboo-storage` | 87.1% |
+| `bamboo-storage` | 90.2% |
 | `bamboo-cypher` | 92.6% |
-| `bamboo-engine` | 87.6% |
-| `bamboo-gateway` | 93.8% |
-| `bamboo-cli` | 53.3% |
+| `bamboo-engine` | 87.7% |
+| `bamboo-gateway` | 93.3% |
+| `bamboo-cli` | 78.8% |
 | `bamboo-bench` | 94.3% |
-| **Total** | **89.5%** |
+| **Total** | **89.9%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 
@@ -293,7 +498,12 @@ Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion conne
 
 ### Known limitations
 
+* The vector branch ranks every stored vector, with no similarity floor, so a weakly related memory can still fill a slot when few memories match. Use `k` and `token_budget` to keep the block short.
 * mTLS client principals (bearer tokens only today).
+* gRPC has no built-in TLS; only the HTTP API does.
+* Packages are built only for macOS and Linux (no Windows). Release builds, the `.deb` and the Homebrew formula are produced by the release workflow; `brew install` works once the `bambooo-labs/homebrew-tap` repository and its `HOMEBREW_TAP_TOKEN` secret exist and a release has been tagged.
+* Homebrew needs the tap step because Bamboo is not in Homebrew's main catalogue (homebrew-core), which only accepts OSI-approved open-source licenses; Elastic-2.0 is source-available. **Future:** if the license changes to an open-source one (for example Apache-2.0 or MIT), submit a from-source formula to homebrew-core so `brew install bamboo` works without a tap. Its other requirements are a stable tagged release, a build from source, and enough users to count as notable.
+* Sign-in has no refresh tokens or token expiry, and no CORS headers, so browser-based MCP clients on other origins cannot complete it. Registration is open (as MCP clients expect); a registered client still needs a person's token to get access. Behind a reverse proxy, every request comes from the proxy's address, so the per-address limits on unknown tokens and registration are shared by all clients.
 * Vector recall is an exact SIMD scan of `VEC/` (no `VI/` clustering); scans are materialised per call and bounded by `max_scanned_keys`.
 * Fulltext indexing covers the `text` property; vector indexing covers `embedding`, with the dimension fixed per deployment by `default_vec_dims`.
 * Cypher subset: no `UNION`, named paths, list comprehensions or pattern predicates in `WHERE`; aggregates must be top-level projection items.

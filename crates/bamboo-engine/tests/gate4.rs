@@ -120,7 +120,7 @@ async fn corpus() -> Corpus {
     let tx = &mut t.tx;
     let co = Visibility::Company;
     let checkout = node(tx, "Entity", "name", "checkout-api", day1).await;
-    let arun = node(tx, "Entity", "name", "Arun", day1).await;
+    let alex = node(tx, "Entity", "name", "Alex", day1).await;
     let payments = node(tx, "Entity", "name", "payments-api", day1).await;
     let ep1 = node(tx, "Episode", "source_uri", "slack://eng-ops/p1", day1).await;
     let ep2 = node(tx, "Episode", "source_uri", "jira://OPS-482", day2).await;
@@ -138,7 +138,7 @@ async fn corpus() -> Corpus {
     link(tx, f1, "FROM", ep1, day1).await;
     let f2 = fact(
         tx,
-        "Arun increased checkout-api timeout to 30 seconds after ERR_504",
+        "Alex increased checkout-api timeout to 30 seconds after ERR_504",
         &rng.vec(),
         day2,
         "ingest-bot",
@@ -146,7 +146,7 @@ async fn corpus() -> Corpus {
     )
     .await;
     link(tx, f2, "ABOUT", checkout, day2).await;
-    link(tx, f2, "ABOUT", arun, day2).await;
+    link(tx, f2, "ABOUT", alex, day2).await;
     link(tx, f2, "FROM", ep2, day2).await;
     let f3 = fact(
         tx,
@@ -170,14 +170,14 @@ async fn corpus() -> Corpus {
     .await;
     let f5 = fact(
         tx,
-        "Arun owns the on-call rotation this week",
+        "Alex owns the on-call rotation this week",
         &rng.vec(),
         day1,
         "ingest-bot",
         co.clone(),
     )
     .await;
-    link(tx, f5, "ABOUT", arun, day1).await;
+    link(tx, f5, "ABOUT", alex, day1).await;
     for i in 0..30 {
         fact(
             tx,
@@ -315,12 +315,12 @@ async fn c_entity_context_and_graph_expansion() {
     assert_eq!(top.record.id, c.f2);
     assert_eq!(
         top.entities,
-        vec!["Arun".to_string(), "checkout-api".to_string()]
+        vec!["Alex".to_string(), "checkout-api".to_string()]
     );
     assert_eq!(top.sources, vec!["jira://OPS-482".to_string()]);
     // hops = 1 reaches only context vertices, not sibling facts.
     assert!(!ids(&r).contains(&c.f5));
-    // hops = 2: ERR_504 fact -> Arun -> "Arun owns the on-call rotation".
+    // hops = 2: ERR_504 fact -> Alex -> "Alex owns the on-call rotation".
     let opts = RecallOptions {
         hops: 2,
         ..RecallOptions::default()

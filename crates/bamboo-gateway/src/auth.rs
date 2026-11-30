@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: Elastic-2.0
 //! Bearer-token authentication → principal + allowed scopes.
 //!
-//! Tokens are static entries in `[[gateway.tokens]]`. Comparison is constant
-//! time per candidate. When `allow_anonymous` is set (local development),
-//! requests without a token act as `anonymous_principal`.
+//! Two kinds of token are accepted:
+//!
+//! * static entries in `[[gateway.tokens]]` (compared in constant time);
+//! * tokens issued with `bamboo token create`, stored hashed in the bucket's
+//!   `_catalog/tokens/` (see [`bamboo_storage::tokens`]). Every gateway that
+//!   shares the bucket accepts them; lookups are cached for
+//!   [`ISSUED_TOKEN_TTL`], so a revocation takes effect within that time.
+//!
+//! When `allow_anonymous` is set (local development), requests without a
+//! token act as `anonymous_principal`.
 //!
 //! mTLS client-certificate principals are a Phase 2 item; Phase 1 relies on
 //! bearer tokens over a trusted network or a TLS-terminating proxy.
@@ -12,12 +19,137 @@ use crate::service::Caller;
 use bamboo_core::config::{GatewayConfig, TokenConfig};
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::ScopeSet;
+use bamboo_storage::tokens::{parse_token, TokenRecord, TokenStore};
+use slatedb::object_store::ObjectStore;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long a fetched token record is trusted before it is re-read.
+pub const ISSUED_TOKEN_TTL: Duration = Duration::from_secs(30);
+/// How long "no such token" is remembered (limits lookups for bad tokens).
+const NEGATIVE_TTL: Duration = Duration::from_secs(5);
+/// The cache is cleared when it grows past this many ids.
+const CACHE_CAP: usize = 10_000;
+/// Failed issued-token lookups allowed per address at once…
+const FAILURE_BURST: u32 = 20;
+/// …and how fast that budget refills.
+const FAILURE_REFILL: Duration = Duration::from_secs(3);
 
 /// Validates bearer tokens.
 #[derive(Clone, Debug)]
 pub struct Authenticator {
     tokens: Vec<TokenConfig>,
     anonymous: Option<Caller>,
+    issued: Option<Arc<IssuedTokens>>,
+    /// Allowed non-loopback browser origins (`scheme://host[:port]`, lowercase).
+    origins: Vec<String>,
+}
+
+/// `scheme://host[:port]` of a URL, lowercased, without a trailing slash or path.
+pub fn origin_of(url: &str) -> Option<String> {
+    let u = url.trim().to_ascii_lowercase();
+    let (scheme, rest) = u.split_once("://")?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    (!host.is_empty() && !scheme.is_empty()).then(|| format!("{scheme}://{host}"))
+}
+
+/// Is the host of an origin loopback (`localhost`, `127.x`, `[::1]`)?
+fn loopback_origin(origin: &str) -> bool {
+    let Some((_, hostport)) = origin.split_once("://") else {
+        return false;
+    };
+    let host = if let Some(rest) = hostport.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        hostport.rsplit_once(':').map_or(hostport, |(h, _)| h)
+    };
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Issued tokens, read from the bucket with a short cache.
+pub struct IssuedTokens {
+    store: TokenStore,
+    ttl: Duration,
+    cache: tokio::sync::Mutex<HashMap<String, (Option<TokenRecord>, Instant)>>,
+    /// Unknown or wrong tokens per address: each costs a bucket read.
+    failures: crate::limit::Limiter,
+}
+
+impl std::fmt::Debug for IssuedTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedTokens")
+            .field("ttl", &self.ttl)
+            .finish()
+    }
+}
+
+impl IssuedTokens {
+    pub fn new(store: Arc<dyn ObjectStore>, ttl: Duration) -> Self {
+        IssuedTokens {
+            store: TokenStore::new(store),
+            ttl,
+            cache: tokio::sync::Mutex::new(HashMap::new()),
+            failures: crate::limit::Limiter::new(FAILURE_BURST, FAILURE_REFILL),
+        }
+    }
+
+    fn fresh(&self, rec: &Option<TokenRecord>, at: Instant) -> bool {
+        let ttl = if rec.is_some() {
+            self.ttl
+        } else {
+            self.ttl.min(NEGATIVE_TTL)
+        };
+        at.elapsed() < ttl
+    }
+
+    /// The active record matching `token`, if any. An address that keeps
+    /// sending unknown or wrong tokens is limited before the bucket read.
+    async fn lookup(&self, token: &str, peer: Option<IpAddr>) -> Result<Option<TokenRecord>> {
+        let Some((id, _)) = parse_token(token) else {
+            return Ok(None);
+        };
+        let cached = {
+            let c = self.cache.lock().await;
+            c.get(id)
+                .and_then(|(rec, at)| self.fresh(rec, *at).then(|| rec.clone()))
+        };
+        let rec = match cached {
+            Some(r) => r,
+            None => {
+                if let Some(ip) = peer {
+                    if !self.failures.allows(ip) {
+                        return Err(BambooError::RateLimited(
+                            "too many unknown tokens from this address; try again shortly".into(),
+                        ));
+                    }
+                }
+                let r = self.store.get(id).await.map_err(|e| {
+                    BambooError::Unavailable(format!("cannot read token records: {e}"))
+                })?;
+                let mut c = self.cache.lock().await;
+                if c.len() >= CACHE_CAP {
+                    c.retain(|_, (rec, at)| self.fresh(rec, *at));
+                    if c.len() >= CACHE_CAP {
+                        c.clear();
+                    }
+                }
+                c.insert(id.to_string(), (r.clone(), Instant::now()));
+                r
+            }
+        };
+        let found = rec.filter(|r| TokenStore::matches(r, token));
+        if let (None, Some(ip)) = (&found, peer) {
+            self.failures.charge(ip);
+        }
+        Ok(found)
+    }
 }
 
 /// Constant-time byte comparison (length leaks, contents do not).
@@ -56,6 +188,19 @@ fn caller_of(t: &TokenConfig) -> Caller {
     }
 }
 
+fn caller_of_record(r: &TokenRecord) -> Caller {
+    let mut scope = ScopeSet::new(r.principal.clone());
+    for team in &r.teams {
+        scope = scope.with_team(team.clone());
+    }
+    scope.company = r.company;
+    scope.admin = r.admin;
+    Caller {
+        scope,
+        partitions: (!r.partitions.is_empty()).then(|| r.partitions.clone()),
+    }
+}
+
 impl Authenticator {
     pub fn from_config(cfg: &GatewayConfig) -> Self {
         let anonymous = cfg.allow_anonymous.then(|| Caller {
@@ -67,13 +212,80 @@ impl Authenticator {
             },
             partitions: None,
         });
+        let mut origins: Vec<String> = cfg
+            .allowed_origins
+            .iter()
+            .chain(std::iter::once(&cfg.public_url))
+            .filter_map(|o| origin_of(o))
+            .collect();
+        origins.sort();
+        origins.dedup();
         Authenticator {
             tokens: cfg.tokens.clone(),
             anonymous,
+            issued: None,
+            origins,
         }
     }
 
-    /// Authenticate from an optional `Authorization` header value.
+    /// May a browser page from `origin` call the API? Requests without an
+    /// `Origin` header (every non-browser client) are always allowed.
+    pub fn origin_allowed(&self, origin: Option<&str>) -> bool {
+        let Some(o) = origin else {
+            return true;
+        };
+        let Some(o) = origin_of(o) else {
+            return false; // includes the opaque origin `null`
+        };
+        loopback_origin(&o) || self.origins.contains(&o)
+    }
+
+    /// Also accept tokens issued with `bamboo token create` in this bucket.
+    pub fn with_issued_tokens(self, store: Arc<dyn ObjectStore>) -> Self {
+        self.with_issued_tokens_ttl(store, ISSUED_TOKEN_TTL)
+    }
+
+    /// [`Authenticator::with_issued_tokens`] with a custom cache time (tests).
+    pub fn with_issued_tokens_ttl(mut self, store: Arc<dyn ObjectStore>, ttl: Duration) -> Self {
+        self.issued = Some(Arc::new(IssuedTokens::new(store, ttl)));
+        self
+    }
+
+    /// Authenticate a request: anonymous, a `[[gateway.tokens]]` entry, or an
+    /// issued token. Storage failures while checking an issued token are
+    /// `Unavailable` (retryable), not `Unauthenticated`.
+    pub async fn resolve(&self, authorization: Option<&str>) -> Result<Caller> {
+        self.resolve_from(authorization, None).await
+    }
+
+    /// [`Authenticator::resolve`] for a request from `peer`: unknown issued
+    /// tokens from one address are rate limited (`RATE_LIMITED`, HTTP 429)
+    /// before they cost a bucket read.
+    pub async fn resolve_from(
+        &self,
+        authorization: Option<&str>,
+        peer: Option<IpAddr>,
+    ) -> Result<Caller> {
+        let err = match self.authenticate(authorization) {
+            Ok(c) => return Ok(c),
+            Err(e) => e,
+        };
+        let (Some(issued), Some(tok)) = (&self.issued, authorization.and_then(bearer)) else {
+            return Err(err);
+        };
+        if parse_token(tok).is_none() {
+            return Err(err);
+        }
+        match issued.lookup(tok, peer).await? {
+            Some(r) => Ok(caller_of_record(&r)),
+            None => Err(BambooError::Unauthenticated(
+                "unknown or revoked bearer token".into(),
+            )),
+        }
+    }
+
+    /// Authenticate against anonymous access and `[[gateway.tokens]]` only
+    /// (no storage access). Servers use [`Authenticator::resolve`].
     pub fn authenticate(&self, authorization: Option<&str>) -> Result<Caller> {
         match authorization {
             None => self
@@ -138,6 +350,116 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn issued_tokens_are_accepted_and_revocation_applies() {
+        use bamboo_storage::tokens::NewToken;
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let tokens = TokenStore::new(store.clone());
+        let issued = tokens
+            .create(NewToken {
+                name: "claude-desktop".into(),
+                teams: vec!["sre".into()],
+                partitions: vec!["part-01".into()],
+                ..NewToken::default()
+            })
+            .await
+            .unwrap();
+        let header = format!("Bearer {}", issued.token);
+        let a = Authenticator::from_config(&cfg(false))
+            .with_issued_tokens_ttl(store.clone(), Duration::ZERO);
+        let c = a.resolve(Some(&header)).await.unwrap();
+        assert_eq!(c.scope.principal, "claude-desktop");
+        assert!(c.scope.teams.contains("sre") && !c.scope.company && !c.scope.admin);
+        assert_eq!(c.partitions, Some(vec!["part-01".to_string()]));
+        // Static tokens still work, and are checked first.
+        assert_eq!(
+            a.resolve(Some("Bearer s3cret"))
+                .await
+                .unwrap()
+                .scope
+                .principal,
+            "ticket-agent"
+        );
+        tokens.revoke("claude-desktop").await.unwrap();
+        assert!(matches!(
+            a.resolve(Some(&header)).await,
+            Err(BambooError::Unauthenticated(_))
+        ));
+        // Without issued tokens enabled, the same token is unknown.
+        let plain = Authenticator::from_config(&cfg(false));
+        assert!(plain.resolve(Some(&header)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn issued_token_lookups_are_cached() {
+        use bamboo_storage::tokens::NewToken;
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let tokens = TokenStore::new(store.clone());
+        let t = tokens
+            .create(NewToken {
+                name: "a".into(),
+                ..NewToken::default()
+            })
+            .await
+            .unwrap();
+        let header = format!("Bearer {}", t.token);
+        let a = Authenticator::from_config(&cfg(false))
+            .with_issued_tokens_ttl(store.clone(), Duration::from_secs(60));
+        a.resolve(Some(&header)).await.unwrap();
+        tokens.revoke("a").await.unwrap();
+        // Still accepted from the cache until the TTL passes.
+        assert!(a.resolve(Some(&header)).await.is_ok());
+        // A wrong secret for a cached id is still rejected.
+        let mut wrong = t.token.clone();
+        let last = wrong.pop().unwrap();
+        wrong.push(if last == '0' { '1' } else { '0' });
+        assert!(a.resolve(Some(&format!("Bearer {wrong}"))).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn unknown_tokens_are_rate_limited_per_address() {
+        use bamboo_storage::tokens::NewToken;
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let good = TokenStore::new(store.clone())
+            .create(NewToken {
+                name: "good".into(),
+                ..NewToken::default()
+            })
+            .await
+            .unwrap();
+        let a = Authenticator::from_config(&cfg(false))
+            .with_issued_tokens_ttl(store.clone(), Duration::from_secs(60));
+        let attacker: IpAddr = "203.0.113.9".parse().unwrap();
+        let other: IpAddr = "198.51.100.4".parse().unwrap();
+        // A valid token is cached and never counts as a failure.
+        let good_header = format!("Bearer {}", good.token);
+        a.resolve_from(Some(&good_header), Some(attacker))
+            .await
+            .unwrap();
+        let fake = |i: usize| format!("Bearer bmb_{i:016x}_{}", "0".repeat(48));
+        let mut limited = 0;
+        for i in 0..(FAILURE_BURST as usize + 5) {
+            match a.resolve_from(Some(&fake(i)), Some(attacker)).await {
+                Err(BambooError::Unauthenticated(_)) => {}
+                Err(BambooError::RateLimited(_)) => limited += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(
+            limited, 5,
+            "after {FAILURE_BURST} misses the bucket is not read"
+        );
+        assert!(matches!(
+            a.resolve_from(Some(&fake(999)), Some(other)).await,
+            Err(BambooError::Unauthenticated(_))
+        ));
+        assert!(a
+            .resolve_from(Some(&good_header), Some(attacker))
+            .await
+            .is_ok());
+        assert!(BambooError::RateLimited("x".into()).is_retryable());
+    }
+
     #[test]
     fn anonymous_local_dev() {
         let a = Authenticator::from_config(&cfg(true));
@@ -151,5 +473,39 @@ mod tests {
         assert!(ct_eq(b"abc", b"abc"));
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn origins_stop_dns_rebinding() {
+        let a = Authenticator::from_config(&GatewayConfig {
+            public_url: "https://Memory.Example.com/".into(),
+            allowed_origins: vec!["https://app.example.com".into(), "junk".into()],
+            ..GatewayConfig::default()
+        });
+        for ok in [
+            None,
+            Some("http://localhost:3000"),
+            Some("http://127.0.0.1:8080"),
+            Some("http://[::1]:8080"),
+            Some("http://app.localhost"),
+            Some("https://memory.example.com"),
+            Some("https://app.example.com"),
+        ] {
+            assert!(a.origin_allowed(ok), "{ok:?}");
+        }
+        for bad in [
+            Some("http://rebind.attacker.example:8080"),
+            Some("null"),
+            Some("http://localhost.attacker.example"),
+            Some("http://127.0.0.1.attacker.example"),
+            Some("https://app.example.com.evil"),
+        ] {
+            assert!(!a.origin_allowed(bad), "{bad:?}");
+        }
+        assert_eq!(
+            origin_of("HTTPS://X.io:8443/path?q"),
+            Some("https://x.io:8443".into())
+        );
+        assert_eq!(origin_of("nope"), None);
     }
 }

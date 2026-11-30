@@ -8,11 +8,25 @@
 //! * `bamboo compactor`   — standalone compactor + GC (Tier 2)
 //! * `bamboo conformance` — 8-check storage conformance suite
 //! * `bamboo inspect`     — dump decoded SlateDB keys/values
+//! * `bamboo doctor`      — check configuration, storage and ports
+//! * `bamboo token`       — issue, list and revoke access tokens
+//! * `bamboo mcp`         — MCP server on stdio for desktop AI apps
+//! * `bamboo proxy`       — add memory to an OpenAI/Anthropic app via its base URL
+//! * `bamboo connect`     — register Bamboo with the AI apps on this machine
+//! * `bamboo service`     — run `bamboo serve` in the background (launchd/systemd)
+//!
+//! A config file is optional: see [`settings`] for how flags, `BAMBOO_*`
+//! environment variables, the file and defaults combine.
 
+mod connect;
 mod inspect;
+mod mcp_bridge;
+mod proxy;
+mod service;
+mod settings;
 
 use anyhow::{bail, Context, Result};
-use bamboo_core::config::BambooConfig;
+use bamboo_core::config::{BambooConfig, Exposure};
 use bamboo_engine::writer::WriterIdentity;
 use bamboo_engine::Engine;
 use bamboo_gateway::auth::Authenticator;
@@ -24,7 +38,7 @@ use bamboo_gateway::service::EngineService;
 use bamboo_storage::backend::{build_object_store, StorageBackend};
 use bamboo_storage::cache::{build_db_cache, BuiltCache};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use settings::{Listen, Source};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -36,26 +50,58 @@ use tokio::sync::watch;
     about = "Bamboo: graph memory for AI agents, running on object storage"
 )]
 struct Cli {
+    /// Load KEY=VALUE environment variables from this file first (variables
+    /// already set win). Used by `bamboo service`.
+    #[arg(long, global = true, value_name = "PATH")]
+    env_file: Option<std::path::PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum ServiceCmd {
+    /// Install and start the service. Arguments after `--` go to `bamboo serve`.
+    Install {
+        /// Copy this variable's current value into the service's env file (repeatable),
+        /// e.g. --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY.
+        #[arg(long = "env", value_name = "VAR")]
+        env: Vec<String>,
+        /// Write the files but do not start the service.
+        #[arg(long)]
+        no_start: bool,
+        /// Print the unit instead of installing it.
+        #[arg(long)]
+        print: bool,
+        /// Arguments for `bamboo serve`, e.g. -- --storage r2://ACCOUNT/bucket.
+        #[arg(last = true)]
+        serve_args: Vec<String>,
+    },
+    /// Stop the service and remove it (the env file is kept).
+    Uninstall,
+    /// Show whether the service is installed and running.
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
     /// Gateway + Writer + Reader + Compactor in one process (local macOS/Linux).
     Serve {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
+        #[command(flatten)]
+        listen: Listen,
     },
     /// Stateless gateway: routes writes to leased writers, reads to readers.
     Gateway {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
+        #[command(flatten)]
+        listen: Listen,
     },
     /// Fenced partition writer serving gRPC to gateways.
     Writer {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
         /// Partitions to own (default: all configured).
         #[arg(long)]
         partition: Vec<String>,
@@ -64,8 +110,8 @@ enum Cmd {
     },
     /// Stateless reader serving gRPC to gateways.
     Reader {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
         #[arg(long)]
         partition: Vec<String>,
         #[arg(long, default_value = "127.0.0.1:9091")]
@@ -73,8 +119,8 @@ enum Cmd {
     },
     /// Standalone compactor and garbage collector.
     Compactor {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
         #[arg(long)]
         partition: Vec<String>,
         #[arg(long, default_value_t = 60)]
@@ -82,16 +128,16 @@ enum Cmd {
     },
     /// Validate a storage backend (local, S3, R2, SeaweedFS, RustFS).
     Conformance {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Dump decoded keys/values of a partition (read-only).
     Inspect {
-        #[arg(long)]
-        config: PathBuf,
+        #[command(flatten)]
+        src: Source,
         #[arg(long, default_value = "")]
         prefix: String,
         #[arg(long)]
@@ -99,14 +145,163 @@ enum Cmd {
         #[arg(long, default_value_t = 100)]
         limit: usize,
     },
+    /// Check the configuration, storage access, ports and exposure.
+    Doctor {
+        #[command(flatten)]
+        src: Source,
+        #[command(flatten)]
+        listen: Listen,
+    },
+    /// MCP server on stdin/stdout for Claude Desktop, Cursor and other apps.
+    /// Forwards to a running Bamboo (`bamboo serve`).
+    Mcp {
+        /// Bamboo's HTTP address. Also BAMBOO_URL.
+        #[arg(long, env = "BAMBOO_URL", default_value = mcp_bridge::DEFAULT_URL)]
+        url: String,
+        /// Bearer token from `bamboo token create`. Also BAMBOO_TOKEN.
+        #[arg(long, env = "BAMBOO_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+    },
+    /// Give an existing OpenAI or Anthropic app memory: point its API base
+    /// URL at this proxy (e.g. OPENAI_BASE_URL=http://127.0.0.1:8787/v1).
+    Proxy {
+        /// Address to listen on.
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        listen: String,
+        /// Provider: `openai`, `anthropic`, or an OpenAI-compatible base URL.
+        #[arg(long, default_value = "openai")]
+        upstream: String,
+        /// Bamboo's HTTP address. Also BAMBOO_URL.
+        #[arg(long, env = "BAMBOO_URL", default_value = mcp_bridge::DEFAULT_URL)]
+        memory: String,
+        /// Bamboo token whose memory to use. Also BAMBOO_TOKEN.
+        #[arg(long, env = "BAMBOO_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Most facts added to each request.
+        #[arg(long, default_value_t = 8)]
+        k: usize,
+        /// Token budget for the added memory.
+        #[arg(long, default_value_t = 1_200)]
+        token_budget: usize,
+        /// Also store each latest user message as a private memory.
+        #[arg(long)]
+        remember: bool,
+        /// Listen on a non-loopback address (anyone who can reach it uses your memory).
+        #[arg(long)]
+        allow_remote: bool,
+    },
+    /// Connect the AI apps on this machine (Claude Desktop, Claude Code,
+    /// Cursor, Windsurf, VS Code): register `bamboo mcp` in each.
+    Connect {
+        #[command(flatten)]
+        src: Source,
+        /// Only this app (repeatable): claude-desktop, claude-code, cursor, windsurf, vscode.
+        #[arg(long = "app", value_name = "APP")]
+        apps: Vec<String>,
+        /// Bamboo's URL for the apps (default: from the HTTP listen address).
+        #[arg(long)]
+        url: Option<String>,
+        /// Issue a token per app: auto (when the server requires tokens), always, never.
+        #[arg(long, default_value = "auto", value_parser = ["auto", "always", "never"])]
+        tokens: String,
+        /// Principal the app tokens act as (default: gateway.anonymous_principal, `local`).
+        #[arg(long)]
+        principal: Option<String>,
+        /// Team whose memory the app tokens may read (repeatable).
+        #[arg(long = "team", value_name = "TEAM")]
+        teams: Vec<String>,
+        /// App tokens may read and publish company memory.
+        #[arg(long)]
+        company: bool,
+        /// Show what would change without writing files or issuing tokens.
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove Bamboo from the apps and revoke their tokens.
+        #[arg(long, conflicts_with = "list")]
+        remove: bool,
+        /// Show which apps are installed and connected.
+        #[arg(long)]
+        list: bool,
+    },
+    /// Run `bamboo serve` in the background, started at login
+    /// (launchd on macOS, a systemd user unit on Linux).
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
+    /// Issue, list and revoke access tokens (stored hashed in the bucket).
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
 }
 
-fn load(config: &PathBuf) -> Result<BambooConfig> {
-    BambooConfig::load(config).with_context(|| format!("loading {}", config.display()))
+#[derive(Subcommand, Debug)]
+enum TokenCmd {
+    /// Issue a token. The token is printed once, on stdout.
+    Create {
+        #[command(flatten)]
+        src: Source,
+        /// Label for the token, e.g. `claude-desktop` (unique among active tokens).
+        name: String,
+        /// Principal the token acts as (default: the name).
+        #[arg(long)]
+        principal: Option<String>,
+        /// Team whose `team:<id>` memory the token may read (repeatable).
+        #[arg(long = "team", value_name = "TEAM")]
+        teams: Vec<String>,
+        /// May read and publish `company` memory.
+        #[arg(long)]
+        company: bool,
+        /// Administrator: bypasses visibility and may manage indexes.
+        #[arg(long)]
+        admin: bool,
+        /// Limit the token to these partitions (repeatable; default all).
+        #[arg(long = "partition", value_name = "PARTITION")]
+        partitions: Vec<String>,
+    },
+    /// List tokens (active ones; `--all` includes revoked).
+    List {
+        #[command(flatten)]
+        src: Source,
+        #[arg(long)]
+        all: bool,
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a token by id or name. Gateways stop accepting it within 30 s.
+    Revoke {
+        #[command(flatten)]
+        src: Source,
+        id_or_name: String,
+    },
 }
 
-fn storage(cfg: &BambooConfig) -> Result<StorageBackend> {
-    Ok(build_object_store(&cfg.storage)?)
+fn load(src: &Source, listen: &Listen) -> Result<BambooConfig> {
+    let l = settings::load(src, listen)?;
+    match &l.data_dir {
+        Some(d) => tracing::info!(
+            storage = %l.cfg.storage.redacted_url(),
+            "no storage configured; using the data folder {}",
+            d.display()
+        ),
+        None => tracing::info!(storage = %l.cfg.storage.redacted_url(), "storage"),
+    }
+    Ok(l.cfg)
+}
+
+/// Build the object store; for remote buckets, fail fast if conditional
+/// writes do not work instead of failing later at lease takeover.
+async fn storage(cfg: &BambooConfig) -> Result<StorageBackend> {
+    let b = build_object_store(&cfg.storage)?;
+    if !b.is_local() {
+        bamboo_storage::conformance::preflight(&b.store)
+            .await
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("storage `{}`", cfg.storage.redacted_url()))?;
+    }
+    Ok(b)
 }
 
 async fn cache(cfg: &BambooConfig) -> Result<BuiltCache> {
@@ -174,14 +369,58 @@ fn identity(endpoint: String) -> WriterIdentity {
     }
 }
 
+type DynEmbedder = Arc<dyn bamboo_engine::embed::Embedder>;
+
+/// The `[embedding]` client, if configured.
+fn embedder(cfg: &BambooConfig) -> Result<Option<DynEmbedder>> {
+    let e = bamboo_engine::embed::HttpEmbedder::from_config(
+        &cfg.embedding,
+        cfg.engine.default_vec_dims,
+    )?;
+    Ok(e.map(|e| {
+        tracing::info!(
+            "embeddings: {}",
+            bamboo_engine::embed::Embedder::describe(&e)
+        );
+        Arc::new(e) as DynEmbedder
+    }))
+}
+
+fn with_embedder(mut engine: Engine, e: &Option<DynEmbedder>) -> Engine {
+    if let Some(e) = e {
+        engine.set_embedder(e.clone());
+    }
+    engine
+}
+
 async fn run_front_ends(
     cfg: &BambooConfig,
+    embedder: Option<DynEmbedder>,
+    store: Arc<dyn bamboo_storage::object_store::ObjectStore>,
     svc: Arc<dyn bamboo_gateway::QueryService>,
     role: &str,
     started: Instant,
     rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let auth = Arc::new(Authenticator::from_config(&cfg.gateway));
+    let auth = Arc::new(Authenticator::from_config(&cfg.gateway).with_issued_tokens(store.clone()));
+    // Sign-in for remote MCP clients only matters when tokens are required.
+    let oauth = (!cfg.gateway.allow_anonymous).then(|| {
+        Arc::new(bamboo_gateway::oauth::OAuth::new(
+            store,
+            &cfg.gateway.public_url,
+            cfg.gateway.tls(),
+        ))
+    });
+    // Hourly cleanup of spent sign-in codes and never-used clients.
+    let gc = oauth.as_ref().map(|o| o.spawn_gc());
+    let tls = if cfg.gateway.tls() {
+        Some(bamboo_gateway::tls::load(
+            &cfg.gateway.tls_cert,
+            &cfg.gateway.tls_key,
+        )?)
+    } else {
+        None
+    };
     let metrics = Arc::new(Metrics::default());
     let (http_l, http_addr) = bind(&cfg.gateway.http_listen).await?;
     let (grpc_l, grpc_addr) = bind(&cfg.gateway.grpc_listen).await?;
@@ -189,17 +428,31 @@ async fn run_front_ends(
         svc: svc.clone(),
         auth: auth.clone(),
         metrics: metrics.clone(),
+        embedder: embedder.clone(),
+        oauth,
     };
-    let grpc = GrpcService::new(svc, GrpcAuth::Users(auth), metrics);
-    let http_task = tokio::spawn(serve_http(http_l, state, on_shutdown(rx.clone())));
+    let grpc = GrpcService::new(svc, GrpcAuth::Users(auth), metrics).with_embedder(embedder);
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let http_task = match tls {
+        Some(t) => tokio::spawn(bamboo_gateway::tls::serve_https(
+            http_l,
+            state,
+            t,
+            on_shutdown(rx.clone()),
+        )),
+        None => tokio::spawn(serve_http(http_l, state, on_shutdown(rx.clone()))),
+    };
     let grpc_task = tokio::spawn(serve_grpc(grpc_l, grpc, on_shutdown(rx.clone())));
     // Machine-readable readiness line (used by tests and supervisors).
     println!(
-        "READY role={role} http={http_addr} grpc={grpc_addr} startup_ms={}",
+        "READY role={role} http={http_addr} grpc={grpc_addr} scheme={scheme} startup_ms={}",
         started.elapsed().as_millis()
     );
     tracing::info!(%http_addr, %grpc_addr, "{role} ready");
     let (h, g) = tokio::join!(http_task, grpc_task);
+    if let Some(gc) = gc {
+        gc.abort();
+    }
     h??;
     g??;
     Ok(())
@@ -208,12 +461,14 @@ async fn run_front_ends(
 async fn run(cli: Cli) -> Result<()> {
     let started = Instant::now();
     match cli.cmd {
-        Cmd::Serve { config } => {
-            let cfg = load(&config)?;
-            let backend = storage(&cfg)?;
+        Cmd::Serve { src, listen } => {
+            let cfg = load(&src, &listen)?;
+            cfg.check_exposure(Exposure::Gateway)?;
+            let emb = embedder(&cfg)?;
+            let backend = storage(&cfg).await?;
             let cache = cache(&cfg).await?;
             let parts = cfg.engine.partitions.clone();
-            let engine = Arc::new(
+            let engine = Arc::new(with_embedder(
                 Engine::open_writers(
                     backend.store.clone(),
                     &cfg,
@@ -222,7 +477,8 @@ async fn run(cli: Cli) -> Result<()> {
                     &parts,
                 )
                 .await?,
-            );
+                &emb,
+            ));
             let router = Router::new(
                 Some(engine.clone()),
                 Some(backend.store.clone()),
@@ -231,14 +487,24 @@ async fn run(cli: Cli) -> Result<()> {
                 String::new(),
             );
             let rx = shutdown_channel();
-            let res = run_front_ends(&cfg, Arc::new(router), "serve", started, rx).await;
+            let res = run_front_ends(
+                &cfg,
+                emb,
+                backend.store.clone(),
+                Arc::new(router),
+                "serve",
+                started,
+                rx,
+            )
+            .await;
             engine.close().await?;
             cache.cache.close().await.ok();
             res
         }
-        Cmd::Gateway { config } => {
-            let cfg = load(&config)?;
-            let backend = storage(&cfg)?;
+        Cmd::Gateway { src, listen } => {
+            let cfg = load(&src, &listen)?;
+            cfg.check_exposure(Exposure::Gateway)?;
+            let backend = storage(&cfg).await?;
             let router = Router::new(
                 None,
                 Some(backend.store.clone()),
@@ -248,6 +514,8 @@ async fn run(cli: Cli) -> Result<()> {
             );
             run_front_ends(
                 &cfg,
+                embedder(&cfg)?,
+                backend.store.clone(),
                 Arc::new(router),
                 "gateway",
                 started,
@@ -256,13 +524,15 @@ async fn run(cli: Cli) -> Result<()> {
             .await
         }
         Cmd::Writer {
-            config,
+            src,
             partition,
             listen,
         } => {
-            let cfg = load(&config)?;
+            let cfg = load(&src, &Listen::default())?;
+            cfg.check_exposure(Exposure::EngineRole { listen: &listen })?;
+            let emb = embedder(&cfg)?;
             let parts = partitions_or_all(&cfg, &partition)?;
-            let backend = storage(&cfg)?;
+            let backend = storage(&cfg).await?;
             let cache = cache(&cfg).await?;
             let (listener, addr) = bind(&listen).await?;
             let endpoint = if cfg.gateway.advertise_endpoint.is_empty() {
@@ -271,7 +541,7 @@ async fn run(cli: Cli) -> Result<()> {
                 cfg.gateway.advertise_endpoint.clone()
             };
             bamboo_storage::lease::ensure_catalog(&backend.store, &cfg.engine.partitions).await?;
-            let engine = Arc::new(
+            let engine = Arc::new(with_embedder(
                 Engine::open_writers(
                     backend.store.clone(),
                     &cfg,
@@ -280,23 +550,26 @@ async fn run(cli: Cli) -> Result<()> {
                     &parts,
                 )
                 .await?,
-            );
+                &emb,
+            ));
             serve_engine(&cfg, engine.clone(), "writer", listener, started).await?;
             engine.close().await?;
             cache.cache.close().await.ok();
             Ok(())
         }
         Cmd::Reader {
-            config,
+            src,
             partition,
             listen,
         } => {
-            let cfg = load(&config)?;
+            let cfg = load(&src, &Listen::default())?;
+            cfg.check_exposure(Exposure::EngineRole { listen: &listen })?;
+            let emb = embedder(&cfg)?;
             let parts = partitions_or_all(&cfg, &partition)?;
-            let backend = storage(&cfg)?;
+            let backend = storage(&cfg).await?;
             let cache = cache(&cfg).await?;
             let (listener, _) = bind(&listen).await?;
-            let engine = Arc::new(
+            let engine = Arc::new(with_embedder(
                 Engine::open_readers(
                     backend.store.clone(),
                     &cfg,
@@ -305,20 +578,21 @@ async fn run(cli: Cli) -> Result<()> {
                     Duration::from_secs(60),
                 )
                 .await?,
-            );
+                &emb,
+            ));
             serve_engine(&cfg, engine.clone(), "reader", listener, started).await?;
             engine.close().await?;
             cache.cache.close().await.ok();
             Ok(())
         }
         Cmd::Compactor {
-            config,
+            src,
             partition,
             gc_interval_secs,
         } => {
-            let cfg = load(&config)?;
+            let cfg = load(&src, &Listen::default())?;
             let parts = partitions_or_all(&cfg, &partition)?;
-            let backend = storage(&cfg)?;
+            let backend = storage(&cfg).await?;
             let rx = shutdown_channel();
             let mut tasks = Vec::new();
             for p in parts {
@@ -343,9 +617,10 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Conformance { config, json } => {
-            let cfg = load(&config)?;
-            let backend = storage(&cfg)?;
+        Cmd::Conformance { src, json } => {
+            let cfg = load(&src, &Listen::default())?;
+            // No preflight here: the full suite reports each check itself.
+            let backend = build_object_store(&cfg.storage)?;
             let report = bamboo_storage::conformance::run_conformance(backend.store.clone()).await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -358,13 +633,13 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Inspect {
-            config,
+            src,
             prefix,
             partition,
             limit,
         } => {
-            let cfg = load(&config)?;
-            let backend = storage(&cfg)?;
+            let cfg = load(&src, &Listen::default())?;
+            let backend = build_object_store(&cfg.storage)?;
             let p = match partition {
                 Some(p) => p,
                 None => cfg
@@ -390,6 +665,517 @@ async fn run(cli: Cli) -> Result<()> {
             reader.close().await.ok();
             Ok(())
         }
+        Cmd::Token { cmd } => token(cmd).await,
+        Cmd::Proxy {
+            listen,
+            upstream,
+            memory,
+            token,
+            k,
+            token_budget,
+            remember,
+            allow_remote,
+        } => {
+            if !bamboo_core::config::is_loopback(&listen) && !allow_remote {
+                bail!(
+                    "refusing to listen on `{listen}`: anyone who can reach it would use your memory. \
+                     Bind to 127.0.0.1, or pass --allow-remote"
+                );
+            }
+            let upstream = proxy::resolve_upstream(&upstream)?;
+            let memory = memory.trim().trim_end_matches('/').to_string();
+            let router = proxy::app(proxy::ProxyConfig {
+                upstream: upstream.clone(),
+                memory,
+                token: token.filter(|t| !t.trim().is_empty()),
+                k,
+                token_budget,
+                remember,
+            })?;
+            let (l, addr) = bind(&listen).await?;
+            println!("READY role=proxy http={addr} upstream={upstream}");
+            eprintln!(
+                "Point your app's base URL at http://{addr}/v1 (it keeps using its own API key)."
+            );
+            let rx = shutdown_channel();
+            axum::serve(l, router)
+                .with_graceful_shutdown(on_shutdown(rx))
+                .await?;
+            Ok(())
+        }
+        Cmd::Connect {
+            src,
+            apps,
+            url,
+            tokens,
+            principal,
+            teams,
+            company,
+            dry_run,
+            remove,
+            list,
+        } => {
+            connect_apps(ConnectArgs {
+                src,
+                apps,
+                url,
+                tokens,
+                principal,
+                teams,
+                company,
+                dry_run,
+                remove,
+                list,
+            })
+            .await
+        }
+        Cmd::Service { cmd } => service_cmd(cmd),
+        Cmd::Mcp { url, token } => {
+            let bridge = mcp_bridge::Bridge::new(&url, token)?;
+            bridge
+                .run(
+                    tokio::io::BufReader::new(tokio::io::stdin()),
+                    tokio::io::stdout(),
+                )
+                .await
+        }
+        Cmd::Doctor { src, listen } => {
+            let (report, healthy) = settings::doctor(&src, &listen).await;
+            print!("{report}");
+            if !healthy {
+                bail!("bamboo doctor found problems (see [FAIL] lines above)");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Run a service-manager command, returning whether it succeeded.
+fn run_manager(prog: &str, args: &[&str], quiet: bool) -> Result<bool> {
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .with_context(|| format!("running `{prog}` (is it installed?)"))?;
+    if !out.status.success() && !quiet {
+        eprintln!(
+            "`{prog} {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out.status.success())
+}
+
+fn user_id() -> Result<String> {
+    let out = std::process::Command::new("id").arg("-u").output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn service_cmd(cmd: ServiceCmd) -> Result<()> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .context("HOME is not set")?;
+    let macos = cfg!(target_os = "macos");
+    let layout = service::Layout::new(&home, macos);
+    match cmd {
+        ServiceCmd::Install {
+            env,
+            no_start,
+            print,
+            serve_args,
+        } => {
+            // Catch typos now rather than in a crash-looping service.
+            let mut check = vec!["bamboo".to_string(), "serve".to_string()];
+            check.extend(serve_args.iter().cloned());
+            if let Err(e) = Cli::try_parse_from(&check) {
+                bail!("invalid arguments for `bamboo serve`: {e}");
+            }
+            let exe = service::stable_exe()?;
+            let command = service::command(&exe, &layout.env_file, &serve_args);
+            let unit = match &layout.log {
+                Some(log) => service::launchd_plist(&command, log),
+                None => service::systemd_unit(&command),
+            };
+            if print {
+                print!("{unit}");
+                return Ok(());
+            }
+            let mut vars = match std::fs::read_to_string(&layout.env_file) {
+                Ok(t) => service::parse_env_file(&t)
+                    .with_context(|| format!("in {}", layout.env_file.display()))?,
+                Err(_) => Default::default(),
+            };
+            for name in &env {
+                let v = std::env::var(name)
+                    .with_context(|| format!("--env {name}: the variable is not set"))?;
+                vars.insert(name.clone(), v);
+            }
+            if !layout.env_file.exists() || !env.is_empty() {
+                service::write_file(&layout.env_file, &service::render_env_file(&vars), 0o600)?;
+            }
+            if let Some(log) = &layout.log {
+                if let Some(d) = log.parent() {
+                    std::fs::create_dir_all(d)?;
+                }
+            }
+            service::write_file(&layout.unit, &unit, 0o644)?;
+            println!("Installed {}", layout.unit.display());
+            println!("Environment: {} (mode 0600)", layout.env_file.display());
+            if no_start {
+                return Ok(());
+            }
+            if macos {
+                let target = format!("gui/{}", user_id()?);
+                let _ = run_manager(
+                    "launchctl",
+                    &["bootout", &format!("{target}/{}", service::LABEL)],
+                    true,
+                );
+                let plist = layout.unit.display().to_string();
+                if !run_manager("launchctl", &["bootstrap", &target, &plist], false)? {
+                    bail!("could not start the service; check {plist}");
+                }
+                println!(
+                    "Started. Logs: {}",
+                    layout
+                        .log
+                        .as_ref()
+                        .map(|l| l.display().to_string())
+                        .unwrap_or_default()
+                );
+            } else {
+                run_manager("systemctl", &["--user", "daemon-reload"], false)?;
+                if !run_manager(
+                    "systemctl",
+                    &["--user", "enable", "--now", service::UNIT],
+                    false,
+                )? {
+                    bail!(
+                        "could not start the service; see `systemctl --user status {}`",
+                        service::UNIT
+                    );
+                }
+                println!("Started. Logs: journalctl --user -u {}", service::UNIT);
+                println!("To keep it running after you log out: loginctl enable-linger \"$USER\"");
+            }
+            Ok(())
+        }
+        ServiceCmd::Uninstall => {
+            if macos {
+                let target = format!("gui/{}/{}", user_id()?, service::LABEL);
+                let _ = run_manager("launchctl", &["bootout", &target], true);
+            } else {
+                let _ = run_manager(
+                    "systemctl",
+                    &["--user", "disable", "--now", service::UNIT],
+                    true,
+                );
+            }
+            match std::fs::remove_file(&layout.unit) {
+                Ok(()) => println!("Removed {}", layout.unit.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    println!("The service was not installed.")
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if !macos {
+                let _ = run_manager("systemctl", &["--user", "daemon-reload"], true);
+            }
+            if layout.env_file.exists() {
+                println!(
+                    "Kept {} (delete it if you no longer need it).",
+                    layout.env_file.display()
+                );
+            }
+            Ok(())
+        }
+        ServiceCmd::Status => {
+            if !layout.unit.exists() {
+                println!("Not installed. Install with: bamboo service install");
+                return Ok(());
+            }
+            println!("Installed: {}", layout.unit.display());
+            let running = if macos {
+                let target = format!("gui/{}/{}", user_id()?, service::LABEL);
+                run_manager("launchctl", &["print", &target], true).unwrap_or(false)
+            } else {
+                run_manager(
+                    "systemctl",
+                    &["--user", "is-active", "--quiet", service::UNIT],
+                    true,
+                )
+                .unwrap_or(false)
+            };
+            println!("Running: {}", if running { "yes" } else { "no" });
+            Ok(())
+        }
+    }
+}
+
+struct ConnectArgs {
+    src: Source,
+    apps: Vec<String>,
+    url: Option<String>,
+    tokens: String,
+    principal: Option<String>,
+    teams: Vec<String>,
+    company: bool,
+    dry_run: bool,
+    remove: bool,
+    list: bool,
+}
+
+async fn connect_apps(a: ConnectArgs) -> Result<()> {
+    use bamboo_storage::tokens::{NewToken, TokenStore};
+    use connect::{App, APPS};
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .context("HOME is not set")?;
+    let macos = cfg!(target_os = "macos");
+    let chosen: Vec<App> = if a.apps.is_empty() {
+        APPS.iter()
+            .copied()
+            .filter(|app| a.list || app.installed(&home, macos))
+            .collect()
+    } else {
+        a.apps
+            .iter()
+            .map(|id| {
+                App::by_id(id).with_context(|| {
+                    let ids: Vec<&str> = APPS.iter().map(|x| x.id).collect();
+                    format!("unknown app `{id}`; choose from {}", ids.join(", "))
+                })
+            })
+            .collect::<Result<_>>()?
+    };
+    if a.list {
+        println!(
+            "{:<16}  {:<10}  {:<10}  CONFIG",
+            "APP", "INSTALLED", "CONNECTED"
+        );
+        for app in &chosen {
+            let (_, file) = app.paths(&home, macos);
+            let yes = |b: bool| if b { "yes" } else { "no" };
+            println!(
+                "{:<16}  {:<10}  {:<10}  {}",
+                app.id,
+                yes(app.installed(&home, macos)),
+                yes(connect::current(app, &home, macos).is_some()),
+                file.display()
+            );
+        }
+        return Ok(());
+    }
+    if chosen.is_empty() {
+        eprintln!(
+            "No supported AI apps found. Name one with --app, or add Bamboo by hand: \
+             {{\"mcpServers\": {{\"bamboo\": {{\"command\": \"bamboo\", \"args\": [\"mcp\"]}}}}}}"
+        );
+        return Ok(());
+    }
+    let cfg = load(&a.src, &Listen::default())?;
+    let store =
+        || -> Result<TokenStore> { Ok(TokenStore::new(build_object_store(&cfg.storage)?.store)) };
+    if a.remove {
+        for app in &chosen {
+            if a.dry_run {
+                println!("would remove Bamboo from {} and revoke its token", app.name);
+                continue;
+            }
+            let removed = connect::remove(app, &home, macos)?;
+            let revoked = match store()?.revoke(app.id).await {
+                Ok(_) => true,
+                Err(bamboo_core::error::BambooError::NotFound(_)) => false,
+                Err(e) => return Err(e.into()),
+            };
+            println!(
+                "{}: {}{}",
+                app.name,
+                if removed {
+                    "removed"
+                } else {
+                    "was not connected"
+                },
+                if revoked { ", token revoked" } else { "" }
+            );
+        }
+        return Ok(());
+    }
+    let url = a
+        .url
+        .clone()
+        .unwrap_or_else(|| connect::url_for(&cfg.gateway.http_listen, cfg.gateway.tls()));
+    let want_token = match a.tokens.as_str() {
+        "always" => true,
+        "never" => false,
+        _ => !cfg.gateway.allow_anonymous,
+    };
+    let principal = a
+        .principal
+        .clone()
+        .unwrap_or_else(|| cfg.gateway.anonymous_principal.clone());
+    let exe = service::stable_exe()?;
+    for app in &chosen {
+        if a.dry_run {
+            let entry = app.entry(&exe, &url, want_token.then_some("<new token>"));
+            println!(
+                "{} → {}\n{}",
+                app.name,
+                app.paths(&home, macos).1.display(),
+                serde_json::to_string_pretty(&entry)?
+            );
+            continue;
+        }
+        // Check the config (and open its temp file) before touching tokens, so
+        // a broken file never leaves the app with a revoked token.
+        let pending = connect::prepare(app, &home, macos)?;
+        let token = if want_token {
+            let ts = store()?;
+            // Reconnecting replaces the app's previous token.
+            match ts.revoke(app.id).await {
+                Ok(_) | Err(bamboo_core::error::BambooError::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let issued = ts
+                .create(NewToken {
+                    name: app.id.to_string(),
+                    principal: Some(principal.clone()),
+                    teams: a.teams.clone(),
+                    company: a.company,
+                    admin: false,
+                    partitions: Vec::new(),
+                })
+                .await?;
+            Some(issued.token)
+        } else {
+            None
+        };
+        let file = match pending.commit(&app.entry(&exe, &url, token.as_deref())) {
+            Ok(f) => f,
+            Err(e) => {
+                // Do not leave a new token active that is stored nowhere.
+                if token.is_some() {
+                    let _ = store()?.revoke(app.id).await;
+                }
+                return Err(e.context(format!(
+                    "{} was not connected; run `bamboo connect --app {}` again",
+                    app.name, app.id
+                )));
+            }
+        };
+        let with = if token.is_some() {
+            format!(
+                " with its own token (revoke: bamboo token revoke {})",
+                app.id
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "{}: connected{with}. Restart it to load Bamboo. ({})",
+            app.name,
+            file.display()
+        );
+    }
+    eprintln!("Bamboo must be running for the apps to use it: `bamboo serve` (at {url}).");
+    Ok(())
+}
+
+async fn token(cmd: TokenCmd) -> Result<()> {
+    use bamboo_storage::tokens::{NewToken, TokenStore};
+    let src = match &cmd {
+        TokenCmd::Create { src, .. }
+        | TokenCmd::List { src, .. }
+        | TokenCmd::Revoke { src, .. } => src,
+    };
+    let cfg = load(src, &Listen::default())?;
+    let store = TokenStore::new(build_object_store(&cfg.storage)?.store);
+    match cmd {
+        TokenCmd::Create {
+            name,
+            principal,
+            teams,
+            company,
+            admin,
+            partitions,
+            ..
+        } => {
+            for p in &partitions {
+                if !cfg.engine.partitions.contains(p) {
+                    bail!("partition `{p}` is not configured in engine.partitions");
+                }
+            }
+            let issued = store
+                .create(NewToken {
+                    name,
+                    principal,
+                    teams,
+                    company,
+                    admin,
+                    partitions,
+                })
+                .await?;
+            let r = &issued.record;
+            eprintln!(
+                "Created token `{}` (id {}) for principal `{}`. It is shown only once; send it as `Authorization: Bearer <token>`.",
+                r.name, r.id, r.principal
+            );
+            println!("{}", issued.token);
+            Ok(())
+        }
+        TokenCmd::List { all, json, .. } => {
+            let rows: Vec<_> = store
+                .list()
+                .await?
+                .into_iter()
+                .filter(|r| all || r.is_active())
+                .collect();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            println!(
+                "{:<16}  {:<20}  {:<20}  {:<28}  {:<20}  STATUS",
+                "ID", "NAME", "PRINCIPAL", "SCOPES", "CREATED"
+            );
+            for r in &rows {
+                let mut scopes: Vec<String> = r.teams.iter().map(|t| format!("team:{t}")).collect();
+                if r.company {
+                    scopes.push("company".into());
+                }
+                if r.admin {
+                    scopes.push("admin".into());
+                }
+                if !r.partitions.is_empty() {
+                    scopes.push(format!("partitions={}", r.partitions.join(",")));
+                }
+                let scopes = if scopes.is_empty() {
+                    "private only".to_string()
+                } else {
+                    scopes.join(" ")
+                };
+                let status = match &r.revoked_at {
+                    Some(t) => format!("revoked {t}"),
+                    None => "active".into(),
+                };
+                println!(
+                    "{:<16}  {:<20}  {:<20}  {:<28}  {:<20}  {status}",
+                    r.id, r.name, r.principal, scopes, r.created_at
+                );
+            }
+            if rows.is_empty() {
+                eprintln!("no tokens; create one with `bamboo token create <name>`");
+            }
+            Ok(())
+        }
+        TokenCmd::Revoke { id_or_name, .. } => {
+            let r = store.revoke(&id_or_name).await?;
+            eprintln!(
+                "Revoked token `{}` (id {}); gateways stop accepting it within 30 seconds.",
+                r.name, r.id
+            );
+            Ok(())
+        }
     }
 }
 
@@ -401,9 +1187,8 @@ async fn serve_engine(
     started: Instant,
 ) -> Result<()> {
     if cfg.gateway.engine_token.is_empty() {
-        tracing::warn!(
-            "gateway.engine_token is empty: this {role} trusts any caller's asserted principal"
-        );
+        // Only reachable on loopback (`check_exposure` refused anything else).
+        tracing::warn!("no engine token: this {role} trusts any local caller's asserted principal");
     }
     let addr = listener.local_addr()?;
     let svc = Arc::new(EngineService::new(engine, role));
@@ -423,13 +1208,27 @@ async fn serve_engine(
 }
 
 fn main() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    // Before any thread starts, so setting variables is safe.
+    if let Some(path) = &cli.env_file {
+        match service::read_env_file(path) {
+            Ok(vars) => {
+                for (k, v) in vars {
+                    std::env::set_var(k, v);
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {e:#}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,slatedb=warn,foyer=warn"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

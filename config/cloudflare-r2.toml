@@ -4,6 +4,9 @@
 #   bamboo compactor --config config/cloudflare-r2.toml --partition part-01
 #   bamboo gateway   --config config/cloudflare-r2.toml
 # Credentials come from the standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY env vars.
+# Every gateway, writer and reader also needs the same BAMBOO_ENGINE_TOKEN in its environment:
+# writers and readers refuse to listen beyond localhost without it.
+# Single-node alternative: bamboo serve --storage r2://ACCOUNT_ID/bamboo-memory/prod
 
 [storage]
 url             = "s3://bamboo-memory/prod"

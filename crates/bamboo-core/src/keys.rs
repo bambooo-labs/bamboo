@@ -15,7 +15,7 @@
 //! | `VEC/`  | `VEC/{uuid}`                                      |
 //! | `TX/`   | `TX/{idempotency_key}`                            |
 //! | `SC/`   | `SC/{kind}/{name}`                                |
-//! | `CAT/`  | `CAT/meta`                                        |
+//! | `CAT/`  | `CAT/meta`, `CAT/seq`                             |
 //!
 //! Every UUID segment is the fixed 36-byte canonical encoding, so segments that
 //! may contain arbitrary bytes (sortable property values, idempotency keys) are
@@ -272,6 +272,9 @@ pub enum Key {
         name: String,
     },
     CatalogMeta,
+    /// Sequence number of the latest commit, written in every commit batch
+    /// so readers can tell when a commit is visible (see `PartitionReader`).
+    CatalogSeq,
 }
 
 fn push_id(out: &mut Vec<u8>, id: &ObjectId) {
@@ -368,6 +371,7 @@ impl Key {
                 out.extend_from_slice(name.as_bytes());
             }
             Key::CatalogMeta => out.extend_from_slice(b"CAT/meta"),
+            Key::CatalogSeq => out.extend_from_slice(b"CAT/seq"),
         }
         Ok(out)
     }
@@ -448,6 +452,9 @@ impl Key {
         }
         if b == b"CAT/meta" {
             return Ok(Key::CatalogMeta);
+        }
+        if b == b"CAT/seq" {
+            return Ok(Key::CatalogSeq);
         }
         Err(bad(&format!("unrecognised key {}", render_key(b))))
     }
@@ -670,6 +677,7 @@ mod tests {
             )
                 .prop_map(|(kind, name)| Key::Schema { kind, name }),
             Just(Key::CatalogMeta),
+            Just(Key::CatalogSeq),
         ]
     }
 

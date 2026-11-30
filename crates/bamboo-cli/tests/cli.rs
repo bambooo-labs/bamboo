@@ -77,12 +77,36 @@ fn start_serve(cfg: &std::path::Path) -> (Serve, Duration) {
 
 /// Minimal HTTP/1.1 JSON POST.
 fn post(addr: &str, path: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
+    send(addr, path, body, "")
+}
+
+/// [`post`] with a bearer token.
+fn post_auth(
+    addr: &str,
+    path: &str,
+    body: &serde_json::Value,
+    token: &str,
+) -> (u16, serde_json::Value) {
+    send(
+        addr,
+        path,
+        body,
+        &format!("Authorization: Bearer {token}\r\n"),
+    )
+}
+
+fn send(
+    addr: &str,
+    path: &str,
+    body: &serde_json::Value,
+    headers: &str,
+) -> (u16, serde_json::Value) {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let b = body.to_string();
     write!(
         s,
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{b}",
         b.len()
     )
     .unwrap();
@@ -90,7 +114,29 @@ fn post(addr: &str, path: &str, body: &serde_json::Value) -> (u16, serde_json::V
     s.read_to_string(&mut resp).unwrap();
     let (head, body) = resp.split_once("\r\n\r\n").unwrap();
     let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, serde_json::from_str(body).unwrap())
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        dechunk(body)
+    } else {
+        body.to_string()
+    };
+    (status, serde_json::from_str(&body).unwrap())
+}
+
+/// Decode an HTTP/1.1 chunked body.
+fn dechunk(mut s: &str) -> String {
+    let mut out = String::new();
+    while let Some((size, rest)) = s.split_once("\r\n") {
+        let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        out.push_str(&rest[..n]);
+        s = &rest[n + 2..];
+    }
+    out
 }
 
 #[test]
@@ -104,7 +150,7 @@ fn serve_starts_and_recalls_in_under_two_seconds() {
         "/v1/cypher",
         &serde_json::json!({
             "query": "CREATE (f:Fact {text: $t, embedding: $e, visibility: 'company'})-[:FROM]->(:Episode {source_uri: $src, visibility: 'company'}) RETURN id(f) AS id",
-            "params": {"t": "Arun increased checkout-api timeout to 30 seconds after ERR_504", "e": [0.1, 0.9, 0.0, 0.2], "src": "jira://OPS-482"},
+            "params": {"t": "Alex increased checkout-api timeout to 30 seconds after ERR_504", "e": [0.1, 0.9, 0.0, 0.2], "src": "jira://OPS-482"},
             "idempotency_key": "smoke-1"
         }),
     );
@@ -195,4 +241,785 @@ fn rejects_bad_config() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported storage URL"));
+}
+
+// ----- zero-config start, connection strings and safe defaults -------------
+
+/// A `bamboo` command with every `BAMBOO_*` and data-folder variable cleared,
+/// so tests never pick up the developer's own environment.
+fn clean_cmd(args: &[&str]) -> Command {
+    let mut c = Command::new(bin());
+    c.args(args).env("RUST_LOG", "warn");
+    for k in [
+        "BAMBOO_CONFIG",
+        "BAMBOO_STORAGE_URL",
+        "BAMBOO_HTTP_LISTEN",
+        "BAMBOO_GRPC_LISTEN",
+        "BAMBOO_ENGINE_TOKEN",
+        "BAMBOO_ADVERTISE_ENDPOINT",
+        "BAMBOO_PARTITIONS",
+        "BAMBOO_CACHE_DIR",
+        "BAMBOO_CACHE_GB",
+        "BAMBOO_DATA_DIR",
+        "XDG_DATA_HOME",
+    ] {
+        c.env_remove(k);
+    }
+    c
+}
+
+/// Start a configured command and wait for its READY line.
+fn start_ready(mut cmd: Command) -> Serve {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let ready = loop {
+        let line = lines.next().expect("exited before READY").unwrap();
+        if line.starts_with("READY") {
+            break line;
+        }
+    };
+    let http = ready
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("http="))
+        .unwrap_or_default()
+        .to_string();
+    Serve { child, http }
+}
+
+#[test]
+fn serve_needs_no_config_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("file://{}", dir.path().join("viaenv").display());
+    let mut cmd = clean_cmd(&["serve"]);
+    cmd.env("BAMBOO_STORAGE_URL", &url)
+        .env("BAMBOO_HTTP_LISTEN", "127.0.0.1:0")
+        .env("BAMBOO_GRPC_LISTEN", "127.0.0.1:0")
+        .env("HOME", dir.path());
+    let serve = start_ready(cmd);
+    let (s, r) = post(
+        &serve.http,
+        "/v1/cypher",
+        &serde_json::json!({"query": "CREATE (f:Fact {text: $t}) RETURN id(f) AS id", "params": {"t": "no config"}}),
+    );
+    assert_eq!(s, 200, "{r}");
+    drop(serve);
+    assert!(
+        dir.path().join("viaenv/part-01").is_dir(),
+        "data went to BAMBOO_STORAGE_URL"
+    );
+}
+
+#[test]
+fn default_data_folder_is_used_when_no_storage_is_given() {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = clean_cmd(&["serve", "--http", "127.0.0.1:0", "--grpc", "127.0.0.1:0"]);
+    cmd.env("HOME", home.path());
+    let serve = start_ready(cmd);
+    drop(serve);
+    let expected = if cfg!(target_os = "macos") {
+        home.path()
+            .join("Library/Application Support/bamboo/data/part-01")
+    } else {
+        home.path().join(".local/share/bamboo/data/part-01")
+    };
+    assert!(expected.is_dir(), "expected data in {}", expected.display());
+}
+
+#[test]
+fn anonymous_access_is_refused_off_localhost() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = clean_cmd(&["serve", "--http", "0.0.0.0:0", "--grpc", "127.0.0.1:0"])
+        .args(["--storage", &format!("file://{}", dir.path().display())])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("refusing to start") && err.contains("0.0.0.0:0"),
+        "{err}"
+    );
+
+    let out = clean_cmd(&["writer", "--listen", "0.0.0.0:0"])
+        .args(["--storage", &format!("file://{}", dir.path().display())])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("BAMBOO_ENGINE_TOKEN"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn doctor_reports_on_the_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = clean_cmd(&["doctor", "--http", "127.0.0.1:0", "--grpc", "127.0.0.1:0"])
+        .args([
+            "--storage",
+            &format!("file://{}", dir.path().join("d").display()),
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    for want in [
+        "[ OK ] storage",
+        "local folder",
+        "conditional writes work",
+        "[ OK ] HTTP",
+        "[ OK ] access",
+    ] {
+        assert!(text.contains(want), "missing `{want}` in:\n{text}");
+    }
+
+    // A mistyped connection string fails with a clear reason and no secret.
+    let out = clean_cmd(&["doctor", "--storage", "s3://key:hunter2@bucket?regoin=x"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("[FAIL] config") && text.contains("regoin"),
+        "{text}"
+    );
+    assert!(!text.contains("hunter2"), "secret leaked:\n{text}");
+}
+
+#[test]
+fn issued_tokens_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = format!("file://{}", dir.path().join("d").display());
+    let run = |args: &[&str]| {
+        let out = clean_cmd(args)
+            .args(["--storage", &storage])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let token = run(&["token", "create", "agent-a", "--team", "support"]);
+    let token = token.trim().to_string();
+    assert!(token.starts_with("bmb_"), "{token}");
+    let list = run(&["token", "list"]);
+    assert!(
+        list.contains("agent-a") && list.contains("team:support"),
+        "{list}"
+    );
+    assert!(!list.contains(&token[20..]), "the secret is never listed");
+
+    let mut cmd = clean_cmd(&[
+        "serve",
+        "--require-token",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    cmd.args(["--storage", &storage]);
+    let serve = start_ready(cmd);
+    let body = serde_json::json!({"query": "CREATE (f:Fact {text: 'x'}) RETURN f.owner AS owner"});
+    let (s, r) = post(&serve.http, "/v1/cypher", &body);
+    assert_eq!(s, 401, "anonymous refused with --require-token: {r}");
+    let (s, r) = post_auth(&serve.http, "/v1/cypher", &body, &token);
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["rows"], serde_json::json!([["agent-a"]]));
+    // The server sees client addresses: a sixth registration in a row is refused.
+    let reg = serde_json::json!({"redirect_uris": ["https://app.example/cb"]});
+    let statuses: Vec<u16> = (0..6)
+        .map(|_| post(&serve.http, "/oauth/register", &reg).0)
+        .collect();
+    assert_eq!(statuses, [201, 201, 201, 201, 201, 429]);
+    drop(serve);
+
+    run(&["token", "revoke", "agent-a"]);
+    assert!(!run(&["token", "list"]).contains("agent-a"));
+    assert!(run(&["token", "list", "--all"]).contains("revoked"));
+    let json: serde_json::Value =
+        serde_json::from_str(&run(&["token", "list", "--all", "--json"])).unwrap();
+    assert_eq!(json[0]["name"], "agent-a");
+    assert!(json[0]["secret_sha256"].is_string());
+}
+
+/// A one-thread OpenAI-compatible embeddings server: texts mentioning
+/// "card" or "checkout" point one way, everything else another.
+fn fake_embeddings() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            if r.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let data: Vec<_> = req["input"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let t = t.as_str().unwrap_or("").to_lowercase();
+                    let v = if t.contains("card") || t.contains("checkout") {
+                        [1.0, 0.0, 0.0, 0.0]
+                    } else {
+                        [0.0, 1.0, 0.0, 0.0]
+                    };
+                    serde_json::json!({"index": i, "embedding": v})
+                })
+                .collect();
+            let out = serde_json::json!({"data": data}).to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}",
+                out.len()
+            );
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+#[test]
+fn text_only_memory_with_server_side_embeddings() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = fake_embeddings();
+    let storage = format!("file://{}", dir.path().join("d").display());
+    let with_env = |mut c: Command| {
+        c.env("BAMBOO_EMBEDDING_URL", &url)
+            .env("BAMBOO_EMBEDDING_MODEL", "fake")
+            .env("BAMBOO_VECTOR_DIMS", "4")
+            .args(["--storage", &storage]);
+        c
+    };
+    let out = with_env(clean_cmd(&[
+        "doctor",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]))
+    .output()
+    .unwrap();
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        report.contains("[ OK ] embeddings") && report.contains("fake at http://127.0.0.1"),
+        "{report}"
+    );
+
+    let serve = start_ready(with_env(clean_cmd(&[
+        "serve",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ])));
+    for text in [
+        "Card charges were declined at the till",
+        "It rained all weekend",
+    ] {
+        let (s, r) = post(
+            &serve.http,
+            "/v1/remember",
+            &serde_json::json!({"text": text, "confidence": if text.starts_with("Card") { 1.0 } else { 0.5 }}),
+        );
+        assert_eq!((s, r["embedded"].as_bool()), (200, Some(true)), "{r}");
+    }
+    let (s, r) = post(
+        &serve.http,
+        "/v1/recall",
+        &serde_json::json!({"query": "checkout trouble", "k": 1}),
+    );
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(
+        r["facts"][0]["text"], "Card charges were declined at the till",
+        "{r}"
+    );
+    assert_eq!(r["facts"][0]["via"], serde_json::json!(["vector"]));
+}
+
+#[test]
+fn mcp_over_stdio_like_a_desktop_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = clean_cmd(&["serve", "--http", "127.0.0.1:0", "--grpc", "127.0.0.1:0"]);
+    cmd.args([
+        "--storage",
+        &format!("file://{}", dir.path().join("d").display()),
+    ]);
+    let serve = start_ready(cmd);
+    let mut mcp = clean_cmd(&["mcp", "--url", &format!("http://{}", serve.http)])
+        .env_remove("BAMBOO_URL")
+        .env_remove("BAMBOO_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut out = BufReader::new(mcp.stdout.take().unwrap()).lines();
+    let mut ask = |msg: serde_json::Value| -> serde_json::Value {
+        writeln!(stdin, "{msg}").unwrap();
+        serde_json::from_str(&out.next().unwrap().unwrap()).unwrap()
+    };
+    let init = ask(
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "bamboo", "{init}");
+    let saved = ask(
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "remember", "arguments": {"text": "Release trains leave every Tuesday", "about": ["releases"]}}}),
+    );
+    assert!(
+        saved["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Saved memory"),
+        "{saved}"
+    );
+    let found = ask(
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "recall", "arguments": {"query": "when do release trains leave?"}}}),
+    );
+    let text = found["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("[1] Release trains leave every Tuesday"),
+        "{text}"
+    );
+    drop(stdin);
+    assert!(
+        mcp.wait().unwrap().success(),
+        "bamboo mcp exits cleanly on EOF"
+    );
+}
+
+#[test]
+fn https_and_sign_in_from_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (cert, key) = (dir.path().join("c.pem"), dir.path().join("k.pem"));
+    std::fs::write(&cert, ck.cert.pem()).unwrap();
+    std::fs::write(&key, ck.key_pair.serialize_pem()).unwrap();
+    let mut cmd = clean_cmd(&[
+        "serve",
+        "--require-token",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    cmd.args([
+        "--storage",
+        &format!("file://{}", dir.path().join("d").display()),
+    ])
+    .args([
+        "--tls-cert",
+        cert.to_str().unwrap(),
+        "--tls-key",
+        key.to_str().unwrap(),
+    ])
+    .args(["--public-url", "https://memory.example.com"]);
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let ready = loop {
+        let l = lines.next().expect("exited before READY").unwrap();
+        if l.starts_with("READY") {
+            break l;
+        }
+    };
+    assert!(ready.contains("scheme=https"), "{ready}");
+    let port = ready
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix("http="))
+        .and_then(|a| a.rsplit_once(':'))
+        .map(|(_, p)| p.to_string())
+        .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (health, md) = rt.block_on(async {
+        let c = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let base = format!("https://localhost:{port}");
+        let h = c
+            .get(format!("{base}/v1/health"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        let md: serde_json::Value = c
+            .get(format!("{base}/.well-known/oauth-authorization-server"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        // HTTPS connections carry the client address too.
+        let mut regs = Vec::new();
+        for _ in 0..6 {
+            let r = c
+                .post(format!("{base}/oauth/register"))
+                .json(&serde_json::json!({"redirect_uris": ["https://app.example/cb"]}))
+                .send()
+                .await
+                .unwrap();
+            regs.push(r.status().as_u16());
+        }
+        assert_eq!(regs, [201, 201, 201, 201, 201, 429]);
+        (h, md)
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(health, 200);
+    assert_eq!(md["issuer"], "https://memory.example.com");
+}
+
+/// A one-thread HTTP server that records request bodies and answers `{}`.
+fn capture_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let rec = seen.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = r.read_exact(&mut body);
+            rec.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).into_owned());
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+        }
+    });
+    (format!("http://{addr}/v1"), seen)
+}
+
+#[test]
+fn proxy_adds_memory_to_an_existing_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = clean_cmd(&["serve", "--http", "127.0.0.1:0", "--grpc", "127.0.0.1:0"]);
+    cmd.args([
+        "--storage",
+        &format!("file://{}", dir.path().join("d").display()),
+    ]);
+    let serve = start_ready(cmd);
+    let (s, r) = post(
+        &serve.http,
+        "/v1/remember",
+        &serde_json::json!({"text": "The staging database password rotates every Monday", "about": ["staging"]}),
+    );
+    assert_eq!(s, 200, "{r}");
+    let (upstream, seen) = capture_server();
+    let proxy = start_ready({
+        let mut c = clean_cmd(&["proxy", "--listen", "127.0.0.1:0", "--upstream", &upstream]);
+        c.args(["--memory", &format!("http://{}", serve.http)]);
+        c
+    });
+    let (s, _) = post(
+        &proxy.http,
+        "/v1/chat/completions",
+        &serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "when does the staging database password rotate?"}]}),
+    );
+    assert_eq!(s, 200);
+    let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.starts_with("<memory") && system.contains("rotates every Monday"),
+        "{system}"
+    );
+    assert_eq!(body["messages"][1]["role"], "user");
+
+    let out = clean_cmd(&["proxy", "--listen", "0.0.0.0:0"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--allow-remote"));
+}
+
+#[test]
+fn connect_registers_apps_that_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let desktop_dir = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Claude")
+    } else {
+        home.join(".config/Claude")
+    };
+    std::fs::create_dir_all(&desktop_dir).unwrap();
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    std::fs::write(
+        home.join(".cursor/mcp.json"),
+        r#"{"mcpServers": {"git": {"command": "git-mcp"}}}"#,
+    )
+    .unwrap();
+    let storage = format!("file://{}", dir.path().join("d").display());
+    let run = |args: &[&str]| {
+        let out = clean_cmd(args)
+            .args(["--storage", &storage])
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let listed = run(&["connect", "--list"]);
+    assert!(
+        listed.contains("cursor") && listed.contains("windsurf"),
+        "{listed}"
+    );
+    let dry = run(&["connect", "--dry-run", "--tokens", "always"]);
+    assert!(dry.contains("<new token>"), "{dry}");
+    assert!(
+        !home.join(".cursor/mcp.json.bamboo-backup").exists(),
+        "dry run writes nothing"
+    );
+
+    let out = run(&[
+        "connect",
+        "--tokens",
+        "always",
+        "--url",
+        "http://127.0.0.1:1",
+    ]);
+    assert!(
+        out.contains("Claude Desktop: connected") && out.contains("Cursor: connected"),
+        "{out}"
+    );
+    assert!(!out.contains("Windsurf"), "only installed apps");
+    let cursor: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(cursor["mcpServers"]["git"]["command"], "git-mcp");
+    let entry = &cursor["mcpServers"]["bamboo"];
+    assert!(entry["command"].as_str().unwrap().ends_with("bamboo"));
+    let first = entry["env"]["BAMBOO_TOKEN"].as_str().unwrap().to_string();
+
+    // Reconnecting replaces the token; the old one is revoked.
+    run(&[
+        "connect",
+        "--app",
+        "cursor",
+        "--tokens",
+        "always",
+        "--url",
+        "http://127.0.0.1:1",
+    ]);
+    let tokens = run(&["token", "list"]);
+    assert_eq!(tokens.matches("cursor").count(), 1, "{tokens}");
+    let cursor: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap())
+            .unwrap();
+    let token = cursor["mcpServers"]["bamboo"]["env"]["BAMBOO_TOKEN"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(token, first);
+
+    // The registered command and environment work against a token-only server.
+    let mut cmd = clean_cmd(&[
+        "serve",
+        "--require-token",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    cmd.args(["--storage", &storage]);
+    let serve = start_ready(cmd);
+    let mut mcp = Command::new(cursor["mcpServers"]["bamboo"]["command"].as_str().unwrap())
+        .arg("mcp")
+        .env("BAMBOO_URL", format!("http://{}", serve.http))
+        .env("BAMBOO_TOKEN", &token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"remember","arguments":{{"text":"connected from cursor"}}}}}}"#).unwrap();
+    let mut line = String::new();
+    BufReader::new(mcp.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("Saved memory"), "{line}");
+    drop(stdin);
+    let _ = mcp.wait();
+    drop(serve);
+
+    // A broken config fails before any token changes: the app keeps its token.
+    let good = std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap();
+    std::fs::write(home.join(".cursor/mcp.json"), r#"{"mcpServers": []}"#).unwrap();
+    let failed = clean_cmd(&["connect", "--app", "cursor", "--tokens", "always"])
+        .args(["--storage", &storage])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("not an object"));
+    let tokens = run(&["token", "list", "--json"]);
+    let active: Vec<serde_json::Value> = serde_json::from_str::<Vec<serde_json::Value>>(&tokens)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t["name"] == "cursor")
+        .collect();
+    assert_eq!(active.len(), 1, "{tokens}");
+    assert!(
+        token.contains(active[0]["id"].as_str().unwrap()),
+        "the app's token is still the active one"
+    );
+    std::fs::write(home.join(".cursor/mcp.json"), good).unwrap();
+
+    let out = run(&["connect", "--remove"]);
+    assert!(out.contains("Cursor: removed, token revoked"), "{out}");
+    let cursor: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap())
+            .unwrap();
+    assert!(cursor["mcpServers"].get("bamboo").is_none());
+    assert!(!run(&["token", "list"]).contains("cursor"));
+}
+
+#[test]
+fn service_install_writes_a_unit_that_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let data = format!("file://{}", dir.path().join("svc-data").display());
+    let run = |args: &[&str]| {
+        clean_cmd(args)
+            .env("HOME", &home)
+            .env("BAMBOO_STORAGE_URL", &data)
+            .output()
+            .unwrap()
+    };
+    let bad = run(&["service", "install", "--no-start", "--", "--stroage", "x"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid arguments"));
+
+    let printed = run(&[
+        "service",
+        "install",
+        "--print",
+        "--",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    let unit = String::from_utf8(printed.stdout).unwrap();
+    assert!(
+        unit.contains("--env-file") && unit.contains("serve"),
+        "{unit}"
+    );
+
+    let out = run(&[
+        "service",
+        "install",
+        "--no-start",
+        "--env",
+        "BAMBOO_STORAGE_URL",
+        "--",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (unit_path, env_path) = if cfg!(target_os = "macos") {
+        (
+            home.join("Library/LaunchAgents/bamboo.serve.plist"),
+            home.join("Library/Application Support/bamboo/bamboo.env"),
+        )
+    } else {
+        (
+            home.join(".config/systemd/user/bamboo.service"),
+            home.join(".config/bamboo/bamboo.env"),
+        )
+    };
+    assert!(unit_path.is_file());
+    let env_text = std::fs::read_to_string(&env_path).unwrap();
+    assert!(
+        env_text.contains(&format!("BAMBOO_STORAGE_URL={data}")),
+        "{env_text}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // The command the service runs: the storage comes only from the env file.
+    let mut cmd = clean_cmd(&[
+        "--env-file",
+        env_path.to_str().unwrap(),
+        "serve",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    cmd.env("HOME", &home);
+    let serve = start_ready(cmd);
+    drop(serve);
+    assert!(
+        dir.path().join("svc-data/part-01").is_dir(),
+        "storage came from the env file"
+    );
+
+    let out = run(&["service", "uninstall"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!unit_path.exists());
+    assert!(env_path.exists(), "the env file is kept");
+    let status = String::from_utf8(run(&["service", "status"]).stdout).unwrap();
+    assert!(status.contains("Not installed"), "{status}");
 }

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish = false
 
 [dependencies]
@@ -19,6 +20,7 @@ futures.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+ring.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
