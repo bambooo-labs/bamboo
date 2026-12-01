@@ -9,7 +9,7 @@ All memory is kept in a folder on your computer or in a cloud storage bucket (Am
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-cards-dark.svg">
-  <img alt="Bamboo on LongMemEval: 84.6% answer accuracy on LongMemEval-S with DeepSeek reading Bamboo's top 10 sessions, 91.0% with perfect memory (the same model given only the true evidence), 82.3% Recall@5, 70.9% Recall@5 at 1M tokens on LongMemEval-M (22.7% more than BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
+  <img alt="Bamboo on LongMemEval: 84.6% answer accuracy on LongMemEval-S with DeepSeek reading Bamboo's top 10 sessions, 91.0% with perfect memory (the same model given only the true evidence), all the evidence in the top 10 for 93.6% of questions with local semantic search (Ollama nomic-embed-text), 70.9% Recall@5 at 1M tokens on LongMemEval-M (22.7% more than BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
 </picture>
 
 ## Why Bamboo
@@ -130,7 +130,7 @@ We tested Bamboo on [LongMemEval](https://github.com/xiaowu0162/longmemeval), a 
   <img alt="Smooth line chart of retrieval recall on LongMemEval-S as more sessions are returned, Bamboo keyword search vs BM25. Bamboo: 76.4% in the top 3, 82.3% in the top 5, 89.3% in the top 10. BM25: 65.4%, 74.2% and 82.3%. At the top 10, Bamboo finds all the evidence for 8.5% more questions." src="docs/assets/bench-half-light.svg">
 </picture>
 
-The chart shows how often Bamboo's word search finds everything needed to answer, compared with the test's standard baseline (BM25). Looking at the 10 best results, Bamboo finds it all for **89.3%** of questions, against 82.3% for the baseline. With very long histories (about 1 million tokens) the gap grows: **70.9% against 57.8%** in the top 5. With meaning-based search turned on, plain vector search still does a little better than Bamboo's combined search in the top 5 (90.5% against 88.5%).
+The chart shows how often Bamboo's word search finds everything needed to answer, compared with the test's standard baseline (BM25). Looking at the 10 best results, Bamboo finds it all for **89.3%** of questions, against 82.3% for the baseline. With very long histories (about 1 million tokens) the gap grows: **70.9% against 57.8%** in the top 5. With meaning-based search running locally through Ollama (`nomic-embed-text`, no internet or API key needed), Bamboo's combined search finds all the evidence in the top 10 for **93.6%** of questions.
 
 Then an AI answered every question using what Bamboo found, and another AI graded the answers:
 
