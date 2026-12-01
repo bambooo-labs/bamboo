@@ -17,14 +17,21 @@ For the SDKs: Python 3.9 or later, and Node 18 or later (Node 22 to run the Type
 
 ## Before you open a pull request
 
-Run the same checks CI runs:
+Run the same checks CI runs. `cargo deny` and `cargo llvm-cov` are not part of cargo; install them once:
+
+```bash
+cargo install cargo-deny cargo-llvm-cov
+rustup component add llvm-tools-preview
+```
+
+Then:
 
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check                               # licenses and banned crates
-cargo llvm-cov --workspace --summary-only      # CI fails below 89% line coverage
+cargo llvm-cov --workspace --fail-under-lines 89   # fails below 89% line coverage, as CI does
 ```
 
 If you changed an SDK or the installer:
@@ -47,7 +54,7 @@ When coverage changes, update the badge in `README.md` and the per-crate table u
 - Everything is named Bamboo (`bamboo`); the old name `ogm` appears only in the upgrade notes.
 - Parser changes keep the expression depth limit, so deep input returns a `SYNTAX` error instead of crashing.
 
-The storage and architecture rules (one atomic write per statement, immutable history, one fenced writer per partition, visibility checked inside the planner) are in [`CLAUDE.md`](CLAUDE.md) and [`docs/REFERENCE.md`](docs/REFERENCE.md). A change that breaks one of them needs a design discussion first: open an issue.
+The storage and architecture rules (one atomic write per statement, immutable history, one fenced writer per partition, visibility checked inside the planner) are in [`docs/REFERENCE.md`](docs/REFERENCE.md); [`CLAUDE.md`](CLAUDE.md) has the short version. A change that breaks one of them needs a design discussion first: open an issue.
 
 ## Docs
 

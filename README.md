@@ -137,8 +137,8 @@ Then an AI answered every question using what Bamboo found, and another AI grade
 
 - [`docs/REFERENCE.md`](docs/REFERENCE.md): how Bamboo works inside, the full API, settings, and running it for a team or in the cloud.
 - [`bench/longmemeval`](bench/longmemeval/README.md): how the tests were run, and how to run them yourself.
-- To build from source: `cargo install --path crates/bamboo-cli` (Rust 1.89 or later).
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): how to build, test and send a pull request.
+- To build from source: `cargo install --path crates/bamboo-cli` (Rust 1.89 or later).
 
 ## License
 
