@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bamboo: shared memory for your AI agents and your team</title>
+<meta name="description" content="Bamboo gives all your AI agents, and your whole team, one shared memory. Self-host it for free, or let us run it for you with Bamboo Cloud.">
+<meta property="og:title" content="Bamboo: shared memory for your AI agents and your team">
+<meta property="og:description" content="What one AI learns, the others can recall, with dates and sources. No database to run.">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #F5F6F0; --surface: #FFFFFF; --ink: #13201A; --muted: #5A6A60; --line: #DCE3DC;
+    --green: #2E8B4F; --green-ink: #1F6B3A; --green-soft: #E1F0E5;
+    --deep: #12241A; --deep-2: #0B1711; --deep-line: #2A4434; --on-deep: #F2F6F0; --on-deep-muted: #A9BFB0; --mint: #7FD39B;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --radius: 20px; --max: 1120px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0F1A14; --surface: #16241C; --ink: #EAF1EC; --muted: #A2B5A8; --line: #27392E;
+      --green: #4CB070; --green-ink: #8FDCA8; --green-soft: #1C3326; --deep: #0A140F;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { scroll-behavior: smooth; }
+  body { background: var(--bg); color: var(--ink); font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; line-height: 1.55; -webkit-font-smoothing: antialiased; }
+  a { color: inherit; }
+  .wrap { max-width: var(--max); margin: 0 auto; padding: 0 24px; }
+  code, pre { font-family: var(--mono); }
+
+  /* nav */
+  header.nav { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+  .nav .wrap { display: flex; align-items: center; gap: 28px; height: 64px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 20px; text-decoration: none; letter-spacing: -0.3px; }
+  .brand img { width: 20px; height: 26px; }
+  .nav nav { display: flex; gap: 22px; margin-left: auto; font-size: 15px; font-weight: 500; color: var(--muted); }
+  .nav nav a { text-decoration: none; }
+  .nav nav a:hover { color: var(--ink); }
+  .btn { display: inline-flex; align-items: center; gap: 8px; border-radius: 999px; padding: 11px 20px; font-weight: 700; font-size: 15px; text-decoration: none; border: 2px solid transparent; transition: transform .15s ease, background .15s ease; }
+  .btn:hover { transform: translateY(-1px); }
+  .btn-primary { background: var(--green); color: #fff; }
+  .btn-ghost { border-color: var(--line); color: var(--ink); }
+  .nav .btn { padding: 8px 16px; font-size: 14px; }
+
+  /* hero */
+  .hero { padding-top: 88px; padding-bottom: 72px; }
+  .eyebrow { font-size: 13px; font-weight: 700; letter-spacing: 2px; text-transform: uppercase; color: var(--green-ink); }
+  .hero h1 { font-size: clamp(40px, 6.4vw, 76px); line-height: 1.02; letter-spacing: -2.5px; font-weight: 800; margin-top: 16px; max-width: 900px; }
+  .hero h1 em { font-style: normal; color: var(--green); }
+  .hero p.lead { font-size: clamp(18px, 2.2vw, 22px); color: var(--muted); max-width: 680px; margin-top: 22px; }
+  .hero .cta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 34px; }
+  .hero .install { margin-top: 30px; display: inline-flex; align-items: center; gap: 12px; background: var(--deep); color: var(--on-deep); border-radius: 14px; padding: 14px 18px; font-family: var(--mono); font-size: 14px; max-width: 100%; overflow-x: auto; }
+  .hero .install span { color: var(--mint); }
+
+  /* stats strip */
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-top: 56px; }
+  .stat { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px 22px 20px; }
+  .stat b { display: block; font-size: 36px; font-weight: 800; letter-spacing: -1px; color: var(--green); }
+  .stat span { font-size: 14px; color: var(--muted); }
+
+  section { padding: 80px 0; }
+  section h2 { font-size: clamp(30px, 4vw, 46px); line-height: 1.08; letter-spacing: -1.4px; font-weight: 800; margin-top: 12px; max-width: 760px; }
+  section .sub { color: var(--muted); font-size: 18px; max-width: 680px; margin-top: 14px; }
+
+  /* features */
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 40px; }
+  .feature { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 26px; }
+  .feature .ic { width: 42px; height: 42px; border-radius: 12px; background: var(--green-soft); color: var(--green-ink); display: grid; place-items: center; }
+  .feature .ic svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .feature h3 { font-size: 19px; margin-top: 16px; letter-spacing: -0.3px; }
+  .feature p { color: var(--muted); margin-top: 8px; font-size: 15.5px; }
+
+  /* how it works (dark) */
+  .dark { background: var(--deep); color: var(--on-deep); }
+  .dark .eyebrow { color: var(--mint); }
+  .dark .sub { color: var(--on-deep-muted); }
+  .how { display: grid; grid-template-columns: 1fr 1.1fr; gap: 40px; align-items: center; margin-top: 8px; }
+  .steps { list-style: none; display: grid; gap: 18px; margin-top: 28px; }
+  .steps li { display: grid; grid-template-columns: 36px 1fr; gap: 14px; }
+  .steps li i { font-style: normal; width: 36px; height: 36px; border-radius: 50%; background: var(--green); display: grid; place-items: center; font-weight: 800; }
+  .steps b { display: block; font-size: 17px; }
+  .steps span { color: var(--on-deep-muted); font-size: 15px; }
+  .terminal { background: var(--deep-2); border: 1px solid var(--deep-line); border-radius: var(--radius); padding: 24px 26px; font-family: var(--mono); font-size: 14px; line-height: 1.7; color: #DCE8DF; overflow-x: auto; }
+  .terminal .c { color: #8FA89A; } .terminal .p { color: var(--mint); } .terminal .n { color: #F2C66D; }
+
+  /* pricing */
+  .pricing { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-top: 40px; align-items: stretch; }
+  .plan { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 26px 24px; display: flex; flex-direction: column; }
+  .plan.featured { border: 2px solid var(--green); box-shadow: 0 10px 30px -18px rgba(46,139,79,.55); }
+  .plan .tag { align-self: flex-start; font-size: 12px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; background: var(--green-soft); color: var(--green-ink); padding: 4px 10px; border-radius: 999px; }
+  .plan h3 { font-size: 20px; margin-top: 14px; }
+  .plan .price { font-size: 38px; font-weight: 800; letter-spacing: -1px; margin-top: 10px; }
+  .plan .price small { font-size: 15px; font-weight: 500; color: var(--muted); letter-spacing: 0; }
+  .plan .who { color: var(--muted); font-size: 14.5px; margin-top: 4px; min-height: 44px; }
+  .plan ul { list-style: none; margin: 18px 0 24px; display: grid; gap: 9px; font-size: 14.5px; }
+  .plan li { padding-left: 24px; position: relative; }
+  .plan li::before { content: ""; position: absolute; left: 2px; top: 7px; width: 12px; height: 7px; border-left: 2.5px solid var(--green); border-bottom: 2.5px solid var(--green); transform: rotate(-45deg); }
+  .plan .btn { margin-top: auto; justify-content: center; }
+  .note { margin-top: 18px; font-size: 14px; color: var(--muted); }
+
+  /* early access */
+  .access { background: var(--green); color: #fff; border-radius: 28px; padding: 52px; display: grid; grid-template-columns: 1.4fr 1fr; gap: 32px; align-items: center; }
+  .access h2 { color: #fff; margin-top: 0; }
+  .access p { color: #E3F4E8; font-size: 17px; margin-top: 12px; }
+  .access .btn { background: #fff; color: #1F6B3A; justify-self: start; }
+  .access ul { list-style: none; display: grid; gap: 10px; font-size: 15.5px; color: #F1FAF3; }
+
+  footer { border-top: 1px solid var(--line); padding: 36px 0 48px; color: var(--muted); font-size: 14px; }
+  footer .wrap { display: flex; gap: 24px; flex-wrap: wrap; align-items: center; }
+  footer nav { display: flex; gap: 18px; margin-left: auto; flex-wrap: wrap; }
+
+  @media (max-width: 960px) {
+    .stats, .pricing { grid-template-columns: repeat(2, 1fr); }
+    .grid3 { grid-template-columns: 1fr 1fr; }
+    .how, .access { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    .nav nav { display: none; }
+    .nav .btn { margin-left: auto; }
+    .stats, .pricing, .grid3 { grid-template-columns: 1fr; }
+    .hero { padding-top: 56px; padding-bottom: 48px; }
+    section { padding: 56px 0; }
+    .access { padding: 32px 24px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="#"><img src="assets/bamboo-mark.svg" alt="">Bamboo</a>
+    <nav>
+      <a href="#features">Features</a>
+      <a href="#how">How it works</a>
+      <a href="#pricing">Pricing</a>
+      <a href="https://github.com/bambooo-labs/bamboo/blob/main/docs/REFERENCE.md">Docs</a>
+      <a href="https://github.com/bambooo-labs/bamboo">GitHub</a>
+    </nav>
+    <a class="btn btn-primary" href="#early-access">Get Cloud early access</a>
+  </div>
+</header>
+
+<main>
+  <div class="wrap hero">
+    <div class="eyebrow">Memory for AI agents</div>
+    <h1>Shared memory for your <em>AI agents</em> and your <em>team</em>.</h1>
+    <p class="lead">AI assistants forget everything when a conversation ends, and each tool remembers on its own. Bamboo gives all of them one shared memory. Claude, Cursor, ChatGPT and your own agents save what matters, and recall it later with dates and sources.</p>
+    <div class="cta">
+      <a class="btn btn-primary" href="#early-access">Get Cloud early access</a>
+      <a class="btn btn-ghost" href="#self-host">Self-host for free</a>
+    </div>
+    <div class="install"><span>$</span> brew tap bambooo-labs/tap &amp;&amp; brew install bamboo</div>
+
+    <div class="stats">
+      <div class="stat"><b>84.6%</b><span>correct answers on LongMemEval (perfect memory: 91.0%)</span></div>
+      <div class="stat"><b>89.3%</b><span>of questions get all the evidence in the top 10 (BM25 baseline: 82.3%)</span></div>
+      <div class="stat"><b>70.9%</b><span>with ~1M tokens of history, top 5 (BM25 baseline: 57.8%)</span></div>
+      <div class="stat"><b>1.6 ms</b><span>median query time</span></div>
+    </div>
+  </div>
+
+  <section id="features">
+    <div class="wrap">
+      <div class="eyebrow">Why Bamboo</div>
+      <h2>One memory, every agent, the whole team.</h2>
+      <p class="sub">What one AI learns, the others can recall. Each memory is private, shared with a team, or shared with the whole company.</p>
+      <div class="grid3">
+        <div class="feature"><div class="ic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h11l-3-3M17 17H6l3 3"/></svg></div><h3>Works with your AI tools</h3><p>Claude Desktop, Claude Code, Cursor, VS Code, ChatGPT or your own code. <code>bamboo connect</code> sets up the apps on your computer in one step.</p></div>
+        <div class="feature"><div class="ic"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg></div><h3>Finds the right facts</h3><p>Searches by words, by meaning and by how facts connect, then returns a short, numbered list your AI can quote.</p></div>
+        <div class="feature"><div class="ic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg></div><h3>Keeps history</h3><p>When a fact changes, the old version is kept, so you can still ask what was true last month.</p></div>
+        <div class="feature"><div class="ic"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14a6.5 6.5 0 0 1 3 6"/></svg></div><h3>Private, team or company</h3><p>Every memory has a visibility. Each person and each AI gets its own key, and Bamboo checks access on every search.</p></div>
+        <div class="feature"><div class="ic"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg></div><h3>No database to run</h3><p>Memory lives in a folder or a storage bucket (S3, R2). Cheap to keep, simple to back up.</p></div>
+        <div class="feature"><div class="ic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg></div><h3>Fast</h3><p>A 1.6 ms median query, so memory never slows your agent down.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="how" class="dark">
+    <div class="wrap how">
+      <div>
+        <div class="eyebrow">How it works</div>
+        <h2>Two tools: remember and recall.</h2>
+        <ol class="steps">
+          <li><i>1</i><div><b>Connect your AI apps</b><span>Over MCP, or plain HTTP with Python and TypeScript libraries.</span></div></li>
+          <li><i>2</i><div><b>Your AI remembers facts</b><span>One clear sentence at a time, with who or what it is about.</span></div></li>
+          <li><i>3</i><div><b>Any AI recalls them later</b><span>The facts that matter, with dates and sources, ready for the prompt.</span></div></li>
+        </ol>
+      </div>
+      <div class="terminal">
+<div><span class="p">❯</span> recall "why did checkout-api return ERR_504?"</div>
+<br>
+<div class="c">&lt;memory facts="2"&gt;</div>
+<div><span class="n">[1]</span> Alex raised the checkout-api timeout to 30 seconds after ERR_504</div>
+<div class="c">&nbsp;&nbsp;&nbsp;&nbsp;2026-11-28 · about: checkout-api</div>
+<div><span class="n">[2]</span> ERR_504 started after the payments-db failover</div>
+<div class="c">&nbsp;&nbsp;&nbsp;&nbsp;2026-11-20 · source: #payments</div>
+<div class="c">&lt;/memory&gt;</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="pricing">
+    <div class="wrap">
+      <div class="eyebrow">Pricing</div>
+      <h2>Run it yourself, or let us run it for you.</h2>
+      <p class="sub">Bamboo is free to self-host. Bamboo Cloud is the same Bamboo, hosted for you on a secure HTTPS address, with nothing to install or look after.</p>
+      <div class="pricing">
+        <div class="plan" id="self-host">
+          <span class="tag">Free forever</span>
+          <h3>Self-hosted</h3>
+          <div class="price">$0</div>
+          <div class="who">On your computer, your server or your bucket.</div>
+          <ul>
+            <li>Every feature in the code</li>
+            <li>Your machine, S3 or R2</li>
+            <li>Unlimited memories</li>
+            <li>Community support on GitHub</li>
+          </ul>
+          <a class="btn btn-ghost" href="https://github.com/bambooo-labs/bamboo#get-started">Install</a>
+        </div>
+        <div class="plan featured">
+          <span class="tag">Early access</span>
+          <h3>Cloud Pro</h3>
+          <div class="price">$19<small> / month</small></div>
+          <div class="who">For one person and all their AI tools.</div>
+          <ul>
+            <li>Hosted memory on a private HTTPS address</li>
+            <li>Connects to ChatGPT and other online assistants</li>
+            <li>Up to 100,000 memories</li>
+            <li>Meaning-based search included</li>
+            <li>Managed backups and upgrades</li>
+          </ul>
+          <a class="btn btn-primary" href="#early-access">Join early access</a>
+        </div>
+        <div class="plan">
+          <span class="tag">Early access</span>
+          <h3>Cloud Team</h3>
+          <div class="price">$12<small> / user / month</small></div>
+          <div class="who">Shared memory for a team, from 3 users.</div>
+          <ul>
+            <li>Everything in Cloud Pro</li>
+            <li>Private, team and company memories</li>
+            <li>A key for every person and AI</li>
+            <li>Up to 1 million memories</li>
+            <li>Email support</li>
+          </ul>
+          <a class="btn btn-ghost" href="#early-access">Join early access</a>
+        </div>
+        <div class="plan">
+          <span class="tag">Custom</span>
+          <h3>Enterprise</h3>
+          <div class="price">Let’s talk</div>
+          <div class="who">For companies with their own requirements.</div>
+          <ul>
+            <li>Memory in your own bucket and region</li>
+            <li>Custom limits</li>
+            <li>Priority support</li>
+            <li>Custom terms</li>
+          </ul>
+          <a class="btn btn-ghost" href="#early-access">Contact us</a>
+        </div>
+      </div>
+      <p class="note">Cloud prices are early-access prices and may change before launch. Self-hosted Bamboo stays free.</p>
+    </div>
+  </section>
+
+  <section id="early-access" style="padding-top:20px">
+    <div class="wrap">
+      <div class="access">
+        <div>
+          <h2>Bamboo Cloud is coming.</h2>
+          <p>Tell us what you’d use it for and we’ll invite you as soon as there’s a spot. Early-access teams help shape the product and keep their early price.</p>
+          <p style="margin-top:28px"><a class="btn" href="https://github.com/bambooo-labs/bamboo/issues/new?template=cloud-early-access.yml">Request early access</a></p>
+        </div>
+        <ul>
+          <li>✓ No credit card to join the list</li>
+          <li>✓ Same Bamboo you can self-host, so no lock-in</li>
+          <li>✓ Move between Cloud and self-hosted at any time</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <a class="brand" href="#"><img src="assets/bamboo-mark.svg" alt="">Bamboo</a>
+    <span>Free to use · Elastic License 2.0</span>
+    <nav>
+      <a href="https://github.com/bambooo-labs/bamboo">GitHub</a>
+      <a href="https://github.com/bambooo-labs/bamboo/blob/main/docs/REFERENCE.md">Docs</a>
+      <a href="https://github.com/bambooo-labs/bamboo/blob/main/bench/longmemeval/README.md">Benchmarks</a>
+      <a href="https://github.com/bambooo-labs/bamboo/blob/main/CONTRIBUTING.md">Contribute</a>
+    </nav>
+  </div>
+</footer>
+
+</body>
+</html>

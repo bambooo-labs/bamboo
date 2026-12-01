@@ -1,0 +1,44 @@
+name: Bamboo Cloud early access
+description: Ask for an invitation to Bamboo Cloud, the hosted version of Bamboo.
+title: "Cloud early access: "
+labels: ["cloud-early-access"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for your interest in Bamboo Cloud. We'll reply on this issue when there's a spot for you.
+
+        **This issue is public.** Please don't share email addresses, keys or anything private here.
+  - type: dropdown
+    id: plan
+    attributes:
+      label: Which plan are you interested in?
+      options:
+        - Cloud Pro (one person)
+        - Cloud Team (shared team memory)
+        - Enterprise
+        - Not sure yet
+    validations:
+      required: true
+  - type: input
+    id: team-size
+    attributes:
+      label: How many people would use it?
+      placeholder: "e.g. just me, 5, 40"
+  - type: checkboxes
+    id: tools
+    attributes:
+      label: Which AI tools would you connect?
+      options:
+        - label: Claude (Desktop or Code)
+        - label: ChatGPT
+        - label: Cursor
+        - label: VS Code
+        - label: Our own agents (Python or TypeScript)
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What would you use shared memory for?
+      placeholder: "e.g. keep our support agents and engineers working from the same facts"
+    validations:
+      required: true
