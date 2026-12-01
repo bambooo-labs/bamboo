@@ -63,7 +63,8 @@ Integration tests per phase: `crates/bamboo-storage/tests/gate2.rs`, `crates/bam
 ## Commits
 
 - Commit as the repository owner, never as Claude: before the first commit, set `git config user.name` and `user.email` to the author of the owner's own commits on `main` (for example the `Initial commit`).
-- Do not add `Co-Authored-By: Claude` or `Claude-Session:` lines to commit messages.
+- Do not add `Co-Authored-By: Claude` or `Claude-Session:` lines to commit messages, or a Claude footer or session link to pull request descriptions.
+- `.claude/settings.json` enforces both: it turns off Claude's commit and PR attribution, and a `SessionStart` hook (`.claude/hooks/owner-git-identity.sh`) sets the git identity from the history of `main`, so no name or email is stored in the repository.
 
 ## Docs
 
