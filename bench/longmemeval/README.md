@@ -84,6 +84,37 @@ What this shows:
 
 Median query time per question (~48 sessions, in memory): Bamboo `memory.vector` 0.9 ms, `memory.keyword` 1.6 ms, `memory.recall` 4.3 ms. The plain baseline's 0.1 ms is a NumPy dot product over preloaded vectors, not a database query, so it is not comparable. Embedding the 18,863 distinct texts took 54 minutes on 4 vCPUs. Numbers are in `results/vector_results.json`.
 
+### Local semantic search with Ollama (`nomic-embed-text`)
+
+The same test with a model that runs fully offline: `nomic-embed-text` (768 dimensions) served by [Ollama](https://ollama.com) 0.40.19 on CPU. `embed_endpoint.py` calls Ollama's OpenAI-compatible `POST /v1/embeddings` exactly as Bamboo's server-side embedder does when `BAMBOO_EMBEDDING_URL=ollama`: plain text, without the `search_query:` / `search_document:` prefixes the model was trained with, and long sessions truncated by Ollama to the model's context. So this measures Bamboo with Ollama as it works today.
+
+| System | Recall_all@1 | @3 | @5 | @10 | @30 | NDCG@5 | NDCG@10 | Recall_any@5 |
+|---|---|---|---|---|---|---|---|---|
+| LongMemEval `flat-bm25` | 17.9% | 65.4% | 74.2% | 82.3% | 95.7% | 77.1% | 79.4% | 88.8% |
+| Bamboo `memory.keyword` | 21.7% | 76.4% | 82.3% | 89.3% | 97.4% | 85.6% | 87.2% | 94.3% |
+| Plain vector search | 21.5% | 68.7% | 78.8% | 88.3% | 97.4% | 81.5% | 83.5% | 93.1% |
+| Bamboo `memory.vector` | 21.5% | 68.7% | 79.0% | 88.3% | 97.1% | 81.5% | 83.5% | 93.1% |
+| **Bamboo `memory.recall` (hybrid)** | **23.2%** | **77.8%** | **85.9%** | **93.6%** | **99.3%** | **87.8%** | **89.6%** | **94.8%** |
+
+Recall_all@5 by question type:
+
+| Question type | n | `flat-bm25` | Bamboo keyword | Plain vector | Bamboo vector | Bamboo hybrid |
+|---|---|---|---|---|---|---|
+| single-session-user | 64 | 93.8% | 100.0% | 87.5% | 87.5% | 96.9% |
+| single-session-assistant | 5 | 80.0% | 100.0% | 100.0% | 100.0% | 100.0% |
+| single-session-preference | 30 | 70.0% | 76.7% | 90.0% | 90.0% | 83.3% |
+| multi-session | 121 | 56.2% | 68.6% | 69.4% | 69.4% | 78.5% |
+| knowledge-update | 72 | 95.8% | 97.2% | 91.7% | 93.1% | 95.8% |
+| temporal-reasoning | 127 | 70.1% | 78.7% | 72.4% | 72.4% | 81.9% |
+
+What this shows:
+
+- **With nomic, the hybrid is clearly the best Bamboo mode.** It finds all the evidence in the top 10 for **93.6%** of questions (top 5: 85.9%), ahead of keywords alone (89.3% / 82.3%) and nomic vectors alone (88.3% / 79.0%). Unlike with `bge-base`, fusing BM25 with the vectors helps at every cut-off, most on multi-session (78.5% vs 69.4%) and temporal-reasoning (81.9% vs 72.4%) questions.
+- **nomic alone is weaker than `bge-base` here** (79.0% vs 90.9% at top 5), and below keywords. The missing task prefixes are a likely cause; adding them to Bamboo's embedder is not yet measured.
+- **Query time is unchanged:** median 0.9 ms for `memory.vector` and 4.0 ms for `memory.recall` per question. Embedding the 18,863 distinct texts took 93 minutes on 4 vCPUs (about 3 to 8 sessions a second, slower for longer sessions).
+
+Numbers are in `results/nomic_results.json`.
+
 ## Recall vs conversation length
 
 How does retrieval hold up as history grows? `length_sweep.py` rebuilds every question's history at fixed token budgets. Each budget keeps all evidence sessions and fills the rest with the question's other sessions, in a fixed random order, so each budget is a superset of the smaller ones. The histories are sampled from `LongMemEval_M` (cleaned), whose full histories are about 1M tokens (counted with GPT-4o's tokenizer over every user and assistant message). Results are for one document per session, over the 419 scored questions; raw numbers are in `results/retrieval_results.json`.
@@ -163,7 +194,7 @@ It has been run end to end on all 500 questions against a local stand-in for the
 
 ## Not yet measured
 
-- **Vectors at turn level and on `LongMemEval_M`.** The session corpus above is measured; turns (~94k texts) and the 1M-token sweep need longer embedding runs. Bamboo stores and searches vectors but does not compute them yet; `embed_local.py` (local) and `embed_openai.py` (API) produce them.
+- **Vectors at turn level and on `LongMemEval_M`.** The session corpus above is measured; turns (~94k texts) and the 1M-token sweep need longer embedding runs. For the benchmark, `embed_local.py` (fastembed), `embed_endpoint.py` (any OpenAI-compatible endpoint, such as Ollama) and `embed_openai.py` (OpenAI API) produce them.
 - **Graph expansion and `memory.invalidate`.** Raw transcripts contain no entities or supersession links. Measuring these needs an LLM extraction step first.
 - **Answer accuracy with GPT-4o**, LongMemEval's standard answering and grading model. `qa/run_qa.sh` is ready and tested end to end; it needs OpenAI credits. Accuracy with DeepSeek has been measured; see above.
 
@@ -201,6 +232,15 @@ for s in dense bamboo_vector bamboo_hybrid; do venv/bin/python score.py /path/to
 ```
 
 `HF_HUB_DISABLE_XET=1` makes the model download use plain HTTPS, which helps behind restrictive proxies.
+
+With local Ollama embeddings (`nomic-embed-text`, as Bamboo's `BAMBOO_EMBEDDING_URL=ollama` uses them):
+
+```bash
+ollama pull nomic-embed-text            # with `ollama serve` running
+python embed_endpoint.py out/emb_nomic_session.bin out/corpus_session.jsonl --model nomic-embed-text
+```
+
+Then run `baseline_dense.py`, `bamboo-bench --mode vector` and `--mode recall` with `--embeddings out/emb_nomic_session.bin`, and score as above.
 
 With OpenAI embeddings instead (needs an OpenAI key with credits):
 
@@ -259,11 +299,12 @@ venv/bin/python qa/summarize_qa.py out/qa_deepseek/eval-results.jsonl data/longm
 | `baseline_bm25.py` | LongMemEval's `flat-bm25`, reproduced without its torch and multi-GPU harness. |
 | `embed_openai.py` | Embedding cache builder with the OpenAI API (de-duplicates texts, resumable, standard library only). |
 | `embed_local.py` | The same cache from a local ONNX embedding model (fastembed; default `BAAI/bge-base-en-v1.5`), no API key. |
+| `embed_endpoint.py` | The same cache from any OpenAI-compatible embeddings endpoint (Ollama, LM Studio, vLLM), called exactly as Bamboo's server-side embedder calls it. |
 | `baseline_dense.py` | Plain vector search: exact float32 cosine top-k, written as rankings for `score.py`. |
 | `lme_common.py` | Shared corpus construction and scoring helpers. |
 | `length_sweep.py` | Rebuilds each history at nested token budgets, always keeping the evidence sessions. |
 | `baseline_bm25_prepared.py` | LongMemEval's `flat-bm25` over any prepared corpus, written as rankings for `score.py`. |
-| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` holds the vector comparison. |
+| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` and `results/nomic_results.json` hold the vector comparisons. |
 | `qa/run_qa.sh` | Answer accuracy: retrieval log, then LongMemEval's reader and GPT-4o judge, then a summary. `--mock` runs it for free and estimates the cost. |
 | `qa/make_retrieval_log.py` | Converts Bamboo rankings into LongMemEval's retrieval-log format. |
 | `qa/summarize_qa.py` | Overall, task-averaged and per-type accuracy (as `print_qa_metrics.py` computes them). |
