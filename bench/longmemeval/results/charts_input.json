@@ -54,9 +54,9 @@
       "bench": "LongMemEval-S \u00b7 same model"
     },
     {
-      "value": "82.3%",
-      "label": "Recall@5, all evidence found",
-      "bench": "LongMemEval-S"
+      "value": "93.6%",
+      "label": "Evidence in top 10, local semantic",
+      "bench": "LongMemEval-S \u00b7 Ollama nomic"
     },
     {
       "value": "70.9%",
