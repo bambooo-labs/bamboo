@@ -1,9 +1,9 @@
-# Bamboo — long-term memory for AI
+# Bamboo — shared memory for your AI agents and your team
 
 [![Coverage](https://img.shields.io/badge/coverage-89.9%25-97ca00)](docs/REFERENCE.md#coverage)
 [![License](https://img.shields.io/badge/license-Elastic--2.0-007ec6)](LICENSE)
 
-AI assistants forget everything when a conversation ends. **Bamboo remembers for them.** Your AI saves the facts worth keeping, and later, when a question comes up, Bamboo hands back the facts that matter, with their dates and sources.
+AI assistants forget everything when a conversation ends, and each tool remembers on its own. **Bamboo gives all your AI agents, and your whole team, one shared memory.** Claude, Cursor, ChatGPT and your own agents save the facts worth keeping, and when a question comes up, Bamboo hands back the facts that matter, with their dates and sources.
 
 All memory is kept in a folder on your computer or in a cloud storage bucket (Amazon S3, Cloudflare R2 and similar). There is no database to set up.
 
@@ -14,22 +14,30 @@ All memory is kept in a folder on your computer or in a cloud storage bucket (Am
 
 ## Why Bamboo
 
-1. **Works with the AI tools you already use.** Claude Desktop, Claude Code, Cursor, VS Code, ChatGPT, or your own code. One command connects the apps on your computer.
-2. **Finds the right facts.** It searches by words, by meaning and by how facts are connected, then returns a short, numbered list your AI can quote.
-3. **Keeps history.** When a fact changes, the old version is kept, so you can still ask what was true last month.
-4. **Private, or shared when you choose.** Each memory is private, shared with a team, or shared with the whole company.
+1. **One memory for every agent and teammate.** What one AI learns, the others can recall. Each memory is private, shared with a team, or shared with the whole company.
+2. **Works with the AI tools you already use.** Claude Desktop, Claude Code, Cursor, VS Code, ChatGPT, or your own code. One command connects the apps on your computer.
+3. **Finds the right facts.** It searches by words, by meaning and by how facts are connected, then returns a short, numbered list your AI can quote.
+4. **Keeps history.** When a fact changes, the old version is kept, so you can still ask what was true last month.
 5. **Cheap to run.** A storage bucket costs very little, and there are no database servers to look after.
 
 ## Get started
 
-**1. Install** with [Homebrew](https://brew.sh), on macOS or Linux (including Ubuntu):
+**1. Install**
+
+On **macOS**, with [Homebrew](https://brew.sh):
 
 ```bash
 brew tap bambooo-labs/tap
 brew install bamboo
 ```
 
-No Homebrew? `curl -fsSL https://raw.githubusercontent.com/bambooo-labs/bamboo/main/install.sh | sh` does the same.
+On **Ubuntu** (and other Linux):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bambooo-labs/bamboo/main/install.sh | sh
+```
+
+The script checks the download and installs `bamboo` in `~/.local/bin`. To run Bamboo as a system service instead, install the `.deb` from the [latest release](https://github.com/bambooo-labs/bamboo/releases/latest): `sudo apt install ./bamboo_*.deb`, then `sudo systemctl enable --now bamboo`.
 
 **2. Start it:**
 
@@ -37,7 +45,7 @@ No Homebrew? `curl -fsSL https://raw.githubusercontent.com/bambooo-labs/bamboo/m
 bamboo serve
 ```
 
-That's all the setup: no config file needed. Memory is saved on your computer. To keep Bamboo running in the background and start it every time you log in, run `brew services start bamboo` instead (or `bamboo service install` if you used the script).
+That's all the setup: no config file needed. Memory is saved on your computer. To keep Bamboo running in the background and start it every time you log in, run `brew services start bamboo` on macOS or `bamboo service install` on Ubuntu instead.
 
 **3. Connect your AI apps:**
 

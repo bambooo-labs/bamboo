@@ -60,6 +60,10 @@ Integration tests per phase: `crates/bamboo-storage/tests/gate2.rs`, `crates/bam
 - New behaviour gets tests; keep tests offline (in-memory or temp-dir storage).
 - Parser changes must keep the depth limit (`MAX_DEPTH` 256) so deep input returns a `SYNTAX` error instead of overflowing the stack. `AND`/`OR`/`XOR` chains are built as balanced trees (`⌈log2 n⌉` levels); other operator chains count one level per link.
 
+## Commits
+
+- Do not add `Co-Authored-By: Claude` or `Claude-Session:` lines to commit messages, or a Claude footer or session link to pull request descriptions.
+
 ## Docs
 
 - `README.md` is a short landing page: metric cards, five advantages, the benchmark chart and answer-accuracy table, setup. Keep internals out of it.
