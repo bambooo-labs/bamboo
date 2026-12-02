@@ -115,6 +115,16 @@ What this shows:
 
 Numbers are in `results/nomic_results.json`.
 
+Recall_all at every cut-off (the README chart uses 3, 6, 9, 12 and 15):
+
+| Sessions returned | 3 | 6 | 9 | 10 | 12 | 15 | 20 | 25 | 30 |
+|---|---|---|---|---|---|---|---|---|---|
+| LongMemEval `flat-bm25` | 65.4% | 77.3% | 80.7% | 82.3% | 84.2% | 85.2% | 90.0% | 92.1% | 95.7% |
+| Bamboo `memory.keyword` | 76.4% | 84.0% | 87.8% | 89.3% | 90.9% | 91.6% | 93.1% | 95.0% | 97.4% |
+| **Bamboo `memory.recall` (hybrid, nomic)** | **77.8%** | **88.1%** | **92.1%** | **93.6%** | **95.0%** | **96.4%** | **97.9%** | **98.6%** | **99.3%** |
+
+The hybrid leads `flat-bm25` by 9.8 to 13.1 points at every cut-off from 2 to 15 sessions, then the gap narrows as both approach 100% (at 50 sessions every session is returned). `results/recall_by_k.json` has every cut-off from 1 to 30, computed by `recall_by_k.py` from the same rankings.
+
 ## Recall vs conversation length
 
 How does retrieval hold up as history grows? `length_sweep.py` rebuilds every question's history at fixed token budgets. Each budget keeps all evidence sessions and fills the rest with the question's other sessions, in a fixed random order, so each budget is a superset of the smaller ones. The histories are sampled from `LongMemEval_M` (cleaned), whose full histories are about 1M tokens (counted with GPT-4o's tokenizer over every user and assistant message). Results are for one document per session, over the 419 scored questions; raw numbers are in `results/retrieval_results.json`.
@@ -242,6 +252,15 @@ python embed_endpoint.py out/emb_nomic_session.bin out/corpus_session.jsonl --mo
 
 Then run `baseline_dense.py`, `bamboo-bench --mode vector` and `--mode recall` with `--embeddings out/emb_nomic_session.bin`, and score as above.
 
+Recall_all at every cut-off from 1 to 30, for any set of rankings of the same corpus:
+
+```bash
+venv/bin/python recall_by_k.py /path/to/longmemeval out/corpus_session.jsonl results/recall_by_k.json \
+  bm25_longmemeval=out/baseline_bm25_session.jsonl \
+  bamboo_memory_keyword=out/bamboo_keyword_session.ranks.jsonl \
+  bamboo_memory_recall_hybrid_nomic=out/bamboo_hybrid_session.ranks.jsonl
+```
+
 With OpenAI embeddings instead (needs an OpenAI key with credits):
 
 ```bash
@@ -300,11 +319,12 @@ venv/bin/python qa/summarize_qa.py out/qa_deepseek/eval-results.jsonl data/longm
 | `embed_openai.py` | Embedding cache builder with the OpenAI API (de-duplicates texts, resumable, standard library only). |
 | `embed_local.py` | The same cache from a local ONNX embedding model (fastembed; default `BAAI/bge-base-en-v1.5`), no API key. |
 | `embed_endpoint.py` | The same cache from any OpenAI-compatible embeddings endpoint (Ollama, LM Studio, vLLM), called exactly as Bamboo's server-side embedder calls it. |
+| `recall_by_k.py` | Recall_all at every cut-off from 1 to 30 for several rankings, scored with `eval_utils.py` exactly as `score.py` does. |
 | `baseline_dense.py` | Plain vector search: exact float32 cosine top-k, written as rankings for `score.py`. |
 | `lme_common.py` | Shared corpus construction and scoring helpers. |
 | `length_sweep.py` | Rebuilds each history at nested token budgets, always keeping the evidence sessions. |
 | `baseline_bm25_prepared.py` | LongMemEval's `flat-bm25` over any prepared corpus, written as rankings for `score.py`. |
-| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` and `results/nomic_results.json` hold the vector comparisons. |
+| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` and `results/nomic_results.json` hold the vector comparisons, `results/recall_by_k.json` the per-cut-off recall. |
 | `qa/run_qa.sh` | Answer accuracy: retrieval log, then LongMemEval's reader and GPT-4o judge, then a summary. `--mock` runs it for free and estimates the cost. |
 | `qa/make_retrieval_log.py` | Converts Bamboo rankings into LongMemEval's retrieval-log format. |
 | `qa/summarize_qa.py` | Overall, task-averaged and per-type accuracy (as `print_qa_metrics.py` computes them). |

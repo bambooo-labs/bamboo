@@ -127,10 +127,10 @@ We tested Bamboo on [LongMemEval](https://github.com/xiaowu0162/longmemeval), a 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-half-dark.svg">
-  <img alt="Smooth line chart of retrieval recall on LongMemEval-S as more sessions are returned, Bamboo keyword search vs BM25. Bamboo: 76.4% in the top 3, 82.3% in the top 5, 89.3% in the top 10. BM25: 65.4%, 74.2% and 82.3%. At the top 10, Bamboo finds all the evidence for 8.5% more questions." src="docs/assets/bench-half-light.svg">
+  <img alt="Smooth line chart of retrieval recall on LongMemEval-S as more sessions are returned, Bamboo combined search (words and meaning, local nomic-embed-text) vs BM25. Bamboo: 77.8% in the top 3, 88.1% in the top 6, 92.1% in the top 9, 95.0% in the top 12, 96.4% in the top 15. BM25: 65.4%, 77.3%, 80.7%, 84.2% and 85.2%. At the top 15, Bamboo is 11.2 percentage points ahead." src="docs/assets/bench-half-light.svg">
 </picture>
 
-The chart shows how often Bamboo's word search finds everything needed to answer, compared with the test's standard baseline (BM25). Looking at the 10 best results, Bamboo finds it all for **89.3%** of questions, against 82.3% for the baseline. With very long histories (about 1 million tokens) the gap grows: **70.9% against 57.8%** in the top 5. With meaning-based search running locally through Ollama (`nomic-embed-text`, no internet or API key needed), Bamboo's combined search finds all the evidence in the top 10 for **93.6%** of questions. With the `bge-base` model instead, plain vector search still does a little better than Bamboo's combined search in the top 5 (90.5% against 88.5%).
+The chart shows how often Bamboo finds everything needed to answer, compared with the test's standard baseline (BM25). With meaning-based search running locally through Ollama (`nomic-embed-text`, no internet or API key needed), Bamboo's combined search stays about 11 points ahead: it finds it all in the top 10 for **93.6%** of questions and in the top 15 for **96.4%**, against 82.3% and 85.2% for the baseline. Word search alone reaches 89.3% in the top 10. With very long histories (about 1 million tokens) the gap grows: **70.9% against 57.8%** in the top 5. With the `bge-base` model instead, plain vector search still does a little better than Bamboo's combined search in the top 5 (90.5% against 88.5%).
 
 Then an AI answered every question using what Bamboo found, and another AI graded the answers:
 

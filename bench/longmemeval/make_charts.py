@@ -6,12 +6,16 @@
 RESULTS_JSON (written by the commands in README.md) holds:
   "recall_at_k": [{"k": int, "bamboo": float, "bm25": float}, ...]  recall_all@k, 0-1
   "recall_source": str
+  "combined_at_k": [{"k": int, "bamboo": float, "bm25": float}, ...]  recall_all@k, 0-1,
+                   Bamboo combined search (from results/recall_by_k.json)
+  "combined_source": str, "combined_label": str
   "cards": [{"value": str, "label": str, "bench": str}, ...]
   "curve": [{"tokens": int, "bamboo": float, "bm25": float}, ...]   recall@5, 0-1
   "curve_source": str
 
-Writes OUT_DIR/bench-half-{light,dark}.svg (the README chart: smooth Recall@k,
-top 3-10, with the relative gain at the last point), OUT_DIR/bench-length-{light,dark}.svg
+Writes OUT_DIR/bench-half-{light,dark}.svg (the README chart: smooth Recall@k
+of Bamboo's combined search vs BM25, top 3-15, with the gap in percentage
+points at the last point), OUT_DIR/bench-length-{light,dark}.svg
 (Recall@5 vs history length), OUT_DIR/bench-recall-{light,dark}.svg
 (Recall@k, top 1-50) and
 OUT_DIR/bench-cards-{light,dark}.svg. Each mode is its own selected palette
@@ -209,14 +213,14 @@ def monotone_path(pts):
 GRADIENT = {"light": ("#0ea5c6", "#2f6fe0", "#7c4ddb"), "dark": ("#38c6f0", "#4f7df3", "#8f63f5")}
 
 
-def half_chart(points, source, mode, t):
-    """Recall@k for k = 3..10 as two smooth curves on a 50-100% axis, with
-    each line's end value and Bamboo's relative gain at the last point."""
-    pts = [p for p in points if 3 <= p["k"] <= 10]
+def half_chart(points, source, label, mode, t):
+    """Recall@k for k = 3..15 as two smooth curves on a 50-100% axis, with
+    each line's end value and the gap in percentage points at the last point."""
+    pts = [p for p in points if 3 <= p["k"] <= 15]
     ymin = 0.5
     W, H = 790, 580
     left, right, top, bottom = 70, 630, 120, 500
-    xmax = 10
+    xmax = 15
 
     def X(k):
         return left + k / xmax * (right - left)
@@ -228,26 +232,27 @@ def half_chart(points, source, mode, t):
     bam = [(X(p["k"]), Y(p["bamboo"])) for p in pts]
     bm = [(X(p["k"]), Y(p["bm25"])) for p in pts]
     last = pts[-1]
-    # Relative gain, like the "+22.7%" card, from the rounded values shown
-    # so the labels agree: 89.3 / 82.3 - 1 = +8.5%.
-    gain = (round(last["bamboo"] * 100, 1) / round(last["bm25"] * 100, 1) - 1) * 100
+    # The gap in percentage points, from the rounded values shown so the
+    # labels agree: 96.4 - 85.2 = +11.2 pts.
+    gain = round(last["bamboo"] * 100, 1) - round(last["bm25"] * 100, 1)
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
          f'aria-label="Smooth line chart of Recall at k on LongMemEval-S. '
          + escape("; ".join(f"top {p['k']}: Bamboo {p['bamboo']*100:.1f}%, BM25 {p['bm25']*100:.1f}%" for p in pts))
-         + f". At top {last['k']}, Bamboo finds all the evidence for {gain:.1f}% more questions" + '">',
+         + f". At top {last['k']}, Bamboo is {gain:.1f} percentage points ahead" + '">',
          f'<defs><linearGradient id="bamboo-{mode}" gradientUnits="userSpaceOnUse" x1="{left}" y1="0" x2="{right}" y2="0">'
          f'<stop offset="0" stop-color="{g[0]}"/><stop offset="0.45" stop-color="{g[1]}"/><stop offset="1" stop-color="{g[2]}"/>'
          f'</linearGradient></defs>',
          f'<rect x="0.5" y="0.5" width="{W-1}" height="{H-1}" rx="12" fill="{t["surface"]}" stroke="{t["border"]}"/>',
          f'<g font-family="{FONT}">',
          f'<text x="32" y="56" font-size="30" font-weight="500" fill="{t["ink"]}">Bamboo retrieval</text>',
-         f'<text x="32" y="82" font-size="13" fill="{t["ink2"]}">Questions with all evidence in the top k sessions · Bamboo keyword search vs BM25 · {escape(source)}</text>']
+         f'<text x="32" y="82" font-size="13" fill="{t["ink2"]}">Questions with all evidence in the top k sessions · {escape(source)}</text>',
+         f'<text x="32" y="102" font-size="13" fill="{t["ink2"]}">{escape(label)}</text>']
     # axes: thin, no grid, like a keynote slide
     o.append(f'<line x1="{left}" y1="{top-10}" x2="{left}" y2="{bottom}" stroke="{t["axis"]}" stroke-width="1.5"/>'
              f'<line x1="{left}" y1="{bottom}" x2="{right+20}" y2="{bottom}" stroke="{t["axis"]}" stroke-width="1.5"/>')
     for v in range(50, 101, 10):
         o.append(f'<text x="{left-10}" y="{Y(v/100)+4:.1f}" font-size="11" fill="{t["ink2"]}" text-anchor="end" style="font-variant-numeric: tabular-nums">{v}%</text>')
-    for k in range(0, xmax + 1, 2):
+    for k in range(0, xmax + 1, 3):
         o.append(f'<text x="{X(k):.1f}" y="{bottom+20}" font-size="11" fill="{t["ink2"]}" text-anchor="middle" style="font-variant-numeric: tabular-nums">{k}</text>')
     o.append(f'<text x="{(left+right)/2:.0f}" y="{bottom+44}" font-size="12" fill="{t["ink2"]}" text-anchor="middle">Sessions returned per question</text>')
     o.append(f'<text transform="translate(24 {(top+bottom)/2:.0f}) rotate(-90)" font-size="12" fill="{t["ink2"]}" text-anchor="middle">Evidence found</text>')
@@ -262,7 +267,7 @@ def half_chart(points, source, mode, t):
     # the gap at the end of the lines: dotted connector + relative gain
     (xb, yb), (xm, ym) = bam[-1], bm[-1]
     o.append(f'<line x1="{xb:.1f}" y1="{yb+8:.1f}" x2="{xm:.1f}" y2="{ym-8:.1f}" stroke="{t["ink"]}" stroke-width="2" stroke-dasharray="0.1 5" stroke-linecap="round"/>')
-    o.append(f'<text x="{xb-12:.1f}" y="{(yb + ym) / 2 + 6:.1f}" font-size="17" font-weight="600" fill="{t["ink"]}" text-anchor="end">+{gain:.1f}%</text>')
+    o.append(f'<text x="{xb-12:.1f}" y="{(yb + ym) / 2 + 6:.1f}" font-size="17" font-weight="600" fill="{t["ink"]}" text-anchor="end">+{gain:.1f} pts</text>')
     # series names and end values
     o.append(f'<text x="{xb+14:.1f}" y="{yb+6:.1f}" font-size="16" font-weight="600" fill="{t["ink"]}">Bamboo {last["bamboo"]*100:.1f}%</text>')
     o.append(f'<text x="{xm+14:.1f}" y="{ym+6:.1f}" font-size="16" font-weight="600" fill="{t["ink2"]}">BM25 {last["bm25"]*100:.1f}%</text>')
@@ -302,7 +307,7 @@ def main():
         with open(os.path.join(out_dir, f"bench-length-{mode}.svg"), "w") as f:
             f.write(length_chart(r["curve"], r["curve_source"], t))
         with open(os.path.join(out_dir, f"bench-half-{mode}.svg"), "w") as f:
-            f.write(half_chart(r["recall_at_k"], r["recall_source"], mode, t))
+            f.write(half_chart(r["combined_at_k"], r["combined_source"], r["combined_label"], mode, t))
         with open(os.path.join(out_dir, f"bench-recall-{mode}.svg"), "w") as f:
             f.write(recall_chart(r["recall_at_k"], r["recall_source"], t))
         with open(os.path.join(out_dir, f"bench-cards-{mode}.svg"), "w") as f:

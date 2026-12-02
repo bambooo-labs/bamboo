@@ -106,5 +106,34 @@
       "bamboo": 1.0,
       "bm25": 1.0
     }
+  ],
+  "combined_source": "LongMemEval_S, 419 questions",
+  "combined_label": "Bamboo combined search, words and meaning (local nomic-embed-text), vs BM25",
+  "combined_at_k": [
+    {
+      "k": 3,
+      "bamboo": 0.778,
+      "bm25": 0.654
+    },
+    {
+      "k": 6,
+      "bamboo": 0.881,
+      "bm25": 0.773
+    },
+    {
+      "k": 9,
+      "bamboo": 0.921,
+      "bm25": 0.807
+    },
+    {
+      "k": 12,
+      "bamboo": 0.95,
+      "bm25": 0.842
+    },
+    {
+      "k": 15,
+      "bamboo": 0.964,
+      "bm25": 0.852
+    }
   ]
 }
