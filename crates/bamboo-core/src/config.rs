@@ -420,7 +420,7 @@ pub const ENV_VARS: [(&str, &str); 17] = [
     ),
     (
         "BAMBOO_EMBEDDING_URL",
-        "embeddings endpoint: openai, ollama, or an OpenAI-compatible base URL",
+        "embeddings endpoint: ollama (nomic-embed-text) or a compatible base URL",
     ),
     ("BAMBOO_EMBEDDING_MODEL", "embedding model name"),
     (

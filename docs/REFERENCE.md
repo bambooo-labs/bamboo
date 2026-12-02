@@ -132,10 +132,10 @@ New entities and episodes get the memory's visibility. Retries with the same `id
 
 | Setting | Meaning |
 |---|---|
-| `url` / `BAMBOO_EMBEDDING_URL` | `openai` (`https://api.openai.com/v1`, model `text-embedding-3-small`), `ollama` (`http://127.0.0.1:11434/v1`, model `nomic-embed-text`), or the base URL of any OpenAI-compatible `/embeddings` API (LM Studio, vLLM, llama.cpp). Empty = off. |
+| `url` / `BAMBOO_EMBEDDING_URL` | `ollama` (`http://127.0.0.1:11434/v1`, model `nomic-embed-text`, run `ollama pull nomic-embed-text` first), or the base URL of another server with a compatible `/embeddings` API (LM Studio, vLLM, llama.cpp). Empty = off. |
 | `model` / `BAMBOO_EMBEDDING_MODEL` | Required for a custom URL. |
 | `BAMBOO_EMBEDDING_API_KEY` | Sent as `Authorization: Bearer`. Read only from the environment, never from the config file, and never logged. |
-| `send_dimensions` | Ask the model for `engine.default_vec_dims` dimensions (on for `openai`, whose models can shorten vectors). |
+| `send_dimensions` | Ask the model for `engine.default_vec_dims` dimensions (only for models that can shorten their vectors; off for `ollama`). |
 | `timeout_ms` | Per request, default 10,000. |
 | `BAMBOO_VECTOR_DIMS` | `engine.default_vec_dims` (default 768). Must match the model and cannot change once vectors are stored. |
 

@@ -204,7 +204,7 @@ pub async fn doctor(src: &Source, listen: &Listen) -> (String, bool) {
         Ok(None) => line(
             Status::Ok,
             "embeddings",
-            "off: recall uses keywords and the graph (set BAMBOO_EMBEDDING_URL=ollama or openai)",
+            "off: recall uses keywords and the graph (set BAMBOO_EMBEDDING_URL=ollama)",
         ),
         Ok(Some(e)) => {
             use bamboo_engine::embed::Embedder;
