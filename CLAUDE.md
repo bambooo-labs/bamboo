@@ -22,7 +22,7 @@ cargo llvm-cov --workspace --summary-only                # coverage, as CI runs 
 cargo run -p bamboo-cli -- serve                         # no config needed; data in the platform data folder
 cargo run -p bamboo-cli -- doctor                        # check config, storage, ports, exposure
 cargo run -p bamboo-cli -- token create my-agent         # issue a bearer token (stored hashed in the bucket)
-BAMBOO_EMBEDDING_URL=ollama cargo run -p bamboo-cli -- serve   # server-side embeddings with nomic-embed-text
+BAMBOO_EMBEDDING_URL=ollama cargo run -p bamboo-cli -- serve   # server-side embeddings (or `openai` + BAMBOO_EMBEDDING_API_KEY)
 ```
 
 SDKs (no dependencies; CI also runs them against a live `bamboo serve` with `BAMBOO_E2E_URL`):
