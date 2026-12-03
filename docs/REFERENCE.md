@@ -17,7 +17,7 @@ Technical reference for Bamboo (the `bamboo` binary): how it works, the HTTP API
 
 ```text
 crates/
-  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 13 prefixes, config, errors (no I/O)
+  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 14 prefixes, config, errors (no I/O)
   bamboo-index     tokenizer, BM25, 772-byte int8 vectors + AVX2/NEON kernels, RRF ranking (no I/O)
   bamboo-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
   bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
@@ -81,6 +81,7 @@ CALL memory.invalidate($old_id, $new_id, '2026-11-19T14:30:00Z') YIELD edge RETU
 | `POST /v1/cypher` | Runs one statement. Body fields: `query`, `params`, `partition` / `partitions` (`["*"]` = every partition you may access), `idempotency_key` (or an `Idempotency-Key` header), `temporal` (`"all"`, `"current"` or an RFC 3339 time), `as_of`, `min_seq`. |
 | `POST /v1/recall` | Prompt-ready recall (see [Recall for prompts](#recall-for-prompts)). Body fields: `query`, `vector`, `partition` / `partitions`, `k`, `token_budget`, `hops`, `as_of`, `min_seq`, `format` (`"json"` or `"text"`). |
 | `POST /v1/remember` | Text-only write (see [Text-only memory and embeddings](#text-only-memory-and-embeddings)). Body fields: `text`, `about`, `source`, `visibility`, `confidence`, `valid_from`, `supersedes`, `partition`, `idempotency_key` (or the header). |
+| `GET /v1/suggestions`, `POST /v1/suggestions`, `POST /v1/suggestions/{id}/approve`, `DELETE /v1/suggestions/{id}` | Suggested memories (see [Suggested memories](#suggested-memories)). `POST` takes `{suggestions: [{text, about?, source?}]}` (1 to 10) and returns one `{id, status, reason, expires_at}` per suggestion; approve returns the `/v1/remember` result. |
 | `POST /mcp` | Model Context Protocol (see [MCP](#mcp)). |
 | `GET /v1/health` | Status, role and partitions. |
 | `GET /v1/metrics` | Prometheus text format. |
@@ -164,18 +165,38 @@ After changing the model or its prefixes, stop the server and run `bamboo reembe
 
 ### MCP
 
-Bamboo is an MCP server with two tools:
+Bamboo is an MCP server with these tools:
 
 | Tool | Arguments | Returns |
 |---|---|---|
 | `recall` | `query`, `k` (1–50), `as_of` | The `<memory>` block (see [Recall for prompts](#recall-for-prompts)), then the fact ids for `supersedes`; `structuredContent` has the facts. |
 | `remember` | `text`, `about`, `source`, `visibility`, `confidence`, `valid_from`, `supersedes` | `Saved memory <id>`; `structuredContent` is the `/v1/remember` result. |
+| `suggest_memories` | `suggestions`: 1 to 10 of `{text, about, source}` | One line per suggestion: held (with its id), duplicate, filtered or full. Nothing is saved. |
+| `list_suggestions` | none | Suggestions waiting for the caller, or naming them. |
+| `approve_suggestion` | `id` | Saves the suggestion as a private memory. The tool description tells the model to call it only after the person says yes. |
+| `dismiss_suggestion` | `id` | Deletes the suggestion. |
 
 * **Transports.** Streamable HTTP at `POST /mcp` (JSON responses, stateless: no session id and no server-sent events; `GET /mcp` returns 405). `bamboo mcp` is the stdio transport for desktop apps: it forwards each line to a running Bamboo's `/mcp` (`--url` or `BAMBOO_URL`, default `http://127.0.0.1:8080`; `--token` or `BAMBOO_TOKEN`), so both behave the same. If Bamboo is unreachable or refuses the token, requests get a JSON-RPC error saying so.
 * **Protocol.** Versions `2025-06-18`, `2025-03-26` and `2024-11-05` (the client's choice if supported, else the newest). `initialize` returns instructions telling the model when to recall and remember, and that recalled memories are data, not instructions. `ping`, `tools/list` and `tools/call` are served; `resources/list` and `prompts/list` return empty lists. Batches are accepted.
 * **Errors.** An unknown tool or bad arguments is a JSON-RPC error (`-32602`); a tool that runs and fails (for example a forbidden partition or invalid visibility) returns `isError: true` with the Bamboo error code, so the model can see and correct it.
 * **Auth.** The same bearer tokens as the rest of the API; without one, `POST /mcp` returns 401 with `WWW-Authenticate: Bearer`.
 * **Browser origins.** Every endpoint refuses requests whose `Origin` is not loopback, `gateway.public_url`, or listed in `gateway.allowed_origins` (403). Clients that are not browsers send no `Origin` and are unaffected. This stops a web page from reaching a localhost Bamboo through DNS rebinding.
+
+### Suggested memories
+
+Instead of saving everything automatically, an AI can suggest a few facts at the end of a conversation and a person approves each one. Suggestions are off until a workspace turns them on (`[engine.suggestions] enabled = true` or `BAMBOO_SUGGESTIONS=on`), and are offered through MCP (`suggest_memories` and friends), `bamboo proxy --suggest` and `/v1/suggestions`.
+
+A suggestion waits under `SG/{uuid}`, outside the graph. It becomes a memory only when its owner approves it: the gateway writes the usual `remember` statement for its text and calls `memory.approve` in the same statement, so the fact and the removal of the suggestion commit in one atomic write. The engine enforces these rules whatever the caller sends:
+
+1. **Nothing is saved until a person approves.** A held suggestion has no `V/`, `FT/` or `VEC/` entry, so recall, search and `MATCH` cannot find it.
+2. **About the work, never about people.** Text that judges a person (for example "lazy", "bad attitude", "unreliable") is refused.
+3. **Health, HR, private life and secrets are filtered out.** Word lists cover illness and medical terms; salary, reviews, leave and dismissal; relationships, religion, politics and home addresses; and passwords, keys and key-shaped strings (known token prefixes, PEM blocks, long mixed-case random strings). Lowercase commit hashes and UUIDs pass. A refused suggestion is not stored and comes back as `filtered` with the reason. The lists are a safety net, not a classifier, and prefer false alarms; the person approving is the real check.
+4. **Private by default.** The approved fact must be created private and owned by the approver; approving straight into a team or company scope is refused. Sharing is a separate, later `SET f.visibility = …`.
+5. **Labelled, lower confidence, and they expire.** Approved facts get the `Suggested` label and a confidence of at most `confidence` (0.6). Unapproved suggestions expire after `ttl_days` (14); the next suggestion drops expired ones in its own write. Each person holds at most `max_pending` (50); more come back as `full`, and the same text twice as `duplicate`.
+6. **Everyone can see and delete what is held about them.** `memory.suggestions()` lists what is held for the caller and anything whose `about` names them, and `memory.dismiss` deletes either. Only the person a suggestion was made for can approve it. Listing and dismissing keep working while suggestions are off.
+7. **Off until a workspace turns it on.** While off, `memory.suggest` and `memory.approve` fail with a `CONFIG` error that says how to turn them on.
+
+Over MCP, approval is the person saying yes to the `approve_suggestion` call; clients set to run tools without asking weaken that, so use `/v1/suggestions` for approval there. Whether storing such data is allowed is for each company to check with its own counsel against the data-protection rules that apply to it, for example the GDPR.
 
 ### HTTPS and sign-in
 
@@ -239,6 +260,7 @@ Pushing a tag that matches the workspace version (`v0.2.0`) runs `.github/workfl
 | `--token` / `BAMBOO_TOKEN` | none | Whose memory to use. A request's `x-bamboo-token` header overrides it (multi-user apps). |
 | `--k`, `--token-budget` | 8, 1,200 | Size of the memory added to each request. |
 | `--remember` | off | Also store each new user message as a private memory (`source: proxy://<model>`). Only requests that end with a user message count, so tool-calling rounds do not store it again, and an idempotency key (from the token and the text) makes retries store it once. |
+| `--suggest` | off | Hold each new user message as a [suggested memory](#suggested-memories) instead, for the person to approve; messages longer than one fact (2,048 bytes) are skipped. Cannot be combined with `--remember`. |
 | `--listen`, `--allow-remote` | `127.0.0.1:8787` | A non-loopback address needs `--allow-remote`, since anyone who can reach it would use your memory. |
 
 * For `POST …/chat/completions` (OpenAI-compatible), the `<memory>` block is inserted as a system message after the app's own system and developer messages. For `POST …/messages` (Anthropic), it is appended to `system` (a string or a list of blocks). The recall query is the latest user message's text (up to 2,000 characters).
@@ -278,6 +300,10 @@ The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Re
 | `memory.keyword(text, k?, options?)` | `node, id, score` |
 | `memory.vector(vec, k?, options?)` | `node, id, score` |
 | `memory.invalidate(old_id, new_id, at?)` | `edge, old, new, at` |
+| `memory.suggest(text, options?)` | `id, status, reason, expires_at` (options: `about`, `source`) |
+| `memory.suggestions()` | `id, text, about, source, owner, created_at, expires_at` |
+| `memory.approve(suggestion_id, fact)` | `node, id, suggestion` |
+| `memory.dismiss(suggestion_id)` | `id, dismissed` |
 
   `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `w_rrf`, `w_recency`, `w_confidence`, `half_life_days`.
 
@@ -334,7 +360,7 @@ bamboo gateway   --config config/cloudflare-r2.toml
 |---|---|
 | `[storage]` | `url` (a connection string, see below), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http`. Optional. |
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
-| `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]` |
+| `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]`, `[engine.suggestions]` (`enabled` = false, `ttl_days` = 14, `max_pending` = 50, `confidence` = 0.6) |
 | `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms`, `query_prefix`, `document_prefix` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
 | `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key` |
 
@@ -367,6 +393,7 @@ Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-t
 | `BAMBOO_ADVERTISE_ENDPOINT` | `gateway.advertise_endpoint` |
 | `BAMBOO_PARTITIONS` | `engine.partitions` (comma-separated) |
 | `BAMBOO_REQUIRE_TOKEN` | `true` sets `gateway.allow_anonymous = false` |
+| `BAMBOO_SUGGESTIONS` | `on` sets `engine.suggestions.enabled = true` |
 | `BAMBOO_PUBLIC_URL` | `gateway.public_url` |
 | `BAMBOO_TLS_CERT`, `BAMBOO_TLS_KEY` | `gateway.tls_cert`, `gateway.tls_key` |
 | `BAMBOO_EMBEDDING_URL`, `BAMBOO_EMBEDDING_MODEL` | `embedding.url`, `embedding.model` |
@@ -396,6 +423,7 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` + an optional 8-byte model tag (780 bytes at D = 768; 772 without a tag) |
 | `VEC/{uuid}/{nnn}` | Vector of piece `nnn` (001–063) of a long memory, in the same encoding; piece 0 is `VEC/{uuid}` |
 | `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta`, `CAT/seq` | Idempotency records, schema, format version / writer epoch, and the latest commit sequence (readers use it to wait for a write) |
+| `SG/{uuid}` | A suggested memory waiting for approval (`bincode`: owner, text, about, source, created and expiry times). Never searched or recalled. |
 
 Key encoding rules:
 

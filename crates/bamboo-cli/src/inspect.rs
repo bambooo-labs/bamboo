@@ -4,7 +4,7 @@
 use bamboo_core::keys::{render_key, Key};
 use bamboo_core::model::{
     decode_doc_freq, decode_record, decode_seq, EdgeHopHeader, EdgeRecord, FtPosting, FtsStats,
-    PartitionMeta, SchemaEntry, TxOutcomeRecord, VertexRecord,
+    PartitionMeta, SchemaEntry, SuggestionRecord, TxOutcomeRecord, VertexRecord,
 };
 
 fn json<T: serde::Serialize>(v: &T) -> String {
@@ -41,6 +41,7 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::Schema { .. }) => decode_record::<SchemaEntry>(value).map(|r| json(&r)),
         Ok(Key::CatalogMeta) => decode_record::<PartitionMeta>(value).map(|r| json(&r)),
         Ok(Key::CatalogSeq) => decode_seq(value).map(|s| format!("seq = {s}")),
+        Ok(Key::Suggestion(_)) => decode_record::<SuggestionRecord>(value).map(|r| json(&r)),
         Err(e) => Ok(format!("<undecodable key: {e}> {} bytes", value.len())),
     };
     match v {
@@ -163,6 +164,20 @@ mod tests {
                 key(Key::Tx(IdempotencyKey::new("ops-482").unwrap())),
                 vec![0xff],
                 "<undecodable value",
+            ),
+            (
+                key(Key::Suggestion(id)),
+                encode_record(&bamboo_core::model::SuggestionRecord {
+                    id,
+                    owner: "alice".into(),
+                    text: "deploys go out on Tuesdays".into(),
+                    about: vec![],
+                    source: None,
+                    created_at: 0,
+                    expires_at: 1,
+                })
+                .unwrap(),
+                "\"text\":\"deploys go out on Tuesdays\"",
             ),
         ];
         for (k, v, want) in cases {

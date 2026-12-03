@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! Slash-delimited SlateDB key encoders/decoders for all 13 key prefixes.
+//! Slash-delimited SlateDB key encoders/decoders for all 14 key prefixes.
 //!
 //! | Prefix  | Format                                            |
 //! |---------|---------------------------------------------------|
@@ -39,9 +39,11 @@ pub const P_VECTOR: &[u8] = b"VEC/";
 pub const P_TX: &[u8] = b"TX/";
 pub const P_SCHEMA: &[u8] = b"SC/";
 pub const P_CATALOG: &[u8] = b"CAT/";
+/// Suggested memories waiting for a person's approval (never searched).
+pub const P_SUGGESTION: &[u8] = b"SG/";
 
-/// All 13 prefixes, in declaration order.
-pub const ALL_PREFIXES: [&[u8]; 13] = [
+/// All 14 prefixes, in declaration order.
+pub const ALL_PREFIXES: [&[u8]; 14] = [
     P_VERTEX,
     P_EDGE,
     P_ADJ_OUT,
@@ -55,6 +57,7 @@ pub const ALL_PREFIXES: [&[u8]; 13] = [
     P_TX,
     P_SCHEMA,
     P_CATALOG,
+    P_SUGGESTION,
 ];
 
 /// Maximum byte length of a label, relationship type, index name or term.
@@ -279,6 +282,8 @@ pub enum Key {
         name: String,
     },
     CatalogMeta,
+    /// A suggested memory waiting for approval: `SG/{uuid}`.
+    Suggestion(ObjectId),
     /// Sequence number of the latest commit, written in every commit batch
     /// so readers can tell when a commit is visible (see `PartitionReader`).
     CatalogSeq,
@@ -389,6 +394,10 @@ impl Key {
             }
             Key::CatalogMeta => out.extend_from_slice(b"CAT/meta"),
             Key::CatalogSeq => out.extend_from_slice(b"CAT/seq"),
+            Key::Suggestion(id) => {
+                out.extend_from_slice(P_SUGGESTION);
+                push_id(&mut out, id);
+            }
         }
         Ok(out)
     }
@@ -488,6 +497,12 @@ impl Key {
         }
         if b == b"CAT/seq" {
             return Ok(Key::CatalogSeq);
+        }
+        if let Some(r) = b.strip_prefix(P_SUGGESTION) {
+            if r.len() != OBJECT_ID_LEN {
+                return Err(bad("SG/ key has the wrong length"));
+            }
+            return Ok(Key::Suggestion(ObjectId::parse_bytes(r)?));
         }
         Err(bad(&format!("unrecognised key {}", render_key(b))))
     }
@@ -723,6 +738,7 @@ mod tests {
                 .prop_map(|(kind, name)| Key::Schema { kind, name }),
             Just(Key::CatalogMeta),
             Just(Key::CatalogSeq),
+            arb_id().prop_map(Key::Suggestion),
         ]
     }
 

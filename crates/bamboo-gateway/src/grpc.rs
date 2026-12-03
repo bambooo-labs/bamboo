@@ -320,6 +320,7 @@ impl Bamboo for GrpcService {
                 supersedes: some(req.supersedes),
                 partition: some(req.partition),
                 idempotency_key: some(req.idempotency_key),
+                suggestion: None,
             };
             crate::remember::remember(self.svc.as_ref(), &caller, self.embedder.as_deref(), call)
                 .await

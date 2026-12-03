@@ -42,6 +42,10 @@ pub struct RememberCall {
     pub supersedes: Option<String>,
     pub partition: Option<String>,
     pub idempotency_key: Option<String>,
+    /// Id of the suggested memory this write approves (`memory.approve`):
+    /// the fact is created private, and the suggestion is removed in the
+    /// same atomic write.
+    pub suggestion: Option<String>,
 }
 
 /// What was written.
@@ -169,6 +173,16 @@ pub fn statement(
         bamboo_core::ObjectId::parse(old)?;
         p.insert("old".into(), Value::String(old.to_string()));
         clauses.push("WITH f CALL memory.invalidate($old, f) YIELD edge".into());
+    }
+    if let Some(sg) = call
+        .suggestion
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        bamboo_core::ObjectId::parse(sg)?;
+        p.insert("sg".into(), Value::String(sg.to_string()));
+        clauses.push("WITH f CALL memory.approve($sg, f) YIELD suggestion".into());
     }
     clauses.push("RETURN id(f) AS id".into());
     Ok((clauses.join(" "), p))

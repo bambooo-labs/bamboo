@@ -11,6 +11,10 @@
 //! * `POST /v1/remember` — `{text, about?, source?, visibility?, confidence?,
 //!   valid_from?, supersedes?, partition?, idempotency_key?}` → `{id,
 //!   partition, seq, deduplicated, embedded}` (see [`crate::remember`])
+//! * `GET /v1/suggestions`, `POST /v1/suggestions` (`{suggestions: [{text,
+//!   about?, source?}]}`), `POST /v1/suggestions/{id}/approve`,
+//!   `DELETE /v1/suggestions/{id}` — suggested memories (see
+//!   [`crate::suggest`])
 //! * `POST /mcp` — Model Context Protocol (Streamable HTTP, JSON responses;
 //!   see [`crate::mcp`])
 //! * `GET /v1/health`
@@ -324,6 +328,7 @@ async fn remember(
                 supersedes: body.supersedes,
                 partition: body.partition,
                 idempotency_key: idem,
+                suggestion: None,
             },
         )
         .await
@@ -338,6 +343,104 @@ async fn remember(
         Ok(r) => (StatusCode::OK, Json(r)).into_response(),
         Err(e) => error_response(&e),
     }
+}
+
+/// JSON request body of `POST /v1/suggestions`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuggestBody {
+    pub suggestions: Vec<crate::suggest::SuggestItem>,
+}
+
+/// Resolve the caller, run `f`, record metrics and turn the result into a
+/// JSON response.
+async fn as_caller<T, F, Fut>(
+    st: &AppState,
+    headers: &HeaderMap,
+    peer: &Option<ConnectInfo<SocketAddr>>,
+    write: bool,
+    f: F,
+) -> Response
+where
+    T: serde::Serialize,
+    F: FnOnce(crate::service::Caller) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let start = Instant::now();
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let result = match st.auth.resolve_from(auth, ip(peer)).await {
+        Ok(caller) => f(caller).await,
+        Err(e) => Err(e),
+    };
+    st.metrics.record(
+        write,
+        start.elapsed(),
+        result.as_ref().err().map(|e| e.code()),
+    );
+    match result {
+        Ok(r) => (StatusCode::OK, Json(r)).into_response(),
+        Err(e) => error_response(&e),
+    }
+}
+
+async fn suggestions_list(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+) -> Response {
+    let svc = st.svc.clone();
+    as_caller(&st, &headers, &peer, false, |c| async move {
+        let held = crate::suggest::list(svc.as_ref(), &c).await?;
+        Ok(json!({ "suggestions": held }))
+    })
+    .await
+}
+
+async fn suggestions_add(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    body: std::result::Result<Json<SuggestBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(b)) => b,
+        Err(e) => return body_error(e),
+    };
+    let svc = st.svc.clone();
+    as_caller(&st, &headers, &peer, true, |c| async move {
+        let results = crate::suggest::suggest(svc.as_ref(), &c, body.suggestions).await?;
+        Ok(json!({ "results": results }))
+    })
+    .await
+}
+
+async fn suggestion_approve(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let (svc, embedder) = (st.svc.clone(), st.embedder.clone());
+    as_caller(&st, &headers, &peer, true, |c| async move {
+        crate::suggest::approve(svc.as_ref(), &c, embedder.as_deref(), &id).await
+    })
+    .await
+}
+
+async fn suggestion_dismiss(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let svc = st.svc.clone();
+    as_caller(&st, &headers, &peer, true, |c| async move {
+        let dismissed = crate::suggest::dismiss(svc.as_ref(), &c, &id).await?;
+        Ok(json!({ "id": id, "dismissed": dismissed }))
+    })
+    .await
 }
 
 /// `WWW-Authenticate` value for MCP clients that must sign in: points to
@@ -440,6 +543,15 @@ pub fn app(state: AppState) -> axum::Router {
         .route("/v1/cypher", post(cypher))
         .route("/v1/recall", post(recall))
         .route("/v1/remember", post(remember))
+        .route(
+            "/v1/suggestions",
+            get(suggestions_list).post(suggestions_add),
+        )
+        .route(
+            "/v1/suggestions/:id",
+            axum::routing::delete(suggestion_dismiss),
+        )
+        .route("/v1/suggestions/:id/approve", post(suggestion_approve))
         .route("/mcp", post(mcp).get(mcp_get).delete(mcp_get))
         .route(
             "/.well-known/oauth-protected-resource",

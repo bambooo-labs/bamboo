@@ -308,6 +308,9 @@ impl BambooConfig {
         if let Some(v) = take("BAMBOO_REQUIRE_TOKEN") {
             self.gateway.allow_anonymous = !parse_bool("BAMBOO_REQUIRE_TOKEN", &v)?;
         }
+        if let Some(v) = take("BAMBOO_SUGGESTIONS") {
+            self.engine.suggestions.enabled = parse_bool("BAMBOO_SUGGESTIONS", &v)?;
+        }
         let cache_gb = take("BAMBOO_CACHE_GB");
         if let Some(dir) = take("BAMBOO_CACHE_DIR") {
             self.cache.foyer.nvme_path = Some(dir);
@@ -458,7 +461,7 @@ impl BambooConfig {
 pub const DEFAULT_CACHE_GB: u64 = 10;
 
 /// Environment variables understood by [`BambooConfig::apply_env`].
-pub const ENV_VARS: [(&str, &str); 19] = [
+pub const ENV_VARS: [(&str, &str); 20] = [
     ("BAMBOO_CONFIG", "path of the TOML config file (optional)"),
     (
         "BAMBOO_STORAGE_URL",
@@ -516,6 +519,10 @@ pub const ENV_VARS: [(&str, &str); 19] = [
     (
         "BAMBOO_REQUIRE_TOKEN",
         "true turns anonymous access off: every request needs a bearer token",
+    ),
+    (
+        "BAMBOO_SUGGESTIONS",
+        "on lets AI agents suggest memories for a person to approve",
     ),
 ];
 
@@ -738,6 +745,51 @@ pub struct EngineConfig {
     pub embedded_compactor: bool,
     #[serde(default)]
     pub limits: QueryLimits,
+    /// Suggested memories (`[engine.suggestions]`).
+    #[serde(default)]
+    pub suggestions: SuggestionsConfig,
+}
+
+/// Suggested memories: facts an AI proposes and a person approves before
+/// anything is stored. Off until a workspace turns it on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuggestionsConfig {
+    /// Accept new suggestions and approvals. Listing and dismissing held
+    /// suggestions always works, so people can clear them after turning
+    /// this off.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Days an unapproved suggestion is kept before it expires.
+    #[serde(default = "default_suggestion_ttl_days")]
+    pub ttl_days: u32,
+    /// Most suggestions held for one person at a time.
+    #[serde(default = "default_max_pending")]
+    pub max_pending: usize,
+    /// Confidence given to approved suggestions (at most this).
+    #[serde(default = "default_suggestion_confidence")]
+    pub confidence: f64,
+}
+
+fn default_suggestion_ttl_days() -> u32 {
+    14
+}
+fn default_max_pending() -> usize {
+    50
+}
+fn default_suggestion_confidence() -> f64 {
+    0.6
+}
+
+impl Default for SuggestionsConfig {
+    fn default() -> Self {
+        SuggestionsConfig {
+            enabled: false,
+            ttl_days: default_suggestion_ttl_days(),
+            max_pending: default_max_pending(),
+            confidence: default_suggestion_confidence(),
+        }
+    }
 }
 
 fn default_partitions() -> Vec<String> {
@@ -778,6 +830,7 @@ impl Default for EngineConfig {
             durability_timeout_ms: default_durability_timeout_ms(),
             embedded_compactor: true,
             limits: QueryLimits::default(),
+            suggestions: SuggestionsConfig::default(),
         }
     }
 }
@@ -1128,6 +1181,9 @@ grpc_listen       = "127.0.0.1:9090"
         assert!(c
             .apply_env(&env(&[("BAMBOO_REQUIRE_TOKEN", "maybe")]))
             .is_err());
+        assert!(!c.engine.suggestions.enabled, "off by default");
+        c.apply_env(&env(&[("BAMBOO_SUGGESTIONS", "on")])).unwrap();
+        assert!(c.engine.suggestions.enabled);
     }
 
     #[test]

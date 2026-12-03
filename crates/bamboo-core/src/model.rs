@@ -466,6 +466,22 @@ pub struct TxOutcomeRecord {
     pub result_json: String,
 }
 
+/// A suggested memory waiting for a person's approval (`SG/{uuid}`). Not a
+/// graph object: it is never searched, recalled or matched.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SuggestionRecord {
+    pub id: crate::ObjectId,
+    /// The person who may approve it (the caller it was suggested for).
+    pub owner: String,
+    pub text: String,
+    /// People, services or topics it concerns.
+    pub about: Vec<String>,
+    pub source: Option<String>,
+    pub created_at: Micros,
+    /// Dropped, unapproved, after this time.
+    pub expires_at: Micros,
+}
+
 /// Kind of registered index (`SC/{kind}/{name}`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SchemaKind {

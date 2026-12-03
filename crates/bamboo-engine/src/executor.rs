@@ -49,6 +49,8 @@ pub struct ExecEnv {
     pub embedder: Option<std::sync::Arc<dyn crate::embed::Embedder>>,
     /// Which stored vectors may be compared, and the tag new vectors get.
     pub vector_model: crate::embed::VectorModel,
+    /// Suggested memories (`memory.suggest` and friends).
+    pub suggestions: bamboo_core::config::SuggestionsConfig,
 }
 
 /// Executor output.
@@ -1349,6 +1351,10 @@ impl<'a> Executor<'a> {
                 Procedure::Recall => self.call_recall(&a, guard).await?,
                 Procedure::Keyword | Procedure::Vector => self.call_single(proc, &a, guard).await?,
                 Procedure::Invalidate => self.call_invalidate(&a, guard).await?,
+                Procedure::Suggest
+                | Procedure::Suggestions
+                | Procedure::Approve
+                | Procedure::Dismiss => self.call_suggestion(proc, &a, guard).await?,
             };
             for res in results {
                 let mut nr = r.clone();
@@ -1361,7 +1367,7 @@ impl<'a> Executor<'a> {
                 out.push(nr);
             }
         }
-        if matches!(proc, Procedure::Invalidate) {
+        if matches!(proc, Procedure::Invalidate | Procedure::Approve) {
             return self.refresh(out).await;
         }
         Ok(out)
@@ -1588,6 +1594,110 @@ impl<'a> Executor<'a> {
                 .unwrap_or(RtValue::Null),
         );
         Ok(vec![m])
+    }
+
+    async fn call_suggestion(
+        &mut self,
+        proc: Procedure,
+        a: &[RtValue],
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        use crate::suggest;
+        let name = proc.name();
+        let id_arg = |v: Option<&RtValue>, what: &str| -> Result<ObjectId> {
+            match v {
+                Some(RtValue::Str(s)) => ObjectId::parse(s),
+                Some(RtValue::Node(n)) if what == "fact" => Ok(n.id),
+                _ => Err(type_err(format!("{name} {what} must be an id string"))),
+            }
+        };
+        let scope: ScopeSet = (*guard.scope).clone();
+        let cfg = self.env.suggestions.clone();
+        let micros = |m: Micros| RtValue::Str(format_micros(m));
+        let mut m = BTreeMap::new();
+        match proc {
+            Procedure::Suggest => {
+                let text = match a.first() {
+                    Some(RtValue::Str(s)) => s.clone(),
+                    _ => return Err(type_err("memory.suggest needs the suggested text")),
+                };
+                let opts = match a.get(1) {
+                    None | Some(RtValue::Null) => BTreeMap::new(),
+                    Some(v) => match v.to_value() {
+                        Some(Value::Map(m)) => m,
+                        _ => return Err(type_err("memory.suggest options must be a map")),
+                    },
+                };
+                let mut about = Vec::new();
+                let mut source = None;
+                for (k, v) in opts {
+                    match (k.as_str(), v) {
+                        ("about", Value::List(items)) => {
+                            for i in items {
+                                match i {
+                                    Value::String(s) => about.push(s),
+                                    _ => return Err(type_err("`about` must be a list of strings")),
+                                }
+                            }
+                        }
+                        ("about", Value::Null) | ("source", Value::Null) => {}
+                        ("source", Value::String(s)) => source = Some(s),
+                        (k, _) => {
+                            return Err(BambooError::InvalidArgument(format!(
+                                "memory.suggest option `{k}` is unknown or has the wrong type \
+                                 (expected `about` list, `source` string)"
+                            )))
+                        }
+                    }
+                }
+                let r = suggest::suggest(self.tx()?, &cfg, &scope, &text, about, source).await?;
+                m.insert(
+                    "id",
+                    r.id.map_or(RtValue::Null, |i| RtValue::Str(i.as_string())),
+                );
+                m.insert("status", RtValue::Str(r.status.into()));
+                m.insert("reason", r.reason.map_or(RtValue::Null, RtValue::Str));
+                m.insert("expires_at", r.expires_at.map_or(RtValue::Null, micros));
+                Ok(vec![m])
+            }
+            Procedure::Suggestions => {
+                let kv = self.kv();
+                let held = suggest::list(&kv, &scope, self.env.now).await?;
+                Ok(held
+                    .into_iter()
+                    .map(|s| {
+                        let mut m = BTreeMap::new();
+                        m.insert("id", RtValue::Str(s.id.as_string()));
+                        m.insert("text", RtValue::Str(s.text));
+                        m.insert(
+                            "about",
+                            RtValue::List(s.about.into_iter().map(RtValue::Str).collect()),
+                        );
+                        m.insert("source", s.source.map_or(RtValue::Null, RtValue::Str));
+                        m.insert("owner", RtValue::Str(s.owner));
+                        m.insert("created_at", micros(s.created_at));
+                        m.insert("expires_at", micros(s.expires_at));
+                        m
+                    })
+                    .collect())
+            }
+            Procedure::Approve => {
+                let sid = id_arg(a.first(), "suggestion_id")?;
+                let fact = id_arg(a.get(1), "fact")?;
+                let v = suggest::approve(self.tx()?, &cfg, &scope, &sid, &fact).await?;
+                m.insert("id", RtValue::Str(v.id.as_string()));
+                m.insert("suggestion", RtValue::Str(sid.as_string()));
+                m.insert("node", RtValue::Node(Arc::new(v)));
+                Ok(vec![m])
+            }
+            _ => {
+                let sid = id_arg(a.first(), "suggestion_id")?;
+                let gone = suggest::dismiss(self.tx()?, &scope, &sid).await?;
+                m.insert("id", RtValue::Str(sid.as_string()));
+                m.insert("dismissed", RtValue::Bool(gone));
+                Ok(vec![m])
+            }
+        }
     }
 
     // ----- expressions ----------------------------------------------------

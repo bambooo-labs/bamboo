@@ -202,8 +202,12 @@ enum Cmd {
         #[arg(long, default_value_t = 1_200)]
         token_budget: usize,
         /// Also store each latest user message as a private memory.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "suggest")]
         remember: bool,
+        /// Hold each latest user message as a suggested memory instead, for
+        /// the person to approve (needs suggestions turned on in Bamboo).
+        #[arg(long)]
+        suggest: bool,
         /// Listen on a non-loopback address (anyone who can reach it uses your memory).
         #[arg(long)]
         allow_remote: bool,
@@ -769,6 +773,7 @@ async fn run(cli: Cli) -> Result<()> {
             k,
             token_budget,
             remember,
+            suggest,
             allow_remote,
         } => {
             if !bamboo_core::config::is_loopback(&listen) && !allow_remote {
@@ -786,6 +791,7 @@ async fn run(cli: Cli) -> Result<()> {
                 k,
                 token_budget,
                 remember,
+                suggest,
             })?;
             let (l, addr) = bind(&listen).await?;
             println!("READY role=proxy http={addr} upstream={upstream}");

@@ -80,6 +80,10 @@ pub enum Procedure {
     Keyword,
     Vector,
     Invalidate,
+    Suggest,
+    Suggestions,
+    Approve,
+    Dismiss,
 }
 
 impl Procedure {
@@ -89,6 +93,10 @@ impl Procedure {
             "memory.keyword" => Some(Procedure::Keyword),
             "memory.vector" => Some(Procedure::Vector),
             "memory.invalidate" => Some(Procedure::Invalidate),
+            "memory.suggest" => Some(Procedure::Suggest),
+            "memory.suggestions" => Some(Procedure::Suggestions),
+            "memory.approve" => Some(Procedure::Approve),
+            "memory.dismiss" => Some(Procedure::Dismiss),
             _ => None,
         }
     }
@@ -99,11 +107,18 @@ impl Procedure {
             Procedure::Keyword => "memory.keyword",
             Procedure::Vector => "memory.vector",
             Procedure::Invalidate => "memory.invalidate",
+            Procedure::Suggest => "memory.suggest",
+            Procedure::Suggestions => "memory.suggestions",
+            Procedure::Approve => "memory.approve",
+            Procedure::Dismiss => "memory.dismiss",
         }
     }
 
     pub fn writes(&self) -> bool {
-        matches!(self, Procedure::Invalidate)
+        matches!(
+            self,
+            Procedure::Invalidate | Procedure::Suggest | Procedure::Approve | Procedure::Dismiss
+        )
     }
 
     pub fn signature(&self) -> &'static str {
@@ -112,6 +127,10 @@ impl Procedure {
             Procedure::Keyword => "memory.keyword(query_text :: STRING, k = 20 :: INTEGER, options = {} :: MAP)",
             Procedure::Vector => "memory.vector(query_vec :: LIST<FLOAT>, k = 20 :: INTEGER, options = {} :: MAP)",
             Procedure::Invalidate => "memory.invalidate(old_id :: STRING, new_id :: STRING, at = now :: STRING|INTEGER)",
+            Procedure::Suggest => "memory.suggest(text :: STRING, options = {} :: MAP)",
+            Procedure::Suggestions => "memory.suggestions()",
+            Procedure::Approve => "memory.approve(suggestion_id :: STRING, fact :: NODE)",
+            Procedure::Dismiss => "memory.dismiss(suggestion_id :: STRING)",
         }
     }
 
@@ -132,6 +151,18 @@ impl Procedure {
             ],
             Procedure::Keyword | Procedure::Vector => &["node", "id", "score"],
             Procedure::Invalidate => &["edge", "old", "new", "at"],
+            Procedure::Suggest => &["id", "status", "reason", "expires_at"],
+            Procedure::Suggestions => &[
+                "id",
+                "text",
+                "about",
+                "source",
+                "owner",
+                "created_at",
+                "expires_at",
+            ],
+            Procedure::Approve => &["node", "id", "suggestion"],
+            Procedure::Dismiss => &["id", "dismissed"],
         }
     }
 
@@ -140,15 +171,23 @@ impl Procedure {
             Procedure::Recall => (1, 3),
             Procedure::Keyword | Procedure::Vector => (1, 3),
             Procedure::Invalidate => (2, 3),
+            Procedure::Suggest => (1, 2),
+            Procedure::Suggestions => (0, 0),
+            Procedure::Approve => (2, 2),
+            Procedure::Dismiss => (1, 1),
         }
     }
 
-    pub fn all() -> [Procedure; 4] {
+    pub fn all() -> [Procedure; 8] {
         [
             Procedure::Recall,
             Procedure::Keyword,
             Procedure::Vector,
             Procedure::Invalidate,
+            Procedure::Suggest,
+            Procedure::Suggestions,
+            Procedure::Approve,
+            Procedure::Dismiss,
         ]
     }
 }

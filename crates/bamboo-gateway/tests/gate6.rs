@@ -704,6 +704,216 @@ async fn remember_text_and_recall_by_meaning() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suggested_memories_over_http_and_mcp() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut c = cfg(&["part-01"]);
+    c.engine.suggestions.enabled = true;
+    let topics: Arc<dyn bamboo_engine::embed::Embedder> = Arc::new(Topics);
+    let mut engine = Engine::open_writers(store.clone(), &c, None, ident(""), &c.engine.partitions)
+        .await
+        .unwrap();
+    engine.set_embedder(topics.clone());
+    let engine = Arc::new(engine);
+    let router = Arc::new(Router::new(
+        Some(engine.clone()),
+        Some(store.clone()),
+        c.engine.partitions.clone(),
+        vec![],
+        String::new(),
+    ));
+    let person = |name: &str| TokenConfig {
+        token: format!("{name}-token"),
+        principal: name.into(),
+        teams: vec![],
+        company: false,
+        admin: false,
+        partitions: vec![],
+    };
+    let gw = GatewayConfig {
+        allow_anonymous: false,
+        tokens: vec![person("alice"), person("bob")],
+        ..GatewayConfig::default()
+    };
+    let app = app(AppState {
+        svc: router,
+        auth: Arc::new(Authenticator::from_config(&gw)),
+        metrics: Arc::new(Metrics::default()),
+        embedder: Some(topics.clone()),
+        oauth: None,
+    });
+    let alice = Some("alice-token");
+    let bob = Some("bob-token");
+
+    // An agent suggests three facts; two are refused by the screen.
+    let (s, j) = http(
+        &app,
+        "POST",
+        "/v1/suggestions",
+        alice,
+        Some(json!({"suggestions": [
+            {"text": "Card payments retry three times before failing", "about": ["payments-api"]},
+            {"text": "Sam is off sick this week"},
+            {"text": "The deploy password is hunter2"},
+        ]})),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 200, "{j}");
+    let statuses: Vec<&str> = j["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["held", "filtered", "filtered"]);
+    let held = j["results"][0]["id"].as_str().unwrap().to_string();
+
+    // Not recalled until approved.
+    let recall = |tok| {
+        let app = app.clone();
+        async move {
+            let (s, j) = http(
+                &app,
+                "POST",
+                "/v1/recall",
+                tok,
+                Some(json!({"query": "checkout card retries"})),
+                &[],
+            )
+            .await;
+            assert_eq!(s, 200, "{j}");
+            j["facts"].as_array().unwrap().len()
+        }
+    };
+    assert_eq!(recall(alice).await, 0);
+    let (_, list) = http(&app, "GET", "/v1/suggestions", alice, None, &[]).await;
+    assert_eq!(list["suggestions"].as_array().unwrap().len(), 1, "{list}");
+    let (_, list) = http(&app, "GET", "/v1/suggestions", bob, None, &[]).await;
+    assert!(list["suggestions"].as_array().unwrap().is_empty(), "{list}");
+
+    // Bob's agent suggests something that names alice, over MCP.
+    let rpc = |id: i64, name: &str, args: J| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}});
+    let (_, r) = http(
+        &app,
+        "POST",
+        "/mcp",
+        bob,
+        Some(rpc(1, "suggest_memories", json!({"suggestions": [{"text": "alice owns the billing migration", "about": ["alice"]}]}))),
+        &[],
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], J::Null, "{r}");
+    let bobs = r["result"]["structuredContent"]["results"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, list) = http(&app, "GET", "/v1/suggestions", alice, None, &[]).await;
+    assert_eq!(list["suggestions"].as_array().unwrap().len(), 2, "{list}");
+
+    // Alice can delete what names her, but only bob can approve it.
+    let (s, j) = http(
+        &app,
+        "POST",
+        &format!("/v1/suggestions/{bobs}/approve"),
+        alice,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(s, 404, "{j}");
+    let (s, j) = http(
+        &app,
+        "DELETE",
+        &format!("/v1/suggestions/{bobs}"),
+        alice,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!((s, &j["dismissed"]), (200, &J::from(true)), "{j}");
+
+    // Alice approves her own: a private, embedded memory.
+    let (s, j) = http(
+        &app,
+        "POST",
+        &format!("/v1/suggestions/{held}/approve"),
+        alice,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(s, 200, "{j}");
+    assert_eq!(j["embedded"], J::from(true));
+    assert_eq!(recall(alice).await, 1);
+    assert_eq!(recall(bob).await, 0, "private to alice");
+
+    let (_, r) = http(
+        &app,
+        "POST",
+        "/mcp",
+        alice,
+        Some(rpc(2, "list_suggestions", json!({}))),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        r["result"]["content"][0]["text"],
+        J::from("No suggestions are waiting."),
+        "{r}"
+    );
+    let (_, r) = http(
+        &app,
+        "POST",
+        "/mcp",
+        alice,
+        Some(rpc(3, "approve_suggestion", json!({"id": held}))),
+        &[],
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], J::from(true), "approved once: {r}");
+    let (_, r) = http(
+        &app,
+        "POST",
+        "/mcp",
+        alice,
+        Some(rpc(4, "dismiss_suggestion", json!({"id": held}))),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        r["result"]["structuredContent"]["dismissed"],
+        J::from(false),
+        "{r}"
+    );
+    let (_, r) = http(
+        &app,
+        "POST",
+        "/mcp",
+        alice,
+        Some(rpc(5, "suggest_memories", json!({"suggestions": "x"}))),
+        &[],
+    )
+    .await;
+    assert!(
+        r["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("suggestions"),
+        "{r}"
+    );
+    let (s, j) = http(
+        &app,
+        "POST",
+        "/v1/suggestions",
+        alice,
+        Some(json!({"suggestions": []})),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 400, "{j}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remember_without_embeddings_still_stores_text() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let c = cfg(&["part-01"]);
@@ -847,7 +1057,17 @@ async fn mcp_over_http() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["recall", "remember"]);
+    assert_eq!(
+        names,
+        [
+            "recall",
+            "remember",
+            "suggest_memories",
+            "list_suggestions",
+            "approve_suggestion",
+            "dismiss_suggestion"
+        ]
+    );
 
     let (_, saved) = http(&app, "POST", "/mcp", tok, Some(rpc(4, "tools/call", json!({"name": "remember", "arguments": {"text": "The user prefers dark mode in every editor", "about": ["user"]}}))), &[]).await;
     let r = &saved["result"];
