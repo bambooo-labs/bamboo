@@ -23,6 +23,9 @@ EmbeddingGemma 2; no API key, no network after the model download) and write the
 * `--stats` writes the model's download size, the peak memory of this
   process, the time to embed everything, and the median time to embed one
   question on its own.
+* Progress is saved to OUT_CACHE.partial every 2,000 texts, and a new run
+  with the same output resumes from it (its `embed_seconds` then covers only
+  the resumed part; `resumed` says how many texts were loaded).
 * Vectors are L2-normalised, so a dot product is the cosine similarity.
 
 Cache layout (same as embed_openai.py): b"BAMBEMB1", u32 dims, u64 count,
@@ -32,6 +35,7 @@ then count x (20-byte SHA-1, dims x f32), little-endian.
 import argparse
 import json
 import os
+import pickle
 import resource
 import statistics
 import struct
@@ -157,16 +161,25 @@ def main():
         list(model.embed([qpre + q], batch_size=1))
         one.append((time.perf_counter() - t) * 1000)
 
+    partial = args.out + ".partial"
     out = {}
+    if os.path.exists(partial):
+        with open(partial, "rb") as f:
+            out = pickle.load(f)
+        print(f"  resumed {len(out)} texts from {partial}", file=sys.stderr, flush=True)
+    resumed = len(out)
     started = time.time()
     for kind, items, pre in (("questions", queries, qpre), ("documents", docs, dpre)):
-        hs = list(items)
+        hs = [h for h in items if h not in out]
         # Similar lengths per batch: much less padding, same vectors.
         hs.sort(key=lambda h: len(items[h]))
         t0 = time.time()
         for i, v in enumerate(model.embed([pre + items[h] for h in hs], batch_size=args.batch)):
             out[hs[i]] = v / (np.linalg.norm(v) or 1.0)
             if (i + 1) % 2000 == 0:
+                with open(partial + ".tmp", "wb") as f:
+                    pickle.dump(out, f)
+                os.replace(partial + ".tmp", partial)
                 rate = (i + 1) / (time.time() - t0)
                 print(f"  {kind}: {i+1}/{len(hs)} ({rate:.0f}/s)", file=sys.stderr, flush=True)
         print(f"  {kind}: {len(hs)} in {time.time()-t0:.0f}s", file=sys.stderr, flush=True)
@@ -177,6 +190,8 @@ def main():
         for h, v in out.items():
             f.write(bytes.fromhex(h) + np.asarray(v, dtype="<f4").tobytes())
     print(f"wrote {len(out)} x {dims} vectors to {args.out}", file=sys.stderr)
+    if os.path.exists(partial):
+        os.remove(partial)
     if args.stats:
         stats = {
             "model": args.model,
@@ -191,6 +206,7 @@ def main():
             # ru_maxrss is in kilobytes on Linux.
             "peak_memory_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024),
             "threads": args.threads or os.cpu_count(),
+            "resumed": resumed,
         }
         with open(args.stats, "w") as f:
             json.dump(stats, f, indent=2)
