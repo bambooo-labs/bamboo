@@ -57,6 +57,8 @@ pub struct QueryResponse {
 pub struct PartitionHandle {
     pub writer: Option<Arc<PartitionWriter>>,
     pub reader: Option<Arc<PartitionReader>>,
+    /// The partition's `VI/` vector index for reads, loaded once per change.
+    pub ivf: Arc<crate::ivf::IvfCache>,
 }
 
 /// Executes Cypher against the partitions hosted in this process.
@@ -232,13 +234,71 @@ impl Engine {
         }
     }
 
+    /// Build or retrain the `VI/` vector index of every partition this
+    /// process writes, where needed (`force`: wherever there are vectors).
+    pub async fn maintain_vector_index(&self, force: bool) -> Result<Vec<crate::ivf::IvfReport>> {
+        let model = crate::embed::VectorModel::of(self.embedder.as_deref());
+        let mut out = Vec::new();
+        for h in self.partitions.values() {
+            if let Some(w) = &h.writer {
+                out.push(crate::ivf::maintain(w, &self.cfg.vector_index, model, force).await?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Keep the vector index current in the background: check each written
+    /// partition at start, then every `check_secs` once enough vectors have
+    /// been written since the last check to matter (a tenth of the store,
+    /// at least 1,000), so an idle store is never rescanned.
+    pub fn spawn_vector_index(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        let cfg = self.cfg.vector_index.clone();
+        if !cfg.enabled || self.partitions.values().all(|h| h.writer.is_none()) {
+            return None;
+        }
+        let engine = Arc::downgrade(self);
+        Some(tokio::spawn(async move {
+            // Per partition: vectors in the store and the write count then.
+            let mut last: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+            loop {
+                let Some(e) = engine.upgrade() else { return };
+                let model = crate::embed::VectorModel::of(e.embedder.as_deref());
+                for (name, h) in &e.partitions {
+                    let Some(w) = &h.writer else { continue };
+                    let written = w.vectors_written();
+                    if let Some((total, at)) = last.get(name) {
+                        if written.saturating_sub(*at) < (total / 10).max(1_000) {
+                            continue;
+                        }
+                    }
+                    match crate::ivf::maintain(w, &cfg, model, false).await {
+                        Ok(r) => {
+                            if r.action == "built" {
+                                tracing::info!(
+                                    partition = %r.partition,
+                                    vectors = r.vectors,
+                                    nlist = r.nlist,
+                                    "vector index built"
+                                );
+                            }
+                            last.insert(name.clone(), (r.vectors, written));
+                        }
+                        Err(err) => tracing::warn!(partition = %name, "vector index: {err}"),
+                    }
+                }
+                drop(e);
+                tokio::time::sleep(Duration::from_secs(cfg.check_secs.max(1))).await;
+            }
+        }))
+    }
+
     /// Execute one Cypher statement for `scope`.
     pub async fn execute(&self, scope: &ScopeSet, req: QueryRequest) -> Result<QueryResponse> {
         let (partition, h) = self.resolve(req.partition.as_deref())?;
         let schema = self.schema(h).await?;
         let stmt = bamboo_cypher::parse(&req.query)?;
         let plan = plan(&stmt, &self.plan_context(scope, &req, &schema))?;
-        let env = ExecEnv {
+        let mut env = ExecEnv {
             params: req.params.clone(),
             limits: self.cfg.limits.clone(),
             dims: self.cfg.default_vec_dims,
@@ -246,6 +306,8 @@ impl Engine {
             embedder: self.embedder.clone(),
             vector_model: crate::embed::VectorModel::of(self.embedder.as_deref()),
             suggestions: self.cfg.suggestions.clone(),
+            ivf: None,
+            vector_index: self.cfg.vector_index.clone(),
         };
         let timeout = Duration::from_millis(self.cfg.limits.timeout_ms.max(1));
         if let Statement::Admin(cmd) = &stmt {
@@ -268,6 +330,9 @@ impl Engine {
                 Begin::Duplicate(o) => return Ok(replay(&partition, o)),
                 Begin::Fresh(t) => t,
             };
+            // `begin` loaded the index; writes keep it current even while
+            // searches are told not to use it.
+            env.ivf.clone_from(&txn.tx.ivf);
             let out = {
                 let mut ex = Executor::new(Store::Write(&mut txn.tx), &env);
                 tokio::time::timeout(timeout, ex.execute(&plan))
@@ -301,6 +366,16 @@ impl Engine {
             }
             (None, None) => return Err(BambooError::Unavailable("partition has no roles".into())),
         };
+        if self.cfg.vector_index.enabled {
+            // A reader can catch a version switch half-way; scan instead.
+            env.ivf = match h.ivf.current(kv.as_ref()).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(%partition, "vector index unavailable, scanning: {e}");
+                    None
+                }
+            };
+        }
         let mut ex = Executor::new(Store::Read(kv.as_ref()), &env);
         let out = tokio::time::timeout(timeout, ex.execute(&plan))
             .await

@@ -17,10 +17,11 @@
 
 use crate::embed::VectorModel;
 use crate::graph::{doc_freq, fts_stats, get_vertex, hops, postings, vertex_visible, Direction};
+use crate::ivf::IvfSearch;
 use crate::kv::{KvRead, ScanBudget};
 use crate::procedures::FROM;
 use bamboo_core::error::{BambooError, Result};
-use bamboo_core::keys::{Key, P_VECTOR};
+use bamboo_core::keys::{ivf_list_prefix, Key, P_VECTOR};
 use bamboo_core::model::{format_micros, Micros, TemporalFilter, Value, VertexRecord};
 use bamboo_core::{ObjectId, ScopeSet};
 use bamboo_index::bm25::{query_terms, Bm25Accumulator, Bm25Params};
@@ -59,6 +60,9 @@ pub struct RecallOptions {
     /// Which stored vectors may be compared with the query vector. Set by
     /// the engine from its embedding model, never by callers.
     pub vector_model: VectorModel,
+    /// Search the `VI/` index instead of scanning every vector. Set by the
+    /// engine, never by callers.
+    pub ivf: Option<IvfSearch>,
 }
 
 impl Default for RecallOptions {
@@ -74,6 +78,7 @@ impl Default for RecallOptions {
             limit: 20,
             weights: RankWeights::default(),
             vector_model: VectorModel::UNCHECKED,
+            ivf: None,
         }
     }
 }
@@ -170,6 +175,7 @@ impl RecallOptions {
                 half_life_days: opt_f64(m, "half_life_days", d.weights.half_life_days)?,
             },
             vector_model: d.vector_model,
+            ivf: None,
         })
     }
 
@@ -349,10 +355,12 @@ async fn bm25_candidates(
     Ok((acc.top_k(usize::MAX), scanned))
 }
 
-/// A query vector and the model that made it.
+/// A query vector, the model that made it, and the index to search.
 pub struct VectorQuery {
     pub vec: QuantizedVec,
     pub model: VectorModel,
+    /// `None` scans every vector (the exact reference).
+    pub ivf: Option<IvfSearch>,
 }
 
 impl VectorQuery {
@@ -361,11 +369,61 @@ impl VectorQuery {
         Ok(VectorQuery {
             vec: quantize_query(v, dims)?,
             model,
+            ivf: None,
         })
+    }
+
+    /// Search `ivf` instead of scanning every vector.
+    pub fn with_index(mut self, ivf: Option<IvfSearch>) -> Self {
+        self.ivf = ivf;
+        self
     }
 }
 
-/// Vector branch: SIMD int8 dot product over every `VEC/` entry.
+/// The `VEC/` entries to score: every one, or with the `VI/` index only
+/// those listed in the clusters nearest the query.
+async fn vector_entries(
+    kv: &dyn KvRead,
+    query: &VectorQuery,
+    budget: &ScanBudget,
+) -> Result<Vec<(ObjectId, Vec<u8>)>> {
+    let mut out = Vec::new();
+    match &query.ivf {
+        None => {
+            let entries = kv
+                .scan_prefix(P_VECTOR, budget.remaining().saturating_add(1))
+                .await?;
+            budget.charge(entries.len() as u64)?;
+            for (k, v) in entries {
+                if let Key::Vector(id) | Key::VectorPiece { id, .. } = Key::decode(&k)? {
+                    out.push((id, v.to_vec()));
+                }
+            }
+        }
+        Some(ix) => {
+            let version = ix.version.v.version;
+            let probe = ix.version.centroids.probe(&query.vec.to_f32(), ix.nprobe);
+            for cluster in probe {
+                let entries = kv
+                    .scan_prefix(
+                        &ivf_list_prefix(version, cluster)?,
+                        budget.remaining().saturating_add(1),
+                    )
+                    .await?;
+                budget.charge(entries.len() as u64)?;
+                for (k, v) in entries {
+                    if let Key::IvfEntry { id, .. } = Key::decode(&k)? {
+                        out.push((id, v.to_vec()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Vector branch: SIMD int8 dot product over the `VEC/` entries (all of
+/// them, or those in the nearest `VI/` clusters).
 ///
 /// Refuses to compare vectors from another embedding model: their scores
 /// would be meaningless and silently corrupt the ranking.
@@ -374,19 +432,13 @@ async fn vector_candidates(
     query: &VectorQuery,
     budget: &ScanBudget,
 ) -> Result<(Vec<(ObjectId, f64)>, usize)> {
-    let entries = kv
-        .scan_prefix(P_VECTOR, budget.remaining().saturating_add(1))
-        .await?;
-    budget.charge(entries.len() as u64)?;
+    let entries = vector_entries(kv, query, budget).await?;
     let dims = query.vec.dims();
     // A long memory has one vector per piece and scores by its best piece.
     let mut best: HashMap<ObjectId, f64> = HashMap::with_capacity(entries.len());
     let mut foreign = 0usize;
-    for (k, v) in &entries {
-        let id = match Key::decode(k)? {
-            Key::Vector(id) | Key::VectorPiece { id, .. } => id,
-            _ => continue,
-        };
+    for (id, v) in &entries {
+        let id = *id;
         if !query.model.accepts(encoded_model(v, dims)?) {
             foreign += 1;
             continue;
@@ -478,7 +530,7 @@ pub async fn recall(
     let temporal = opts.temporal();
     let reference = opts.as_of.unwrap_or(now);
     let qv = match query_vec {
-        Some(v) => Some(VectorQuery::new(v, dims, opts.vector_model)?),
+        Some(v) => Some(VectorQuery::new(v, dims, opts.vector_model)?.with_index(opts.ivf.clone())),
         None => None,
     };
 

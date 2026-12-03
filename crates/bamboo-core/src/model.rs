@@ -482,6 +482,28 @@ pub struct SuggestionRecord {
     pub expires_at: Micros,
 }
 
+/// One trained version of the IVF vector index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IvfVersion {
+    /// Names the version's `VI/{version}/` keys.
+    pub version: u64,
+    /// Model tag of the vectors it indexes (0 = untagged).
+    pub model_tag: u64,
+    pub dims: u32,
+    pub probe_dims: u32,
+    pub nlist: u32,
+    /// Vectors in the store when it was trained.
+    pub trained_on: u64,
+    pub trained_at: Micros,
+}
+
+/// `VI/meta`: the version searches use, and one being built.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IvfMeta {
+    pub active: Option<IvfVersion>,
+    pub building: Option<IvfVersion>,
+}
+
 /// Kind of registered index (`SC/{kind}/{name}`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SchemaKind {

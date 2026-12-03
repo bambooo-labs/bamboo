@@ -51,6 +51,21 @@ pub struct ExecEnv {
     pub vector_model: crate::embed::VectorModel,
     /// Suggested memories (`memory.suggest` and friends).
     pub suggestions: bamboo_core::config::SuggestionsConfig,
+    /// The partition's `VI/` index, if it has one.
+    pub ivf: Option<Arc<crate::ivf::IvfState>>,
+    pub vector_index: bamboo_core::config::VectorIndexConfig,
+}
+
+impl ExecEnv {
+    /// How vector searches should use the `VI/` index, if at all.
+    pub fn ivf_search(&self) -> Option<crate::ivf::IvfSearch> {
+        crate::ivf::IvfSearch::choose(
+            self.ivf.as_deref(),
+            &self.vector_index,
+            self.dims,
+            self.vector_model.tag,
+        )
+    }
 }
 
 /// Executor output.
@@ -1432,6 +1447,7 @@ impl<'a> Executor<'a> {
         }
         let mut opts = self.arg_opts(a.get(2))?;
         opts.vector_model = self.env.vector_model;
+        opts.ivf = self.env.ivf_search();
         if opts.as_of.is_none() {
             if let TemporalFilter::AsOf(t) = guard.temporal {
                 opts.as_of = Some(t);
@@ -1530,7 +1546,8 @@ impl<'a> Executor<'a> {
             vector(
                 &kv,
                 &guard.scope,
-                &VectorQuery::new(&v, self.env.dims, self.env.vector_model)?,
+                &VectorQuery::new(&v, self.env.dims, self.env.vector_model)?
+                    .with_index(self.env.ivf_search()),
                 k,
                 temporal,
                 &self.budget,

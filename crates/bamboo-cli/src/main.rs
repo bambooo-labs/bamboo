@@ -413,7 +413,7 @@ async fn reembed(
     let mut id = identity(String::new());
     id.lease_wait = Duration::from_secs(2);
     let engine = match Engine::open_writers(backend.store.clone(), &cfg, Some(&cache), id, &parts).await {
-        Ok(e) => e,
+        Ok(e) => with_embedder(e, &Some(emb.clone())),
         Err(BambooError::LeaseHeld { partition, .. }) => bail!(
             "partition `{partition}` is in use by a running Bamboo (`bamboo serve` or `bamboo writer`); \
              stop it, run `bamboo reembed`, then start it again"
@@ -435,9 +435,23 @@ async fn reembed(
             }
         }
     }
+    // A new model needs new cluster centres; retrain where the index is stale.
+    let mut index = Vec::new();
+    if result.is_ok() {
+        match engine.maintain_vector_index(false).await {
+            Ok(r) => index = r,
+            Err(e) => result = Err(e),
+        }
+    }
     engine.close().await?;
     cache.cache.close().await.ok();
     result?;
+    for r in index.iter().filter(|r| r.action == "built") {
+        eprintln!(
+            "{}: vector index retrained ({} vectors, {} clusters)",
+            r.partition, r.vectors, r.nlist
+        );
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&reports)?);
     } else {
@@ -578,6 +592,7 @@ async fn run(cli: Cli) -> Result<()> {
                 Vec::new(),
                 String::new(),
             );
+            let index = engine.spawn_vector_index();
             let rx = shutdown_channel();
             let res = run_front_ends(
                 &cfg,
@@ -589,6 +604,9 @@ async fn run(cli: Cli) -> Result<()> {
                 rx,
             )
             .await;
+            if let Some(t) = index {
+                t.abort();
+            }
             engine.close().await?;
             cache.cache.close().await.ok();
             res
@@ -644,7 +662,12 @@ async fn run(cli: Cli) -> Result<()> {
                 .await?,
                 &emb,
             ));
-            serve_engine(&cfg, engine.clone(), "writer", listener, started).await?;
+            let index = engine.spawn_vector_index();
+            let res = serve_engine(&cfg, engine.clone(), "writer", listener, started).await;
+            if let Some(t) = index {
+                t.abort();
+            }
+            res?;
             engine.close().await?;
             cache.cache.close().await.ok();
             Ok(())

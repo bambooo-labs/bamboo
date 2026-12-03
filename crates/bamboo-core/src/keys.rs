@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! Slash-delimited SlateDB key encoders/decoders for all 14 key prefixes.
+//! Slash-delimited SlateDB key encoders/decoders for all 15 key prefixes.
 //!
 //! | Prefix  | Format                                            |
 //! |---------|---------------------------------------------------|
@@ -41,9 +41,11 @@ pub const P_SCHEMA: &[u8] = b"SC/";
 pub const P_CATALOG: &[u8] = b"CAT/";
 /// Suggested memories waiting for a person's approval (never searched).
 pub const P_SUGGESTION: &[u8] = b"SG/";
+/// IVF vector index: cluster centres and per-cluster vector lists.
+pub const P_VECTOR_INDEX: &[u8] = b"VI/";
 
-/// All 14 prefixes, in declaration order.
-pub const ALL_PREFIXES: [&[u8]; 14] = [
+/// All 15 prefixes, in declaration order.
+pub const ALL_PREFIXES: [&[u8]; 15] = [
     P_VERTEX,
     P_EDGE,
     P_ADJ_OUT,
@@ -58,6 +60,7 @@ pub const ALL_PREFIXES: [&[u8]; 14] = [
     P_SCHEMA,
     P_CATALOG,
     P_SUGGESTION,
+    P_VECTOR_INDEX,
 ];
 
 /// Maximum byte length of a label, relationship type, index name or term.
@@ -284,6 +287,28 @@ pub enum Key {
     CatalogMeta,
     /// A suggested memory waiting for approval: `SG/{uuid}`.
     Suggestion(ObjectId),
+    /// Which IVF index versions are active or being built: `VI/meta`.
+    IvfMeta,
+    /// A cluster centre: `VI/{version}/c/{cluster}`.
+    IvfCentroid {
+        version: u64,
+        cluster: u32,
+    },
+    /// A vector in a cluster's list (the value is the `VEC/` encoding):
+    /// `VI/{version}/l/{cluster}/{uuid}/{piece}`.
+    IvfEntry {
+        version: u64,
+        cluster: u32,
+        id: ObjectId,
+        piece: u16,
+    },
+    /// Which cluster a vector is listed in (`u32` LE), to remove it again:
+    /// `VI/{version}/r/{uuid}/{piece}`.
+    IvfOwner {
+        version: u64,
+        id: ObjectId,
+        piece: u16,
+    },
     /// Sequence number of the latest commit, written in every commit batch
     /// so readers can tell when a commit is visible (see `PartitionReader`).
     CatalogSeq,
@@ -398,6 +423,29 @@ impl Key {
                 out.extend_from_slice(P_SUGGESTION);
                 push_id(&mut out, id);
             }
+            Key::IvfMeta => out.extend_from_slice(b"VI/meta"),
+            Key::IvfCentroid { version, cluster } => {
+                check_cluster(*cluster)?;
+                out.extend_from_slice(&ivf_version_prefix(*version));
+                out.extend_from_slice(format!("c/{cluster:05}").as_bytes());
+            }
+            Key::IvfEntry {
+                version,
+                cluster,
+                id,
+                piece,
+            } => {
+                check_cluster(*cluster)?;
+                check_ivf_piece(*piece)?;
+                out.extend_from_slice(&ivf_list_prefix(*version, *cluster)?);
+                push_id(&mut out, id);
+                out.extend_from_slice(format!("/{piece:03}").as_bytes());
+            }
+            Key::IvfOwner { version, id, piece } => {
+                check_ivf_piece(*piece)?;
+                out.extend_from_slice(&ivf_owner_prefix(*version, id));
+                out.extend_from_slice(format!("{piece:03}").as_bytes());
+            }
         }
         Ok(out)
     }
@@ -498,6 +546,9 @@ impl Key {
         if b == b"CAT/seq" {
             return Ok(Key::CatalogSeq);
         }
+        if let Some(r) = b.strip_prefix(P_VECTOR_INDEX) {
+            return decode_ivf(r);
+        }
         if let Some(r) = b.strip_prefix(P_SUGGESTION) {
             if r.len() != OBJECT_ID_LEN {
                 return Err(bad("SG/ key has the wrong length"));
@@ -576,6 +627,112 @@ fn with_prefix(p: &[u8], parts: &[&[u8]]) -> Vec<u8> {
         out.push(b'/');
     }
     out
+}
+
+/// Most IVF clusters per index version.
+pub const MAX_IVF_CLUSTERS: u32 = 65_536;
+
+fn check_cluster(c: u32) -> Result<()> {
+    if c >= MAX_IVF_CLUSTERS {
+        return Err(bad(&format!(
+            "IVF cluster must be below {MAX_IVF_CLUSTERS}, got {c}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_ivf_piece(p: u16) -> Result<()> {
+    if p > MAX_VECTOR_PIECE {
+        return Err(bad(&format!(
+            "vector piece must be 0..={MAX_VECTOR_PIECE}, got {p}"
+        )));
+    }
+    Ok(())
+}
+
+/// `VI/{version}/`: everything of one IVF index version.
+pub fn ivf_version_prefix(version: u64) -> Vec<u8> {
+    format!("VI/{version:016x}/").into_bytes()
+}
+
+/// `VI/{version}/c/`: the cluster centres of one version.
+pub fn ivf_centroids_prefix(version: u64) -> Vec<u8> {
+    format!("VI/{version:016x}/c/").into_bytes()
+}
+
+/// `VI/{version}/l/{cluster}/`: the vectors listed in one cluster.
+pub fn ivf_list_prefix(version: u64, cluster: u32) -> Result<Vec<u8>> {
+    check_cluster(cluster)?;
+    Ok(format!("VI/{version:016x}/l/{cluster:05}/").into_bytes())
+}
+
+/// `VI/{version}/r/{uuid}/`: which clusters an object's vectors are in.
+pub fn ivf_owner_prefix(version: u64, id: &ObjectId) -> Vec<u8> {
+    format!("VI/{version:016x}/r/{}/", id.as_string()).into_bytes()
+}
+
+fn three_digits(b: &[u8]) -> Result<u16> {
+    if b.len() != 3 || !b.iter().all(u8::is_ascii_digit) {
+        return Err(bad("VI/ key has a malformed piece number"));
+    }
+    let p = b.iter().fold(0u16, |n, c| n * 10 + u16::from(c - b'0'));
+    check_ivf_piece(p)?;
+    Ok(p)
+}
+
+fn decode_ivf(r: &[u8]) -> Result<Key> {
+    if r == b"meta" {
+        return Ok(Key::IvfMeta);
+    }
+    let text = std::str::from_utf8(r).map_err(|_| bad("VI/ key not UTF-8"))?;
+    let (ver, rest) = text
+        .split_once('/')
+        .ok_or_else(|| bad("VI/ key missing version"))?;
+    if ver.len() != 16 {
+        return Err(bad("VI/ key version must be 16 hex digits"));
+    }
+    let version = u64::from_str_radix(ver, 16).map_err(|_| bad("VI/ key version not hex"))?;
+    let cluster = |c: &str| -> Result<u32> {
+        if c.len() != 5 || !c.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(bad("VI/ key has a malformed cluster"));
+        }
+        let n: u32 = c.parse().map_err(|_| bad("VI/ key cluster"))?;
+        check_cluster(n)?;
+        Ok(n)
+    };
+    let uuid_piece = |s: &str| -> Result<(ObjectId, u16)> {
+        let b = s.as_bytes();
+        if b.len() != OBJECT_ID_LEN + 4 || b[OBJECT_ID_LEN] != b'/' {
+            return Err(bad("VI/ key has a malformed object id"));
+        }
+        Ok((
+            ObjectId::parse_bytes(&b[..OBJECT_ID_LEN])?,
+            three_digits(&b[OBJECT_ID_LEN + 1..])?,
+        ))
+    };
+    match rest.split_once('/') {
+        Some(("c", c)) => Ok(Key::IvfCentroid {
+            version,
+            cluster: cluster(c)?,
+        }),
+        Some(("l", tail)) => {
+            let (c, rest) = tail
+                .split_once('/')
+                .ok_or_else(|| bad("VI/ list key missing object"))?;
+            let (id, piece) = uuid_piece(rest)?;
+            Ok(Key::IvfEntry {
+                version,
+                cluster: cluster(c)?,
+                id,
+                piece,
+            })
+        }
+        Some(("r", tail)) => {
+            let (id, piece) = uuid_piece(tail)?;
+            Ok(Key::IvfOwner { version, id, piece })
+        }
+        _ => Err(bad("VI/ key of unknown kind")),
+    }
 }
 
 /// `AO/{src}/`
@@ -739,6 +896,23 @@ mod tests {
             Just(Key::CatalogMeta),
             Just(Key::CatalogSeq),
             arb_id().prop_map(Key::Suggestion),
+            Just(Key::IvfMeta),
+            (any::<u64>(), 0..MAX_IVF_CLUSTERS)
+                .prop_map(|(version, cluster)| Key::IvfCentroid { version, cluster }),
+            (
+                any::<u64>(),
+                0..MAX_IVF_CLUSTERS,
+                arb_id(),
+                0..=MAX_VECTOR_PIECE
+            )
+                .prop_map(|(version, cluster, id, piece)| Key::IvfEntry {
+                    version,
+                    cluster,
+                    id,
+                    piece
+                }),
+            (any::<u64>(), arb_id(), 0..=MAX_VECTOR_PIECE)
+                .prop_map(|(version, id, piece)| Key::IvfOwner { version, id, piece }),
         ]
     }
 

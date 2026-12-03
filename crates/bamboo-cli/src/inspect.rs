@@ -4,7 +4,7 @@
 use bamboo_core::keys::{render_key, Key};
 use bamboo_core::model::{
     decode_doc_freq, decode_record, decode_seq, EdgeHopHeader, EdgeRecord, FtPosting, FtsStats,
-    PartitionMeta, SchemaEntry, SuggestionRecord, TxOutcomeRecord, VertexRecord,
+    IvfMeta, PartitionMeta, SchemaEntry, SuggestionRecord, TxOutcomeRecord, VertexRecord,
 };
 
 fn json<T: serde::Serialize>(v: &T) -> String {
@@ -42,6 +42,17 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::CatalogMeta) => decode_record::<PartitionMeta>(value).map(|r| json(&r)),
         Ok(Key::CatalogSeq) => decode_seq(value).map(|s| format!("seq = {s}")),
         Ok(Key::Suggestion(_)) => decode_record::<SuggestionRecord>(value).map(|r| json(&r)),
+        Ok(Key::IvfMeta) => decode_record::<IvfMeta>(value).map(|r| json(&r)),
+        Ok(Key::IvfCentroid { .. }) => Ok(format!("centre ({} dims)", value.len() / 4)),
+        Ok(Key::IvfEntry { .. }) => Ok(format!("listed vector ({} bytes)", value.len())),
+        Ok(Key::IvfOwner { .. }) => <[u8; 4]>::try_from(value)
+            .map(|c| format!("cluster = {}", u32::from_le_bytes(c)))
+            .map_err(|_| {
+                bamboo_core::error::BambooError::Storage(format!(
+                    "cluster is {} bytes, not 4",
+                    value.len()
+                ))
+            }),
         Err(e) => Ok(format!("<undecodable key: {e}> {} bytes", value.len())),
     };
     match v {
@@ -178,6 +189,47 @@ mod tests {
                 })
                 .unwrap(),
                 "\"text\":\"deploys go out on Tuesdays\"",
+            ),
+            (
+                key(Key::IvfMeta),
+                encode_record(&IvfMeta::default()).unwrap(),
+                "\"active\":null",
+            ),
+            (
+                key(Key::IvfCentroid {
+                    version: 1,
+                    cluster: 2,
+                }),
+                vec![0; 16],
+                "centre (4 dims)",
+            ),
+            (
+                key(Key::IvfEntry {
+                    version: 1,
+                    cluster: 2,
+                    id,
+                    piece: 0,
+                }),
+                vec![0; 12],
+                "listed vector (12 bytes)",
+            ),
+            (
+                key(Key::IvfOwner {
+                    version: 1,
+                    id,
+                    piece: 0,
+                }),
+                7u32.to_le_bytes().to_vec(),
+                "cluster = 7",
+            ),
+            (
+                key(Key::IvfOwner {
+                    version: 1,
+                    id,
+                    piece: 0,
+                }),
+                vec![1],
+                "<undecodable value",
             ),
         ];
         for (k, v, want) in cases {

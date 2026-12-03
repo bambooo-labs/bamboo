@@ -7,7 +7,7 @@ Technical reference for Bamboo (the `bamboo` binary): how it works, the HTTP API
 * **One atomic write per statement.** A statement's vertex and edge records and all of their indexes commit together in a single SlateDB `WriteBatch`: adjacency, label, property, BM25 and int8 vector entries, plus the idempotency record. There are no separate search or vector files.
 * **UUIDv7 everywhere.** Every fact, entity, episode and edge gets its own UUIDv7. Ids carry no type prefixes, come from no central counter and can never change. `SET n.id` is rejected.
 * **History is kept, not overwritten.** `memory.invalidate` closes the old fact and links the new one with `(new)-[:SUPERSEDES]->(old)`. Queries with `as_of` still see the old version.
-* **Hybrid recall.** `memory.recall` runs BM25 and a SIMD int8 vector scan in parallel and fuses them with reciprocal rank fusion. It then expands 1–2 hops through the graph and ranks by score, recency and confidence. Results include entity context and source provenance and are packed into a token budget.
+* **Hybrid recall.** `memory.recall` runs BM25 and a SIMD int8 vector search (an exact scan, or the `VI/` cluster index on larger stores) in parallel and fuses them with reciprocal rank fusion. It then expands 1–2 hops through the graph and ranks by score, recency and confidence. Results include entity context and source provenance and are packed into a token budget.
 * **Visibility enforced by the planner.** The caller's scopes (`private`, `team:<id>`, `company`) are checked inside every scan and traversal, so access control never depends on the client's `WHERE` clause.
 * **Safe retries.** Writes carry an idempotency key, so a retry is applied at most once, even across writer failover or a gateway crash.
 * **Single fenced writer per partition.** Writers hold a lease with `If-None-Match` / `If-Match` conditional puts, and SlateDB's own manifest epoch fences a writer that has been replaced.
@@ -17,7 +17,7 @@ Technical reference for Bamboo (the `bamboo` binary): how it works, the HTTP API
 
 ```text
 crates/
-  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 14 prefixes, config, errors (no I/O)
+  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 15 prefixes, config, errors (no I/O)
   bamboo-index     tokenizer, BM25, 772-byte int8 vectors + AVX2/NEON kernels, RRF ranking (no I/O)
   bamboo-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
   bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
@@ -162,6 +162,21 @@ Every vector is stored with an 8-byte tag naming the model, the vector size and 
 After changing the model or its prefixes, stop the server and run `bamboo reembed`. It takes each partition's writer lease, rebuilds every vector the current model did not make from the memory's `text`, adds vectors to memories stored while embeddings were off or down, and commits each batch of 64 as one atomic write. Facts, ids and history do not change, and vectors that are already current are skipped, so an interrupted run can be started again. Vectors on objects with no `text` cannot be rebuilt: it reports them, and `--drop-without-text` removes them. Writers, readers and gateways must share the same `[embedding]` section.
 
 **Long memories are stored in pieces.** One vector for a whole session blurs the facts near its end, and most models silently drop text past their context. `remember` and `reembed` split text longer than about 512 tokens (2,048 bytes) into pieces that end at a paragraph, line, sentence or word, each repeating about 64 tokens of the one before, up to 64 pieces. Each piece gets its own vector (`VEC/{uuid}` for the first, `VEC/{uuid}/{nnn}` for the rest) in the same atomic write, and vector recall scores a memory by its best piece, so it is still returned once. Clients that embed text themselves can pass `embedding` as a list of vectors. Setting `embedding` again replaces all pieces; deleting the memory removes them. `bamboo reembed` also splits memories stored before pieces existed.
+
+**Vector index.** Small stores are searched by scoring every vector. From 5,000 vectors (`[engine.vector_index] min_vectors`) the writer builds an IVF index under `VI/`: it learns about √n cluster centres with k-means from a sample of up to 50,000 vectors, lists each vector under its nearest centre, and a search scores only the vectors in the nearest eighth of the clusters (at least 8; `nprobe`). Scores are the same int8 dot products as the exact scan, so the index can only miss a vector, never misrank one. Every write lists, moves or removes its vectors in the same atomic write. The writer checks at startup and then every `check_secs` (600) once enough has been written since the last check, and retrains when the store has doubled (`retrain_growth`) or the embedding model has changed; `bamboo reembed` retrains at the end of its run. A new version is built next to the current one, with writes listed in both while it fills; one write then switches searches to it, and the old version's keys are deleted. A build that was interrupted, or a version whose cluster centres are missing or damaged (which searches then ignore), is rebuilt at the next check. Searches use the index only when it was built for the current model and dimension count, and otherwise fall back to the exact scan, which `enabled = false` also forces. A store that holds vectors of more than one model is not indexed until `reembed` has rebuilt them.
+
+Measured on local disk with `cargo run --release -p bamboo-engine --example ivf_crossover -- 768 1000 2000 3000 4000 5000 10000 20000 50000` (synthetic vectors around 200 directions, 30 queries, median of warm runs, share of the exact top 10 found):
+
+| Vectors (768 dims) | Exact scan | With index | Found |
+|---|---|---|---|
+| 1,000 | 2.3 ms | 4.3 ms | 0.857 |
+| 2,000 | 2.8–32.7 ms | 5.4–8.5 ms | 0.970 |
+| 5,000 | 55–116 ms | 9–15 ms | 1.000 |
+| 10,000 | 138 ms | 18 ms | 1.000 |
+| 20,000 | 320 ms | 31 ms | 1.000 |
+| 50,000 | 623 ms | 65 ms | 1.000 |
+
+The exact scan is fast while recent vectors are still in memory and slows sharply once they are flushed to files (the ranges at 2,000 and 5,000). The index wins from about 2,000 vectors, and the default threshold leaves room for recall. Real embeddings cluster less cleanly than these vectors, so recall on them can be lower; `nprobe` trades speed for recall. Centres use every dimension by default; `probe_dims` compares only the first components, which suits models trained to be truncated (with these vectors, 8 of 32 dimensions found only 0.62 of the top 10).
 
 ### MCP
 
@@ -360,7 +375,7 @@ bamboo gateway   --config config/cloudflare-r2.toml
 |---|---|
 | `[storage]` | `url` (a connection string, see below), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http`. Optional. |
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
-| `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]`, `[engine.suggestions]` (`enabled` = false, `ttl_days` = 14, `max_pending` = 50, `confidence` = 0.6) |
+| `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]`, `[engine.suggestions]` (`enabled` = false, `ttl_days` = 14, `max_pending` = 50, `confidence` = 0.6), `[engine.vector_index]` (`enabled` = true, `min_vectors` = 5000, `probe_dims` = 0 for all, `nprobe` = 0 for automatic, `train_sample` = 50000, `retrain_growth` = 2.0, `check_secs` = 600) |
 | `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms`, `query_prefix`, `document_prefix` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
 | `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key` |
 
@@ -423,6 +438,8 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` + an optional 8-byte model tag (780 bytes at D = 768; 772 without a tag) |
 | `VEC/{uuid}/{nnn}` | Vector of piece `nnn` (001–063) of a long memory, in the same encoding; piece 0 is `VEC/{uuid}` |
 | `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta`, `CAT/seq` | Idempotency records, schema, format version / writer epoch, and the latest commit sequence (readers use it to wait for a write) |
+| `VI/meta`, `VI/{version}/c/{cluster}` | Vector index: the active version and the one being built (`bincode`: model tag, dimensions, cluster count, vectors trained on), and each version's cluster centres (`f32` LE) |
+| `VI/{version}/l/{cluster}/{uuid}/{nnn}`, `VI/{version}/r/{uuid}/{nnn}` | A vector (piece `nnn`) listed in its cluster, with the same bytes as its `VEC/` entry, and which cluster it is in (`u32` LE), so changing or deleting it finds the listing. `version` is 16 hex digits, `cluster` 5 decimal digits |
 | `SG/{uuid}` | A suggested memory waiting for approval (`bincode`: owner, text, about, source, created and expiry times). Never searched or recalled. |
 
 Key encoding rules:
@@ -515,19 +532,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **89.9%** (on Rust 1.100, as in CI, measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+Line coverage is **91.9%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov); other Rust versions can differ by a few tenths):
 
 | Crate | Line coverage |
 |---|---|
-| `bamboo-core` | 95.5% |
-| `bamboo-index` | 97.5% |
-| `bamboo-storage` | 90.2% |
+| `bamboo-core` | 95.6% |
+| `bamboo-index` | 98.6% |
+| `bamboo-storage` | 91.2% |
 | `bamboo-cypher` | 92.6% |
-| `bamboo-engine` | 87.7% |
-| `bamboo-gateway` | 93.3% |
-| `bamboo-cli` | 78.8% |
-| `bamboo-bench` | 94.3% |
-| **Total** | **89.9%** |
+| `bamboo-engine` | 90.4% |
+| `bamboo-gateway` | 94.4% |
+| `bamboo-cli` | 85.1% |
+| `bamboo-bench` | 95.0% |
+| **Total** | **91.9%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 
@@ -543,7 +560,7 @@ CI runs the same command on every push and pull request. The coverage job fails 
 
 ## Phase 1 scope
 
-Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion connectors, consolidation daemons and org hierarchies. Vector search scans `VEC/` directly.
+Phase 1 deliberately leaves out ingestion connectors, consolidation daemons and org hierarchies.
 
 ### Known limitations
 
@@ -553,7 +570,7 @@ Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion conne
 * Packages are built only for macOS and Linux (no Windows). Release builds, the `.deb` and the Homebrew formula are produced by the release workflow; `brew install` works once the `bambooo-labs/homebrew-tap` repository and its `HOMEBREW_TAP_TOKEN` secret exist and a release has been tagged.
 * Homebrew needs the tap step because Bamboo is not in Homebrew's main catalogue (homebrew-core), which only accepts OSI-approved open-source licenses; Elastic-2.0 is source-available. **Future:** if the license changes to an open-source one (for example Apache-2.0 or MIT), submit a from-source formula to homebrew-core so `brew install bamboo` works without a tap. Its other requirements are a stable tagged release, a build from source, and enough users to count as notable.
 * Sign-in has no refresh tokens or token expiry, and no CORS headers, so browser-based MCP clients on other origins cannot complete it. Registration is open (as MCP clients expect); a registered client still needs a person's token to get access. Behind a reverse proxy, every request comes from the proxy's address, so the per-address limits on unknown tokens and registration are shared by all clients.
-* Vector recall is an exact SIMD scan of `VEC/` (no `VI/` clustering); scans are materialised per call and bounded by `max_scanned_keys`.
+* Vector search reads each candidate vector per call (all of them below `min_vectors`, the nearest clusters above), bounded by `max_scanned_keys`. Index listings repeat each vector's bytes, so an indexed store keeps two copies of its vectors. The crossover has been measured only on local disk, not on S3 or R2.
 * Fulltext indexing covers the `text` property; vector indexing covers `embedding`, with the dimension fixed per deployment by `default_vec_dims`.
 * Cypher subset: no `UNION`, named paths, list comprehensions or pattern predicates in `WHERE`; aggregates must be top-level projection items.
 * `DbReader` reads follow the reader's latest manifest/WAL view rather than an explicitly pinned checkpoint.

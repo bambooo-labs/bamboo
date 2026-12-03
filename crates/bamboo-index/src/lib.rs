@@ -15,6 +15,7 @@
 
 pub mod bm25;
 pub mod fusion;
+pub mod ivf;
 pub mod pieces;
 pub mod tokenizer;
 pub mod vector;

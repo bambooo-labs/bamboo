@@ -422,6 +422,24 @@ impl BambooConfig {
                 "engine.lease_ttl_ms must be > 0 (a zero TTL expires every lease at once)".into(),
             ));
         }
+        let vi = &self.engine.vector_index;
+        if vi.probe_dims > self.engine.default_vec_dims {
+            return Err(BambooError::Config(format!(
+                "engine.vector_index.probe_dims must be 0 (all) or at most default_vec_dims ({})",
+                self.engine.default_vec_dims
+            )));
+        }
+        if vi.nprobe > 65_536 || vi.train_sample == 0 || vi.check_secs == 0 {
+            return Err(BambooError::Config(
+                "engine.vector_index: nprobe must be 0..=65536, train_sample and check_secs > 0"
+                    .into(),
+            ));
+        }
+        if !(vi.retrain_growth.is_finite() && vi.retrain_growth > 1.0) {
+            return Err(BambooError::Config(
+                "engine.vector_index.retrain_growth must be a number above 1".into(),
+            ));
+        }
         let f = &self.cache.foyer;
         // `nvme_capacity_mb` takes precedence over `_gb` (see
         // `nvme_capacity_bytes`), so either one enables the L2 tier.
@@ -748,6 +766,67 @@ pub struct EngineConfig {
     /// Suggested memories (`[engine.suggestions]`).
     #[serde(default)]
     pub suggestions: SuggestionsConfig,
+    /// IVF vector index (`[engine.vector_index]`).
+    #[serde(default)]
+    pub vector_index: VectorIndexConfig,
+}
+
+/// The `VI/` IVF vector index: search looks in the nearest clusters only
+/// instead of scanning every vector.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VectorIndexConfig {
+    /// Train and use the index. Off: every search is an exact scan.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Vectors needed before the index is trained; smaller stores are
+    /// scanned exactly, which is faster at that size.
+    #[serde(default = "default_ivf_min_vectors")]
+    pub min_vectors: u64,
+    /// Components compared with the cluster centres; 0 = all of them. A
+    /// smaller number only suits models trained to be truncated (Matryoshka
+    /// models); the full vector is always used for the final scores.
+    #[serde(default)]
+    pub probe_dims: usize,
+    /// Clusters searched per query; 0 picks an eighth of them (at least 8).
+    #[serde(default)]
+    pub nprobe: usize,
+    /// Vectors sampled to learn the centres.
+    #[serde(default = "default_ivf_train_sample")]
+    pub train_sample: usize,
+    /// Retrain once the store has grown by this factor since training.
+    #[serde(default = "default_ivf_retrain_growth")]
+    pub retrain_growth: f64,
+    /// How often the writer checks whether to train, in seconds.
+    #[serde(default = "default_ivf_check_secs")]
+    pub check_secs: u64,
+}
+
+fn default_ivf_min_vectors() -> u64 {
+    5_000
+}
+fn default_ivf_train_sample() -> usize {
+    50_000
+}
+fn default_ivf_retrain_growth() -> f64 {
+    2.0
+}
+fn default_ivf_check_secs() -> u64 {
+    600
+}
+
+impl Default for VectorIndexConfig {
+    fn default() -> Self {
+        VectorIndexConfig {
+            enabled: true,
+            min_vectors: default_ivf_min_vectors(),
+            probe_dims: 0,
+            nprobe: 0,
+            train_sample: default_ivf_train_sample(),
+            retrain_growth: default_ivf_retrain_growth(),
+            check_secs: default_ivf_check_secs(),
+        }
+    }
 }
 
 /// Suggested memories: facts an AI proposes and a person approves before
@@ -831,6 +910,7 @@ impl Default for EngineConfig {
             embedded_compactor: true,
             limits: QueryLimits::default(),
             suggestions: SuggestionsConfig::default(),
+            vector_index: VectorIndexConfig::default(),
         }
     }
 }
@@ -1038,6 +1118,27 @@ grpc_listen       = "127.0.0.1:9090"
             Err(BambooError::Config(m)) => m,
             other => panic!("expected a config error for {extra:?}, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn vector_index_settings_are_checked() {
+        let c = parse("[engine.vector_index]\nenabled = false\nmin_vectors = 5\nprobe_dims = 64\n")
+            .unwrap();
+        assert_eq!(
+            (
+                c.engine.vector_index.enabled,
+                c.engine.vector_index.min_vectors,
+                c.engine.vector_index.probe_dims
+            ),
+            (false, 5, 64)
+        );
+        assert!(config_err("[engine.vector_index]\nprobe_dims = 100000\n").contains("probe_dims"));
+        assert!(config_err("[engine.vector_index]\nnprobe = 70000\n").contains("nprobe"));
+        assert!(config_err("[engine.vector_index]\ncheck_secs = 0\n").contains("check_secs"));
+        assert!(
+            config_err("[engine.vector_index]\nretrain_growth = 1.0\n").contains("retrain_growth")
+        );
+        assert!(config_err("[engine.vector_index]\nbogus = 1\n").contains("bogus"));
     }
 
     #[test]

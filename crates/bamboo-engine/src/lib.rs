@@ -25,6 +25,7 @@ pub mod embed;
 pub mod engine;
 pub mod executor;
 pub mod graph;
+pub mod ivf;
 pub mod kv;
 pub mod procedures;
 pub mod reader;
