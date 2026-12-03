@@ -34,7 +34,7 @@ pub struct EmbeddingConfig {
     /// (`https://api.openai.com/v1`) or `ollama` (`http://127.0.0.1:11434/v1`).
     #[serde(default)]
     pub url: String,
-    /// Model name; presets default to `text-embedding-3-small` and `nomic-embed-text`.
+    /// Model name; presets default to `text-embedding-3-small` and `embeddinggemma`.
     #[serde(default)]
     pub model: String,
     /// Ask for `engine.default_vec_dims` dimensions (models that can shorten
@@ -162,7 +162,7 @@ impl EmbeddingConfig {
         }
         let (base, model, dims) = match url.to_ascii_lowercase().as_str() {
             "openai" => ("https://api.openai.com/v1", "text-embedding-3-small", true),
-            "ollama" => ("http://127.0.0.1:11434/v1", "nomic-embed-text", false),
+            "ollama" => ("http://127.0.0.1:11434/v1", "embeddinggemma", false),
             _ => (url, "", false),
         };
         if !(base.starts_with("http://") || base.starts_with("https://")) {
@@ -1422,8 +1422,8 @@ grpc_listen       = "127.0.0.1:9090"
 
         let mut c = parse("[embedding]\nurl = 'ollama'\n").unwrap();
         let e = c.embedding.resolve().unwrap().unwrap();
-        assert_eq!(e.query_prefix, "search_query: ");
-        assert_eq!(e.document_prefix, "search_document: ");
+        assert_eq!(e.query_prefix, "task: search result | query: ");
+        assert_eq!(e.document_prefix, "title: none | text: ");
         let tag = e.model_tag(768);
         assert_ne!(tag, 0);
         assert_eq!(tag, e.model_tag(768), "stable");
