@@ -379,17 +379,24 @@ async fn vector_candidates(
         .await?;
     budget.charge(entries.len() as u64)?;
     let dims = query.vec.dims();
-    let mut scored = Vec::with_capacity(entries.len());
+    // A long memory has one vector per piece and scores by its best piece.
+    let mut best: HashMap<ObjectId, f64> = HashMap::with_capacity(entries.len());
     let mut foreign = 0usize;
     for (k, v) in &entries {
-        if let Key::Vector(id) = Key::decode(k)? {
-            if !query.model.accepts(encoded_model(v, dims)?) {
-                foreign += 1;
-                continue;
-            }
-            scored.push((id, f64::from(query.vec.dot_encoded(v)?)));
+        let id = match Key::decode(k)? {
+            Key::Vector(id) | Key::VectorPiece { id, .. } => id,
+            _ => continue,
+        };
+        if !query.model.accepts(encoded_model(v, dims)?) {
+            foreign += 1;
+            continue;
         }
+        let score = f64::from(query.vec.dot_encoded(v)?);
+        best.entry(id)
+            .and_modify(|s| *s = s.max(score))
+            .or_insert(score);
     }
+    let mut scored: Vec<(ObjectId, f64)> = best.into_iter().collect();
     if foreign > 0 {
         return Err(BambooError::Config(format!(
             "{foreign} stored vector(s) were made by a different embedding model or prefix \

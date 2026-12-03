@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::keys::{
     adj_in_prefix, adj_in_type_prefix, adj_out_prefix, adj_out_type_prefix, label_prefix,
-    posting_prefix, prop_index_prefix, prop_index_value_prefix, schema_prefix, validate_token, Key,
-    SortableValue, P_SCHEMA, P_VERTEX,
+    posting_prefix, prop_index_prefix, prop_index_value_prefix, schema_prefix, validate_token,
+    vector_pieces_prefix, Key, SortableValue, P_SCHEMA, P_VERTEX,
 };
 use bamboo_core::model::{
     decode_doc_freq, decode_record, encode_doc_freq, encode_record, parse_rfc3339, EdgeHopHeader,
@@ -21,6 +21,7 @@ use bamboo_core::model::{
 };
 use bamboo_core::{ObjectId, ScopeSet};
 use bamboo_index::bm25::{diff as text_diff, DocTerms};
+use bamboo_index::pieces::MAX_PIECES;
 use bamboo_index::vector::QuantizedVec;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -402,10 +403,45 @@ pub fn value_to_embedding(v: &Value) -> Result<Vec<f32>> {
     }
 }
 
-/// Pending change to a vertex's `VEC/` entry.
+/// Interpret an `embedding` value: a list of numbers is one vector, a list
+/// of lists is one vector per piece of a long memory (see
+/// [`bamboo_index::pieces`]).
+pub fn value_to_embedding_change(v: &Value) -> Result<EmbeddingChange> {
+    match v {
+        Value::Null => Ok(EmbeddingChange::Remove),
+        Value::List(items) if matches!(items.first(), Some(Value::List(_))) => {
+            if items.len() > MAX_PIECES {
+                return Err(BambooError::InvalidArgument(format!(
+                    "embedding has {} pieces; at most {MAX_PIECES} are stored",
+                    items.len()
+                )));
+            }
+            let mut pieces = items
+                .iter()
+                .map(value_to_embedding)
+                .collect::<Result<Vec<_>>>()?;
+            if pieces.iter().any(Vec::is_empty) {
+                return Err(BambooError::Type(
+                    "each embedding piece must be a non-empty list of numbers".into(),
+                ));
+            }
+            if pieces.len() == 1 {
+                Ok(EmbeddingChange::Set(pieces.remove(0)))
+            } else {
+                Ok(EmbeddingChange::Pieces(pieces))
+            }
+        }
+        other => Ok(EmbeddingChange::Set(value_to_embedding(other)?)),
+    }
+}
+
+/// Pending change to a vertex's `VEC/` entries.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EmbeddingChange {
+    /// One vector for the whole object.
     Set(Vec<f32>),
+    /// One vector per piece of a long memory, in text order (two or more).
+    Pieces(Vec<Vec<f32>>),
     Remove,
 }
 
@@ -459,13 +495,7 @@ pub fn set_vertex_property(
             };
             Ok(None)
         }
-        EMBEDDING_PROPERTY => {
-            if value.is_null() {
-                Ok(Some(EmbeddingChange::Remove))
-            } else {
-                Ok(Some(EmbeddingChange::Set(value_to_embedding(&value)?)))
-            }
-        }
+        EMBEDDING_PROPERTY => Ok(Some(value_to_embedding_change(&value)?)),
         _ => {
             if value.is_null() {
                 v.properties.remove(key);
@@ -736,8 +766,10 @@ impl GraphTx {
             }
         }
         self.write_vertex(None, &rec).await?;
-        if let Some(EmbeddingChange::Set(e)) = embedding {
-            self.set_vector(&rec.id, Some(&e))?;
+        match embedding {
+            Some(EmbeddingChange::Set(e)) => self.set_vector(&rec.id, Some(&e))?,
+            Some(EmbeddingChange::Pieces(p)) => self.put_pieces(&rec.id, &p)?,
+            Some(EmbeddingChange::Remove) | None => {}
         }
         self.stats.nodes_created += 1;
         self.stats.labels_added += rec.labels.len() as u64;
@@ -860,30 +892,71 @@ impl GraphTx {
         Ok(())
     }
 
-    /// Write or remove `VEC/{id}` (L2-normalized, int8-quantized).
+    /// Write or remove `VEC/{id}` (L2-normalized, int8-quantized). Leaves
+    /// any piece vectors alone; [`Self::apply_embedding`] replaces them all.
     pub fn set_vector(&mut self, id: &ObjectId, embedding: Option<&[f32]>) -> Result<()> {
         let key = enc(Key::Vector(*id))?;
         match embedding {
             None => self.delete(key),
             Some(e) => {
-                if e.len() != self.dims {
-                    return Err(BambooError::InvalidArgument(format!(
-                        "embedding has {} dimensions, partition expects {}",
-                        e.len(),
-                        self.dims
-                    )));
-                }
-                let q = QuantizedVec::quantize_normalized(e)?;
-                self.put(key, q.to_bytes_tagged(self.vector_tag));
+                let bytes = self.quantize(e)?;
+                self.put(key, bytes);
             }
         }
         Ok(())
     }
 
-    /// Apply an embedding change produced by [`set_vertex_property`].
-    pub fn apply_embedding(&mut self, id: &ObjectId, change: &EmbeddingChange) -> Result<()> {
+    fn quantize(&self, e: &[f32]) -> Result<Vec<u8>> {
+        if e.len() != self.dims {
+            return Err(BambooError::InvalidArgument(format!(
+                "embedding has {} dimensions, partition expects {}",
+                e.len(),
+                self.dims
+            )));
+        }
+        Ok(QuantizedVec::quantize_normalized(e)?.to_bytes_tagged(self.vector_tag))
+    }
+
+    /// Write one vector per piece: the first at `VEC/{id}`, the rest at
+    /// `VEC/{id}/{nnn}`. Does not remove pieces left from a longer text.
+    fn put_pieces(&mut self, id: &ObjectId, pieces: &[Vec<f32>]) -> Result<()> {
+        if pieces.len() > MAX_PIECES {
+            return Err(BambooError::InvalidArgument(format!(
+                "embedding has {} pieces; at most {MAX_PIECES} are stored",
+                pieces.len()
+            )));
+        }
+        let Some((first, rest)) = pieces.split_first() else {
+            return self.set_vector(id, None);
+        };
+        self.set_vector(id, Some(first))?;
+        for (i, p) in rest.iter().enumerate() {
+            let piece = u16::try_from(i + 1)
+                .map_err(|_| BambooError::InvalidArgument("too many embedding pieces".into()))?;
+            let bytes = self.quantize(p)?;
+            self.put(enc(Key::VectorPiece { id: *id, piece })?, bytes);
+        }
+        Ok(())
+    }
+
+    /// Remove every `VEC/{id}/{nnn}` piece vector.
+    async fn clear_pieces(&mut self, id: &ObjectId) -> Result<()> {
+        let old = self
+            .scan_prefix(&vector_pieces_prefix(id), usize::MAX)
+            .await?;
+        for (k, _) in old {
+            self.delete(k.to_vec());
+        }
+        Ok(())
+    }
+
+    /// Apply an embedding change produced by [`set_vertex_property`],
+    /// replacing all of the object's vectors.
+    pub async fn apply_embedding(&mut self, id: &ObjectId, change: &EmbeddingChange) -> Result<()> {
+        self.clear_pieces(id).await?;
         match change {
             EmbeddingChange::Set(e) => self.set_vector(id, Some(e)),
+            EmbeddingChange::Pieces(p) => self.put_pieces(id, p),
             EmbeddingChange::Remove => self.set_vector(id, None),
         }
     }
@@ -915,6 +988,7 @@ impl GraphTx {
             self.delete(k);
         }
         self.apply_text(id, v.text(), None).await?;
+        self.clear_pieces(id).await?;
         self.delete(enc(Key::Vector(*id))?);
         self.delete(enc(Key::Vertex(*id))?);
         self.stats.nodes_deleted += 1;

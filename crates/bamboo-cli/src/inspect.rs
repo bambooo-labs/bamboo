@@ -24,12 +24,13 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::Posting { .. }) => FtPosting::decode(value).map(|p| format!("{p:?}")),
         Ok(Key::DocFreq { .. }) => decode_doc_freq(value).map(|d| format!("doc_freq = {d}")),
         Ok(Key::FtsStats) => FtsStats::decode(value).map(|s| format!("{s:?}")),
-        Ok(Key::Vector(_)) => {
+        // The dimension count is not in the value (an optional model tag
+        // follows the components), so only the size is shown.
+        Ok(Key::Vector(_) | Key::VectorPiece { .. }) => {
             if value.len() >= 4 {
                 let scale = f32::from_le_bytes([value[0], value[1], value[2], value[3]]);
                 Ok(format!(
-                    "QuantizedVec {{ scale: {scale}, dims: {}, bytes: {} }}",
-                    value.len() - 4,
+                    "QuantizedVec {{ scale: {scale}, bytes: {} }}",
                     value.len()
                 ))
             } else {
@@ -140,7 +141,12 @@ mod tests {
             (
                 key(Key::Vector(id)),
                 [0.5f32.to_le_bytes().to_vec(), vec![1, 2, 3]].concat(),
-                "scale: 0.5, dims: 3, bytes: 7",
+                "scale: 0.5, bytes: 7",
+            ),
+            (
+                key(Key::VectorPiece { id, piece: 2 }),
+                [0.25f32.to_le_bytes().to_vec(), vec![1, 2]].concat(),
+                "/002 -> QuantizedVec { scale: 0.25, bytes: 6 }",
             ),
             (key(Key::Vector(id)), vec![1, 2], "<2 bytes>"),
             (

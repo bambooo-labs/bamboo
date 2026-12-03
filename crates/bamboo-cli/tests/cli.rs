@@ -205,7 +205,7 @@ fn serve_starts_and_recalls_in_under_two_seconds() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("QuantizedVec { scale:"), "{text}");
-    assert!(text.contains("dims: 4, bytes: 8"), "{text}");
+    assert!(text.contains("bytes: 8"), "{text}");
 }
 
 #[test]

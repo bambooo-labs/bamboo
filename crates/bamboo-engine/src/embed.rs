@@ -9,6 +9,7 @@
 use async_trait::async_trait;
 use bamboo_core::config::EmbeddingEndpoint;
 use bamboo_core::error::{BambooError, Result};
+use bamboo_index::pieces::{split_pieces, PIECE_OVERLAP_TOKENS, PIECE_TOKENS};
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -69,6 +70,29 @@ pub async fn embed_document(e: &dyn Embedder, text: &str) -> Result<Vec<f32>> {
         .await?
         .pop()
         .ok_or_else(|| BambooError::Unavailable("embedding service returned no vector".into()))
+}
+
+/// Split each memory into pieces ([`bamboo_index::pieces`]) and embed them
+/// all in one request. Returns one list of piece vectors per text.
+pub async fn embed_pieces(e: &dyn Embedder, texts: &[String]) -> Result<Vec<Vec<Vec<f32>>>> {
+    let split: Vec<Vec<&str>> = texts
+        .iter()
+        .map(|t| split_pieces(t, PIECE_TOKENS, PIECE_OVERLAP_TOKENS))
+        .collect();
+    let flat: Vec<String> = split.iter().flatten().map(|p| p.to_string()).collect();
+    let vectors = embed_documents(e, &flat).await?;
+    if vectors.len() != flat.len() {
+        return Err(BambooError::Unavailable(format!(
+            "embedding service returned {} vectors for {} texts",
+            vectors.len(),
+            flat.len()
+        )));
+    }
+    let mut it = vectors.into_iter();
+    Ok(split
+        .iter()
+        .map(|pieces| it.by_ref().take(pieces.len()).collect())
+        .collect())
 }
 
 /// Which vectors a store may compare: those tagged with `tag`, and untagged

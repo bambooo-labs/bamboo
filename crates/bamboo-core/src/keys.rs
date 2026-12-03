@@ -265,7 +265,14 @@ pub enum Key {
         term: String,
     },
     FtsStats,
+    /// The vector of a memory, or of its first piece.
     Vector(ObjectId),
+    /// The vector of a later piece of a long memory (`piece >= 1`):
+    /// `VEC/{uuid}/{piece}`, three decimal digits.
+    VectorPiece {
+        id: ObjectId,
+        piece: u16,
+    },
     Tx(IdempotencyKey),
     Schema {
         kind: SchemaKind,
@@ -359,6 +366,16 @@ impl Key {
                 out.extend_from_slice(P_VECTOR);
                 push_id(&mut out, id);
             }
+            Key::VectorPiece { id, piece } => {
+                if *piece == 0 || *piece > MAX_VECTOR_PIECE {
+                    return Err(bad(&format!(
+                        "vector piece must be 1..={MAX_VECTOR_PIECE}, got {piece}"
+                    )));
+                }
+                out.extend_from_slice(P_VECTOR);
+                push_id(&mut out, id);
+                out.extend_from_slice(format!("/{piece:03}").as_bytes());
+            }
             Key::Tx(k) => {
                 out.extend_from_slice(P_TX);
                 out.extend_from_slice(k.as_str().as_bytes());
@@ -433,7 +450,23 @@ impl Key {
             return Ok(Key::FtsStats);
         }
         if let Some(r) = b.strip_prefix(P_VECTOR) {
-            return Ok(Key::Vector(ObjectId::parse_bytes(r)?));
+            if r.len() == OBJECT_ID_LEN {
+                return Ok(Key::Vector(ObjectId::parse_bytes(r)?));
+            }
+            let id = ObjectId::parse_bytes(
+                r.get(..OBJECT_ID_LEN)
+                    .ok_or_else(|| bad("VEC/ key too short"))?,
+            )?;
+            let piece = match &r[OBJECT_ID_LEN..] {
+                [b'/', d @ ..] if d.len() == 3 && d.iter().all(u8::is_ascii_digit) => {
+                    d.iter().fold(0u16, |n, c| n * 10 + u16::from(c - b'0'))
+                }
+                _ => return Err(bad("VEC/ key has a malformed piece number")),
+            };
+            if piece == 0 || piece > MAX_VECTOR_PIECE {
+                return Err(bad("VEC/ key piece out of range"));
+            }
+            return Ok(Key::VectorPiece { id, piece });
         }
         if let Some(r) = b.strip_prefix(P_TX) {
             let s = std::str::from_utf8(r).map_err(|_| bad("TX/ key not UTF-8"))?;
@@ -558,6 +591,17 @@ pub fn adj_in_type_prefix(dst: &ObjectId, rel_type: &str) -> Result<Vec<u8>> {
     ))
 }
 
+/// Highest piece number of a long memory's vectors (piece 0 is `VEC/{uuid}`).
+pub const MAX_VECTOR_PIECE: u16 = 63;
+
+/// `VEC/{uuid}/`: the later pieces of one memory's vectors.
+pub fn vector_pieces_prefix(id: &ObjectId) -> Vec<u8> {
+    let mut out = P_VECTOR.to_vec();
+    push_id(&mut out, id);
+    out.push(b'/');
+    out
+}
+
 /// `LB/{label}/`
 pub fn label_prefix(label: &str) -> Result<Vec<u8>> {
     validate_token("label", label)?;
@@ -666,6 +710,7 @@ mod tests {
             arb_token().prop_map(|term| Key::DocFreq { term }),
             Just(Key::FtsStats),
             arb_id().prop_map(Key::Vector),
+            (arb_id(), 1..=MAX_VECTOR_PIECE).prop_map(|(id, piece)| Key::VectorPiece { id, piece }),
             "[ -~]{1,64}".prop_map(|s| Key::Tx(IdempotencyKey::new(s).unwrap())),
             (
                 prop_oneof![

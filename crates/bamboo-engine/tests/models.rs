@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Elastic-2.0
 //! Embedding model profiles: prefixes, model tags on stored vectors, recall
-//! refusing vectors from another model, and `reembed` rebuilding them.
+//! refusing vectors from another model, `reembed` rebuilding them, and long
+//! memories stored as one vector per piece.
 
 use async_trait::async_trait;
 use bamboo_core::config::BambooConfig;
@@ -280,4 +281,199 @@ async fn reembed_checks_the_vector_size() {
     let e = engine().await;
     let err = reembed(&writer(&e), &Wide, 64, false).await.unwrap_err();
     assert!(err.to_string().contains("8 dimensions"), "{err}");
+}
+
+/// Like a real model with a short context: reads only the first 2,048 bytes.
+#[derive(Debug)]
+struct ShortContext;
+
+#[async_trait]
+impl Embedder for ShortContext {
+    fn dims(&self) -> usize {
+        4
+    }
+    fn describe(&self) -> String {
+        "short context".into()
+    }
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        Ok(texts
+            .iter()
+            .map(|t| {
+                let end = (0..=t.len().min(2048))
+                    .rev()
+                    .find(|i| t.is_char_boundary(*i))
+                    .unwrap_or(0);
+                if t[..end].contains("card") {
+                    vec![1.0, 0.0, 0.0, 0.0]
+                } else {
+                    vec![0.0, 1.0, 0.0, 0.0]
+                }
+            })
+            .collect())
+    }
+    fn model_tag(&self) -> u64 {
+        77
+    }
+}
+
+async fn vector_keys(e: &Engine) -> Vec<String> {
+    use bamboo_engine::kv::KvRead;
+    let w = writer(e);
+    let db = w.db();
+    let kv: &dyn KvRead = db.as_ref();
+    kv.scan_prefix(bamboo_core::keys::P_VECTOR, usize::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| String::from_utf8_lossy(&k).into_owned())
+        .collect()
+}
+
+/// A session whose payment fact is near the end, past the model's context.
+fn long_session() -> String {
+    format!(
+        "{}Later that day my card declined at the till.",
+        "We talked about rain all weekend and the garden. ".repeat(120)
+    )
+}
+
+#[tokio::test]
+async fn long_memories_are_found_by_their_last_piece() {
+    let mut e = engine().await;
+    e.set_embedder(Arc::new(ShortContext));
+    let text = long_session();
+    exec(
+        &e,
+        "CREATE (f:Fact {text: $t})",
+        &[("t", Value::String(text.clone()))],
+    )
+    .await
+    .unwrap();
+    store(&e, "rain all weekend", [0.0, 1.0, 0.0, 0.0]).await;
+
+    let r = reembed(&writer(&e), &ShortContext, 64, false)
+        .await
+        .unwrap();
+    assert_eq!((r.added, r.current), (1, 1), "{r:?}");
+    let keys = vector_keys(&e).await;
+    assert!(keys.len() > 3, "{keys:?}");
+    assert!(keys.iter().any(|k| k.ends_with("/001")), "{keys:?}");
+
+    // The long memory ranks first, once, on the strength of its last piece.
+    let found = recall(&e).await.unwrap();
+    assert_eq!(found.first(), Some(&text));
+    assert_eq!(found.iter().filter(|t| **t == text).count(), 1);
+    let ids = vector_only(&e).await.unwrap();
+    assert_eq!(ids.rows.len(), 2, "one row per memory, not per piece");
+
+    // Nothing left to do on a second run.
+    let again = reembed(&writer(&e), &ShortContext, 64, false)
+        .await
+        .unwrap();
+    assert_eq!((again.reembedded, again.added, again.current), (0, 0, 2));
+}
+
+#[tokio::test]
+async fn single_vectors_on_long_text_are_split_by_reembed() {
+    let mut e = engine().await;
+    e.set_embedder(Arc::new(ShortContext));
+    // Stored before pieces existed: one vector from the start of the text.
+    exec(
+        &e,
+        "CREATE (f:Fact {text: $t, embedding: $v})",
+        &[
+            ("t", Value::String(long_session())),
+            ("v", vecv(&[0.0, 1.0, 0.0, 0.0])),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(vector_keys(&e).await.len(), 1);
+    let r = reembed(&writer(&e), &ShortContext, 64, false)
+        .await
+        .unwrap();
+    assert_eq!((r.reembedded, r.current), (1, 0), "{r:?}");
+    assert!(vector_keys(&e).await.len() > 3);
+}
+
+#[tokio::test]
+async fn pieces_are_replaced_and_deleted_with_the_memory() {
+    let e = engine().await;
+    let pieces = Value::List(vec![
+        vecv(&[0.0, 1.0, 0.0, 0.0]),
+        vecv(&[0.0, 0.0, 1.0, 0.0]),
+        vecv(&[1.0, 0.0, 0.0, 0.0]),
+    ]);
+    let r = exec(
+        &e,
+        "CREATE (f:Fact {text: 'long', embedding: $p}) RETURN id(f)",
+        &[("p", pieces.clone())],
+    )
+    .await
+    .unwrap();
+    let raw = r.rows[0][0].clone();
+    let id = Value::String(raw.as_str().unwrap_or_default().to_string());
+    assert_eq!(vector_keys(&e).await.len(), 3);
+    // The last piece matches; the memory is returned once.
+    let hits = vector_only(&e).await.unwrap();
+    assert_eq!(hits.rows, vec![vec![raw]]);
+
+    // Fewer pieces: the extra ones go.
+    exec(
+        &e,
+        "MATCH (f:Fact) WHERE id(f) = $id SET f.embedding = $p",
+        &[
+            ("id", id.clone()),
+            (
+                "p",
+                Value::List(vec![
+                    vecv(&[0.0, 1.0, 0.0, 0.0]),
+                    vecv(&[1.0, 0.0, 0.0, 0.0]),
+                ]),
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    let keys = vector_keys(&e).await;
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(keys.iter().any(|k| k.ends_with("/001")));
+
+    // A plain vector replaces them all.
+    exec(
+        &e,
+        "MATCH (f:Fact) WHERE id(f) = $id SET f.embedding = $v",
+        &[("id", id.clone()), ("v", vecv(&[0.0, 1.0, 0.0, 0.0]))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(vector_keys(&e).await.len(), 1);
+
+    exec(
+        &e,
+        "MATCH (f:Fact) WHERE id(f) = $id SET f.embedding = $p",
+        &[("id", id.clone()), ("p", pieces)],
+    )
+    .await
+    .unwrap();
+    exec(
+        &e,
+        "MATCH (f:Fact) WHERE id(f) = $id DETACH DELETE f",
+        &[("id", id)],
+    )
+    .await
+    .unwrap();
+    assert!(vector_keys(&e).await.is_empty());
+
+    // Too many pieces, or pieces of the wrong size, are refused.
+    let many = Value::List(vec![vecv(&[1.0, 0.0, 0.0, 0.0]); 65]);
+    let err = exec(&e, "CREATE (f:Fact {embedding: $p})", &[("p", many)])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("at most 64"), "{err}");
+    let bad = Value::List(vec![vecv(&[1.0, 0.0, 0.0, 0.0]), vecv(&[1.0, 0.0])]);
+    let err = exec(&e, "CREATE (f:Fact {embedding: $p})", &[("p", bad)])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dimensions"), "{err}");
 }

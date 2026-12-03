@@ -3,21 +3,23 @@
 //! model, after changing models or prefixes.
 //!
 //! Only the derived `VEC/` entries change; facts, ids and history do not.
+//! Long memories are split into pieces with one vector each.
 //! Each batch commits as one atomic write through the partition's fenced
 //! writer, and vectors already made by the current model are skipped, so an
 //! interrupted run can simply be started again.
 
-use crate::embed::{embed_documents, Embedder};
-use crate::graph::get_vertex;
+use crate::embed::{embed_pieces, Embedder};
+use crate::graph::{get_vertex, EmbeddingChange};
 use crate::kv::KvRead;
 use crate::recall::FACT_LABEL;
 use crate::writer::{Begin, PartitionWriter};
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::keys::{label_prefix, Key, P_VECTOR};
 use bamboo_core::ObjectId;
+use bamboo_index::pieces::{split_pieces, PIECE_OVERLAP_TOKENS, PIECE_TOKENS};
 use bamboo_index::vector::encoded_model;
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Texts embedded per request and per atomic write.
 pub const DEFAULT_REEMBED_BATCH: usize = 64;
@@ -26,11 +28,11 @@ pub const DEFAULT_REEMBED_BATCH: usize = 64;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ReembedReport {
     pub partition: String,
-    /// Vectors rebuilt with the current model.
+    /// Objects whose vectors were rebuilt with the current model.
     pub reembedded: usize,
     /// Memories that had no vector (stored while embeddings were off or down).
     pub added: usize,
-    /// Vectors already made by the current model.
+    /// Objects whose vectors are already from the current model.
     pub current: usize,
     /// Vectors on objects with no `text`, which cannot be rebuilt.
     pub without_text: usize,
@@ -39,7 +41,8 @@ pub struct ReembedReport {
 }
 
 /// Rebuild every vector in `writer`'s partition that the current model did
-/// not make, and add vectors to memories that have none.
+/// not make, re-split memories whose stored pieces no longer match their
+/// text, and add vectors to memories that have none.
 pub async fn reembed(
     writer: &PartitionWriter,
     embedder: &dyn Embedder,
@@ -61,18 +64,18 @@ pub async fn reembed(
         ..ReembedReport::default()
     };
 
-    // Vectors to rebuild, and every object that already has one.
-    let mut stale: BTreeSet<ObjectId> = BTreeSet::new();
-    let mut has_vector: BTreeSet<ObjectId> = BTreeSet::new();
+    // Every object with vectors: how many pieces, and whether all of them
+    // were made by the current model.
+    let mut stored: BTreeMap<ObjectId, (usize, bool)> = BTreeMap::new();
     for (k, v) in kv.scan_prefix(P_VECTOR, usize::MAX).await? {
-        if let Key::Vector(id) = Key::decode(&k)? {
-            has_vector.insert(id);
-            if tag != 0 && encoded_model(&v, dims)? == Some(tag) {
-                report.current += 1;
-            } else {
-                stale.insert(id);
-            }
-        }
+        let id = match Key::decode(&k)? {
+            Key::Vector(id) | Key::VectorPiece { id, .. } => id,
+            _ => continue,
+        };
+        let current = tag != 0 && encoded_model(&v, dims)? == Some(tag);
+        let e = stored.entry(id).or_insert((0, true));
+        e.0 += 1;
+        e.1 &= current;
     }
     // Memories with no vector at all.
     let mut missing: BTreeSet<ObjectId> = BTreeSet::new();
@@ -81,7 +84,7 @@ pub async fn reembed(
         .await?
     {
         if let Key::Label { id, .. } = Key::decode(&k)? {
-            if !has_vector.contains(&id) {
+            if !stored.contains_key(&id) {
                 missing.insert(id);
             }
         }
@@ -89,34 +92,46 @@ pub async fn reembed(
 
     let mut todo: Vec<(ObjectId, String, bool)> = Vec::new();
     let mut drop: Vec<ObjectId> = Vec::new();
-    for (id, had) in stale
+    let candidates = stored
         .iter()
-        .map(|id| (*id, true))
-        .chain(missing.iter().map(|id| (*id, false)))
-    {
+        .map(|(id, s)| (*id, Some(*s)))
+        .chain(missing.iter().map(|id| (*id, None)));
+    for (id, had) in candidates {
         let text = get_vertex(kv, &id)
             .await?
             .and_then(|v| v.text().map(str::to_string))
             .filter(|t| !t.trim().is_empty());
-        match text {
-            Some(t) => todo.push((id, t, had)),
-            None if had => {
+        match (text, had) {
+            // Current model and split the way the text splits now.
+            (Some(t), Some((pieces, true)))
+                if pieces == split_pieces(&t, PIECE_TOKENS, PIECE_OVERLAP_TOKENS).len() =>
+            {
+                report.current += 1;
+            }
+            (Some(t), had) => todo.push((id, t, had.is_some())),
+            (None, Some((_, true))) => report.current += 1,
+            (None, Some(_)) => {
                 report.without_text += 1;
                 if drop_without_text {
                     drop.push(id);
                 }
             }
-            None => {}
+            (None, None) => {}
         }
     }
 
     for chunk in todo.chunks(batch.max(1)) {
         let texts: Vec<String> = chunk.iter().map(|(_, t, _)| t.trim().to_string()).collect();
-        let vectors = embed_documents(embedder, &texts).await?;
+        let vectors = embed_pieces(embedder, &texts).await?;
         let mut txn = fresh(writer).await?;
         txn.tx.vector_tag = tag;
-        for ((id, _, had), v) in chunk.iter().zip(&vectors) {
-            txn.tx.set_vector(id, Some(v))?;
+        for ((id, _, had), mut pieces) in chunk.iter().zip(vectors) {
+            let change = if pieces.len() == 1 {
+                EmbeddingChange::Set(pieces.remove(0))
+            } else {
+                EmbeddingChange::Pieces(pieces)
+            };
+            txn.tx.apply_embedding(id, &change).await?;
             if *had {
                 report.reembedded += 1;
             } else {
@@ -128,7 +143,7 @@ pub async fn reembed(
     for chunk in drop.chunks(batch.max(1)) {
         let mut txn = fresh(writer).await?;
         for id in chunk {
-            txn.tx.set_vector(id, None)?;
+            txn.tx.apply_embedding(id, &EmbeddingChange::Remove).await?;
             report.dropped += 1;
         }
         writer.commit(txn, "{}".into()).await?;

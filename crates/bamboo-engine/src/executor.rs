@@ -1133,7 +1133,7 @@ impl<'a> Executor<'a> {
             let tx = self.tx()?;
             tx.update_vertex(&old, &new).await?;
             if let Some(c) = change {
-                tx.apply_embedding(&id, &c)?;
+                tx.apply_embedding(&id, &c).await?;
             }
             tx.stats.properties_set += 1;
         } else {
@@ -1178,7 +1178,7 @@ impl<'a> Executor<'a> {
             let tx = self.tx()?;
             tx.update_vertex(&old, &new).await?;
             if drop_embedding {
-                tx.apply_embedding(&id, &EmbeddingChange::Remove)?;
+                tx.apply_embedding(&id, &EmbeddingChange::Remove).await?;
             }
         } else {
             let tx = self.tx()?;

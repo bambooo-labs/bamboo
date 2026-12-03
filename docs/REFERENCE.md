@@ -160,6 +160,8 @@ Every vector is stored with an 8-byte tag naming the model, the vector size and 
 
 After changing the model or its prefixes, stop the server and run `bamboo reembed`. It takes each partition's writer lease, rebuilds every vector the current model did not make from the memory's `text`, adds vectors to memories stored while embeddings were off or down, and commits each batch of 64 as one atomic write. Facts, ids and history do not change, and vectors that are already current are skipped, so an interrupted run can be started again. Vectors on objects with no `text` cannot be rebuilt: it reports them, and `--drop-without-text` removes them. Writers, readers and gateways must share the same `[embedding]` section.
 
+**Long memories are stored in pieces.** One vector for a whole session blurs the facts near its end, and most models silently drop text past their context. `remember` and `reembed` split text longer than about 512 tokens (2,048 bytes) into pieces that end at a paragraph, line, sentence or word, each repeating about 64 tokens of the one before, up to 64 pieces. Each piece gets its own vector (`VEC/{uuid}` for the first, `VEC/{uuid}/{nnn}` for the rest) in the same atomic write, and vector recall scores a memory by its best piece, so it is still returned once. Clients that embed text themselves can pass `embedding` as a list of vectors. Setting `embedding` again replaces all pieces; deleting the memory removes them. `bamboo reembed` also splits memories stored before pieces existed.
+
 ### MCP
 
 Bamboo is an MCP server with two tools:
@@ -285,7 +287,7 @@ The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Re
 * Every query is subject to `timeout_ms`, `max_rows`, `max_hops` and `max_scanned_keys`.
 * Queries are capped at 1 MiB. Expression trees are capped at 256 levels: nesting, `NOT` and unary-minus chains, `.prop` and `[i]` chains, and each link of an operator chain such as `a + b + c` all count. A deeper query gets a `SYNTAX` error instead of exhausting the stack. `AND`, `OR` and `XOR` chains are built as balanced trees, so `n` conditions add only `⌈log2 n⌉` levels: a filter with thousands of `OR`ed conditions parses fine, though `x IN $list` is simpler for long lists of values.
 
-**Reserved property names:** `visibility`, `owner`, `confidence`, `valid_from` and `valid_to` set record metadata. `embedding` is quantized into the `VEC/` key and is never stored on the vertex itself. `text` is indexed for BM25.
+**Reserved property names:** `visibility`, `owner`, `confidence`, `valid_from` and `valid_to` set record metadata. `embedding` is quantized into the `VEC/` key and is never stored on the vertex itself; it is a list of numbers, or a list of up to 64 such lists for a long memory stored in pieces. `text` is indexed for BM25.
 
 ## Running in the cloud
 
@@ -392,6 +394,7 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `LB/{label}/{uuid}`, `PI/{index}/{value}/{uuid}` | Label index and property index |
 | `FT/{term}/{uuid}`, `FT$/{term}`, `FTS/stats` | BM25 postings, document frequencies and corpus statistics |
 | `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` + an optional 8-byte model tag (780 bytes at D = 768; 772 without a tag) |
+| `VEC/{uuid}/{nnn}` | Vector of piece `nnn` (001–063) of a long memory, in the same encoding; piece 0 is `VEC/{uuid}` |
 | `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta`, `CAT/seq` | Idempotency records, schema, format version / writer epoch, and the latest commit sequence (readers use it to wait for a write) |
 
 Key encoding rules:

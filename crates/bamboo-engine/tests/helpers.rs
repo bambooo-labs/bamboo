@@ -9,8 +9,9 @@ use bamboo_core::model::{EdgeRecord, VertexRecord};
 use bamboo_core::{BambooError, ObjectId, ScopeSet};
 use bamboo_engine::classify;
 use bamboo_engine::graph::{
-    edge_property, set_edge_property, set_vertex_property, value_to_embedding, value_to_micros,
-    vertex_property, vertex_visible, EmbeddingChange, SYSTEM_PROPERTIES,
+    edge_property, set_edge_property, set_vertex_property, value_to_embedding,
+    value_to_embedding_change, value_to_micros, vertex_property, vertex_visible, EmbeddingChange,
+    SYSTEM_PROPERTIES,
 };
 use bamboo_engine::recall::{estimate_tokens, RecallHit, RecallOptions, MAX_RECALL_HOPS};
 use bamboo_index::fusion::RankWeights;
@@ -626,6 +627,29 @@ fn embeddings_must_be_numeric_lists() {
     );
     assert!(value_to_embedding(&Value::Float(1.0)).is_err());
     assert!(value_to_embedding(&Value::List(vec![Value::Bool(true)])).is_err());
+}
+
+#[test]
+fn embeddings_may_come_in_pieces() {
+    let v = |x: f64| Value::List(vec![Value::Float(x), Value::Float(0.0)]);
+    assert_eq!(
+        value_to_embedding_change(&Value::List(vec![v(1.0), v(0.5)])).unwrap(),
+        EmbeddingChange::Pieces(vec![vec![1.0, 0.0], vec![0.5, 0.0]])
+    );
+    // One piece is just a vector; null removes them all.
+    assert_eq!(
+        value_to_embedding_change(&Value::List(vec![v(1.0)])).unwrap(),
+        EmbeddingChange::Set(vec![1.0, 0.0])
+    );
+    assert_eq!(
+        value_to_embedding_change(&Value::Null).unwrap(),
+        EmbeddingChange::Remove
+    );
+    assert!(value_to_embedding_change(&Value::List(vec![v(1.0), Value::Int(1)])).is_err());
+    assert!(value_to_embedding_change(&Value::List(vec![v(1.0); 65]))
+        .unwrap_err()
+        .to_string()
+        .contains("at most 64"));
 }
 
 #[test]
