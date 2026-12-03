@@ -291,8 +291,12 @@ async fn b_zero_overlap_paraphrase_wins_via_vector() {
     let v = vector(
         snap.as_ref(),
         &agent(),
-        &q,
-        DIMS,
+        &bamboo_engine::recall::VectorQuery::new(
+            &q,
+            DIMS,
+            bamboo_engine::embed::VectorModel::UNCHECKED,
+        )
+        .unwrap(),
         3,
         bamboo_core::TemporalFilter::Current,
         &ScanBudget::unlimited(),

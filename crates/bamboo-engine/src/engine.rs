@@ -244,6 +244,7 @@ impl Engine {
             dims: self.cfg.default_vec_dims,
             now: now_micros(),
             embedder: self.embedder.clone(),
+            vector_model: crate::embed::VectorModel::of(self.embedder.as_deref()),
         };
         let timeout = Duration::from_millis(self.cfg.limits.timeout_ms.max(1));
         if let Statement::Admin(cmd) = &stmt {

@@ -137,12 +137,28 @@ New entities and episodes get the memory's visibility. Retries with the same `id
 | `BAMBOO_EMBEDDING_API_KEY` | Sent as `Authorization: Bearer`. Read only from the environment, never from the config file, and never logged. |
 | `send_dimensions` | Ask the model for `engine.default_vec_dims` dimensions (on for `openai`, whose models can shorten vectors). |
 | `timeout_ms` | Per request, default 10,000. |
+| `query_prefix` / `BAMBOO_EMBEDDING_QUERY_PREFIX` | Text put before search queries. Unset = the model's known prefix (below); `""` (environment: `none`) sends queries as they are. |
+| `document_prefix` / `BAMBOO_EMBEDDING_DOCUMENT_PREFIX` | Text put before stored memories, likewise. An environment value gets one trailing space. |
 | `BAMBOO_VECTOR_DIMS` | `engine.default_vec_dims` (default 768). Must match the model and cannot change once vectors are stored. |
 
 * `/v1/remember` embeds the text at the gateway before writing, so the vector commits with the fact. If the embedding call fails, the memory is still stored without a vector (`embedded: false`).
 * `memory.recall` called without a query vector (from `/v1/recall`, `/v1/cypher` or gRPC) embeds the query text on the engine (`serve`, `reader` or `writer`). If that fails, recall falls back to keyword and graph search and logs a warning.
 * A model that returns the wrong number of dimensions is a configuration error that names the dimensions to set. `bamboo doctor` sends one test request and reports the model, URL and dimensions.
 * Requests go in batches of 64 texts. With embeddings off, everything works on keywords and the graph.
+
+**Model profiles.** Many embedding models are trained with task prefixes and lose accuracy without them; Ollama and most servers do not add them. Bamboo adds the known ones, matched on the model name:
+
+| Model name contains | Query prefix | Memory prefix |
+|---|---|---|
+| `embeddinggemma` | `task: search result \| query: ` | `title: none \| text: ` |
+| `nomic-embed-text` | `search_query: ` | `search_document: ` |
+| `e5-` | `query: ` | `passage: ` |
+| `bge-…-en`, `mxbai-embed-large`, `snowflake-arctic-embed` | `Represent this sentence for searching relevant passages: ` | none |
+| anything else | none | none |
+
+Every vector is stored with an 8-byte tag naming the model, the vector size and both prefixes. Recall compares only vectors with the current tag: if the store holds vectors from another model or prefix setting, `memory.recall` and `memory.vector` fail with a configuration error instead of returning meaningless scores. Vectors stored before tags existed (or with embeddings off) carry no tag; they are accepted by models without prefixes, as before.
+
+After changing the model or its prefixes, stop the server and run `bamboo reembed`. It takes each partition's writer lease, rebuilds every vector the current model did not make from the memory's `text`, adds vectors to memories stored while embeddings were off or down, and commits each batch of 64 as one atomic write. Facts, ids and history do not change, and vectors that are already current are skipped, so an interrupted run can be started again. Vectors on objects with no `text` cannot be rebuilt: it reports them, and `--drop-without-text` removes them. Writers, readers and gateways must share the same `[embedding]` section.
 
 ### MCP
 
@@ -308,6 +324,7 @@ bamboo gateway   --config config/cloudflare-r2.toml
 * **Writers and readers** that listen on anything other than localhost refuse to start without an engine token (`BAMBOO_ENGINE_TOKEN` or `gateway.engine_token`).
 * **`bamboo inspect --config … --prefix V/`** prints the decoded SlateDB keys and values of a partition without modifying anything.
 * **`bamboo doctor`** checks the configuration, storage access (including conditional writes), ports and exposure, and prints one line per check.
+* **`bamboo reembed`** rebuilds stored vectors with the configured embedding model (see [Model profiles](#text-only-memory-and-embeddings)). Stop the server first: it takes the writer leases.
 
 ## Configuration
 
@@ -316,7 +333,7 @@ bamboo gateway   --config config/cloudflare-r2.toml
 | `[storage]` | `url` (a connection string, see below), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http`. Optional. |
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
 | `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]` |
-| `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
+| `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms`, `query_prefix`, `document_prefix` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
 | `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key` |
 
 See [`config/local-dev.toml`](../config/local-dev.toml) and [`config/cloudflare-r2.toml`](../config/cloudflare-r2.toml).
@@ -352,6 +369,7 @@ Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-t
 | `BAMBOO_TLS_CERT`, `BAMBOO_TLS_KEY` | `gateway.tls_cert`, `gateway.tls_key` |
 | `BAMBOO_EMBEDDING_URL`, `BAMBOO_EMBEDDING_MODEL` | `embedding.url`, `embedding.model` |
 | `BAMBOO_EMBEDDING_API_KEY` | The embeddings API key (environment only) |
+| `BAMBOO_EMBEDDING_QUERY_PREFIX`, `BAMBOO_EMBEDDING_DOCUMENT_PREFIX` | `embedding.query_prefix`, `embedding.document_prefix` (`none` = no prefix) |
 | `BAMBOO_VECTOR_DIMS` | `engine.default_vec_dims` |
 | `BAMBOO_CACHE_DIR`, `BAMBOO_CACHE_GB` | `cache.foyer.nvme_path`, `nvme_capacity_gb` (a directory alone enables a 10 GB disk cache) |
 | `BAMBOO_DATA_DIR` | The default data folder (see below) |
@@ -373,7 +391,7 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `AO/{src}/{type}/{dst}/{edge}`, `AI/{dst}/{type}/{src}/{edge}` | Outgoing and incoming adjacency, each with a 17-byte validity header |
 | `LB/{label}/{uuid}`, `PI/{index}/{value}/{uuid}` | Label index and property index |
 | `FT/{term}/{uuid}`, `FT$/{term}`, `FTS/stats` | BM25 postings, document frequencies and corpus statistics |
-| `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` (772 bytes at D = 768) |
+| `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` + an optional 8-byte model tag (780 bytes at D = 768; 772 without a tag) |
 | `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta`, `CAT/seq` | Idempotency records, schema, format version / writer epoch, and the latest commit sequence (readers use it to wait for a write) |
 
 Key encoding rules:

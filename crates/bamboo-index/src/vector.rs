@@ -2,7 +2,10 @@
 //! Scaled `int8` vector quantization and SIMD dot products.
 //!
 //! Layout of a `VEC/{uuid}` value: 4-byte little-endian `f32` scale followed by
-//! `D` signed `i8` components (`772` bytes at `D = 768`).
+//! `D` signed `i8` components (`772` bytes at `D = 768`), then optionally an
+//! 8-byte little-endian model tag ([`MODEL_TAG_LEN`]) naming the embedding
+//! model and prefixes that made it (`780` bytes at `D = 768`). Values written
+//! before model tags existed, or by a server without `[embedding]`, have no tag.
 //!
 //! ```text
 //! scale = max_i |v_i| / 127
@@ -15,9 +18,34 @@ use bamboo_core::error::{BambooError, Result};
 /// Default embedding dimensionality.
 pub const DEFAULT_DIMS: usize = 768;
 
-/// Encoded byte length for `dims` components.
+/// Encoded byte length for `dims` components (without a model tag).
 pub const fn encoded_len(dims: usize) -> usize {
     4 + dims
+}
+
+/// Bytes of the optional model tag at the end of a `VEC/` value.
+pub const MODEL_TAG_LEN: usize = 8;
+
+/// The model tag of an encoded vector: `None` for an untagged value.
+pub fn encoded_model(b: &[u8], dims: usize) -> Result<Option<u64>> {
+    let plain = encoded_len(dims);
+    if b.len() == plain {
+        return Ok(None);
+    }
+    if b.len() == plain + MODEL_TAG_LEN {
+        let mut tag = [0u8; MODEL_TAG_LEN];
+        tag.copy_from_slice(&b[plain..]);
+        return Ok(Some(u64::from_le_bytes(tag)));
+    }
+    Err(length_err(b.len(), dims))
+}
+
+fn length_err(got: usize, dims: usize) -> BambooError {
+    BambooError::Codec(format!(
+        "encoded vector must be {} or {} bytes for {dims} dims, got {got}",
+        encoded_len(dims),
+        encoded_len(dims) + MODEL_TAG_LEN
+    ))
 }
 
 /// A scaled `int8` vector.
@@ -73,6 +101,15 @@ impl QuantizedVec {
         out
     }
 
+    /// Serialize with a model tag; tag `0` (unknown) writes the untagged form.
+    pub fn to_bytes_tagged(&self, model: u64) -> Vec<u8> {
+        let mut out = self.to_bytes();
+        if model != 0 {
+            out.extend_from_slice(&model.to_le_bytes());
+        }
+        out
+    }
+
     /// Deserialize, checking the expected dimensionality.
     pub fn from_bytes(b: &[u8], dims: usize) -> Result<Self> {
         let (scale, data) = split_encoded(b, dims)?;
@@ -109,17 +146,14 @@ impl QuantizedVec {
     }
 }
 
-/// Split an encoded vector into its scale and `i8` components.
+/// Split an encoded vector (tagged or not) into its scale and `i8` components.
 pub fn split_encoded(b: &[u8], dims: usize) -> Result<(f32, &[i8])> {
-    if b.len() != encoded_len(dims) {
-        return Err(BambooError::Codec(format!(
-            "encoded vector must be {} bytes for {dims} dims, got {}",
-            encoded_len(dims),
-            b.len()
-        )));
+    let plain = encoded_len(dims);
+    if b.len() != plain && b.len() != plain + MODEL_TAG_LEN {
+        return Err(length_err(b.len(), dims));
     }
     let scale = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    let body = &b[4..];
+    let body = &b[4..plain];
     // SAFETY: `u8` and `i8` have identical size, alignment and validity, so a
     // `&[u8]` may be reinterpreted as `&[i8]` of the same length and lifetime.
     let data = unsafe { std::slice::from_raw_parts(body.as_ptr().cast::<i8>(), body.len()) };
@@ -237,6 +271,28 @@ unsafe fn dot_neon(a: &[i8], b: &[i8]) -> i32 {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn model_tags_round_trip_and_old_values_still_read() {
+        let q = QuantizedVec::quantize(&[0.5, -1.0, 0.25]).unwrap();
+        let plain = q.to_bytes();
+        assert_eq!(
+            q.to_bytes_tagged(0),
+            plain,
+            "tag 0 writes the untagged form"
+        );
+        assert_eq!(encoded_model(&plain, 3).unwrap(), None);
+        let tagged = q.to_bytes_tagged(0xABCD);
+        assert_eq!(tagged.len(), encoded_len(3) + MODEL_TAG_LEN);
+        assert_eq!(encoded_model(&tagged, 3).unwrap(), Some(0xABCD));
+        assert_eq!(QuantizedVec::from_bytes(&tagged, 3).unwrap(), q);
+        assert_eq!(
+            q.dot_encoded(&tagged).unwrap(),
+            q.dot_encoded(&plain).unwrap()
+        );
+        assert!(encoded_model(&tagged[..9], 3).is_err());
+        assert!(split_encoded(&tagged[..9], 3).is_err());
+    }
 
     /// Deterministic xorshift + Box-Muller Gaussian generator.
     struct Rng(u64);

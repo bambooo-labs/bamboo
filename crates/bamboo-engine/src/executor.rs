@@ -13,7 +13,7 @@ use crate::graph::{
 };
 use crate::kv::{Budgeted, KvRead, ScanBudget};
 use crate::procedures::invalidate;
-use crate::recall::{keyword, recall, vector, RecallOptions};
+use crate::recall::{keyword, recall, vector, RecallOptions, VectorQuery};
 use crate::value::{cypher_cmp, cypher_eq, order_cmp, RtValue};
 use bamboo_core::config::QueryLimits;
 use bamboo_core::error::{BambooError, Result};
@@ -47,6 +47,8 @@ pub struct ExecEnv {
     pub now: Micros,
     /// Embeds `memory.recall` query text when no vector is passed.
     pub embedder: Option<std::sync::Arc<dyn crate::embed::Embedder>>,
+    /// Which stored vectors may be compared, and the tag new vectors get.
+    pub vector_model: crate::embed::VectorModel,
 }
 
 /// Executor output.
@@ -73,7 +75,10 @@ fn type_err(m: impl Into<String>) -> BambooError {
 }
 
 impl<'a> Executor<'a> {
-    pub fn new(store: Store<'a>, env: &'a ExecEnv) -> Self {
+    pub fn new(mut store: Store<'a>, env: &'a ExecEnv) -> Self {
+        if let Store::Write(tx) = &mut store {
+            tx.vector_tag = env.vector_model.tag;
+        }
         Executor {
             store,
             env,
@@ -1411,7 +1416,7 @@ impl<'a> Executor<'a> {
             if !text.trim().is_empty() {
                 // Recall still works on keywords and the graph if the
                 // embedding service is down.
-                match crate::embed::embed_one(e.as_ref(), &text).await {
+                match crate::embed::embed_query(e.as_ref(), &text).await {
                     Ok(v) => qv = Some(v),
                     Err(err) => {
                         tracing::warn!("recall without vectors: embedding the query failed: {err}")
@@ -1420,6 +1425,7 @@ impl<'a> Executor<'a> {
             }
         }
         let mut opts = self.arg_opts(a.get(2))?;
+        opts.vector_model = self.env.vector_model;
         if opts.as_of.is_none() {
             if let TemporalFilter::AsOf(t) = guard.temporal {
                 opts.as_of = Some(t);
@@ -1518,8 +1524,7 @@ impl<'a> Executor<'a> {
             vector(
                 &kv,
                 &guard.scope,
-                &v,
-                self.env.dims,
+                &VectorQuery::new(&v, self.env.dims, self.env.vector_model)?,
                 k,
                 temporal,
                 &self.budget,

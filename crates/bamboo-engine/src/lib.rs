@@ -29,6 +29,7 @@ pub mod kv;
 pub mod procedures;
 pub mod reader;
 pub mod recall;
+pub mod reembed;
 pub mod value;
 pub mod writer;
 

@@ -15,7 +15,7 @@
 use crate::service::{Caller, CypherCall, QueryService};
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::model::{parse_rfc3339, TemporalFilter, Value, Visibility};
-use bamboo_engine::embed::{embed_one, Embedder};
+use bamboo_engine::embed::{embed_document, Embedder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -178,7 +178,7 @@ pub async fn remember(
     // Validate before spending an embedding call.
     statement(&call, None)?;
     let embedding = match embedder {
-        Some(e) => match embed_one(e, call.text.trim()).await {
+        Some(e) => match embed_document(e, call.text.trim()).await {
             Ok(v) => Some(v),
             Err(err) => {
                 // Keep the memory: keyword and graph recall still find it.

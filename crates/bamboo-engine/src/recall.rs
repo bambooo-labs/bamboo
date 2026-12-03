@@ -15,6 +15,7 @@
 //!    candidates, attaching entity context and `(:Episode)` provenance.
 //! 5. **Pack** greedily into `token_budget` (`⌈bytes/4⌉`).
 
+use crate::embed::VectorModel;
 use crate::graph::{doc_freq, fts_stats, get_vertex, hops, postings, vertex_visible, Direction};
 use crate::kv::{KvRead, ScanBudget};
 use crate::procedures::FROM;
@@ -24,7 +25,7 @@ use bamboo_core::model::{format_micros, Micros, TemporalFilter, Value, VertexRec
 use bamboo_core::{ObjectId, ScopeSet};
 use bamboo_index::bm25::{query_terms, Bm25Accumulator, Bm25Params};
 use bamboo_index::fusion::{final_score, rrf, RankWeights, RRF_K};
-use bamboo_index::vector::QuantizedVec;
+use bamboo_index::vector::{encoded_model, QuantizedVec};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Label of recallable memories.
@@ -55,6 +56,9 @@ pub struct RecallOptions {
     /// Maximum facts returned (before budget packing).
     pub limit: usize,
     pub weights: RankWeights,
+    /// Which stored vectors may be compared with the query vector. Set by
+    /// the engine from its embedding model, never by callers.
+    pub vector_model: VectorModel,
 }
 
 impl Default for RecallOptions {
@@ -69,6 +73,7 @@ impl Default for RecallOptions {
             max_postings_per_term: 5_000,
             limit: 20,
             weights: RankWeights::default(),
+            vector_model: VectorModel::UNCHECKED,
         }
     }
 }
@@ -164,6 +169,7 @@ impl RecallOptions {
                 w_confidence: opt_f64(m, "w_confidence", d.weights.w_confidence)?,
                 half_life_days: opt_f64(m, "half_life_days", d.weights.half_life_days)?,
             },
+            vector_model: d.vector_model,
         })
     }
 
@@ -343,21 +349,53 @@ async fn bm25_candidates(
     Ok((acc.top_k(usize::MAX), scanned))
 }
 
+/// A query vector and the model that made it.
+pub struct VectorQuery {
+    pub vec: QuantizedVec,
+    pub model: VectorModel,
+}
+
+impl VectorQuery {
+    /// Normalize and quantize `v`, which must have `dims` components.
+    pub fn new(v: &[f32], dims: usize, model: VectorModel) -> Result<Self> {
+        Ok(VectorQuery {
+            vec: quantize_query(v, dims)?,
+            model,
+        })
+    }
+}
+
 /// Vector branch: SIMD int8 dot product over every `VEC/` entry.
+///
+/// Refuses to compare vectors from another embedding model: their scores
+/// would be meaningless and silently corrupt the ranking.
 async fn vector_candidates(
     kv: &dyn KvRead,
-    query: &QuantizedVec,
+    query: &VectorQuery,
     budget: &ScanBudget,
 ) -> Result<(Vec<(ObjectId, f64)>, usize)> {
     let entries = kv
         .scan_prefix(P_VECTOR, budget.remaining().saturating_add(1))
         .await?;
     budget.charge(entries.len() as u64)?;
+    let dims = query.vec.dims();
     let mut scored = Vec::with_capacity(entries.len());
+    let mut foreign = 0usize;
     for (k, v) in &entries {
         if let Key::Vector(id) = Key::decode(k)? {
-            scored.push((id, f64::from(query.dot_encoded(v)?)));
+            if !query.model.accepts(encoded_model(v, dims)?) {
+                foreign += 1;
+                continue;
+            }
+            scored.push((id, f64::from(query.vec.dot_encoded(v)?)));
         }
+    }
+    if foreign > 0 {
+        return Err(BambooError::Config(format!(
+            "{foreign} stored vector(s) were made by a different embedding model or prefix \
+             setting than the one configured now; run `bamboo reembed` to rebuild them \
+             with the current model"
+        )));
     }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     Ok((scored, entries.len()))
@@ -394,15 +432,13 @@ pub async fn keyword(
 pub async fn vector(
     kv: &dyn KvRead,
     scope: &ScopeSet,
-    query: &[f32],
-    dims: usize,
+    query: &VectorQuery,
     k: usize,
     temporal: TemporalFilter,
     budget: &ScanBudget,
 ) -> Result<Vec<(VertexRecord, f64)>> {
     let now = bamboo_core::model::now_micros();
-    let q = quantize_query(query, dims)?;
-    let (cands, _) = vector_candidates(kv, &q, budget).await?;
+    let (cands, _) = vector_candidates(kv, query, budget).await?;
     let mut vis = Visible::new(kv, scope, temporal, now);
     let top = vis.top_visible(cands, k).await?;
     collect_records(&mut vis, top).await
@@ -435,7 +471,7 @@ pub async fn recall(
     let temporal = opts.temporal();
     let reference = opts.as_of.unwrap_or(now);
     let qv = match query_vec {
-        Some(v) => Some(quantize_query(v, dims)?),
+        Some(v) => Some(VectorQuery::new(v, dims, opts.vector_model)?),
         None => None,
     };
 

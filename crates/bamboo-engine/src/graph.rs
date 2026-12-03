@@ -623,6 +623,8 @@ pub struct GraphTx {
     pub dims: usize,
     pub now: Micros,
     pub stats: WriteStats,
+    /// Model tag stored with every vector this transaction writes (`0` = none).
+    pub vector_tag: u64,
 }
 
 impl std::fmt::Debug for GraphTx {
@@ -680,6 +682,7 @@ impl GraphTx {
             dims,
             now,
             stats: WriteStats::default(),
+            vector_tag: 0,
         }
     }
 
@@ -871,7 +874,7 @@ impl GraphTx {
                     )));
                 }
                 let q = QuantizedVec::quantize_normalized(e)?;
-                self.put(key, q.to_bytes());
+                self.put(key, q.to_bytes_tagged(self.vector_tag));
             }
         }
         Ok(())
