@@ -593,6 +593,7 @@ async fn run(cli: Cli) -> Result<()> {
                 String::new(),
             );
             let index = engine.spawn_vector_index();
+            let consolidation = engine.spawn_consolidation();
             let rx = shutdown_channel();
             let res = run_front_ends(
                 &cfg,
@@ -604,7 +605,7 @@ async fn run(cli: Cli) -> Result<()> {
                 rx,
             )
             .await;
-            if let Some(t) = index {
+            for t in [index, consolidation].into_iter().flatten() {
                 t.abort();
             }
             engine.close().await?;
@@ -663,8 +664,9 @@ async fn run(cli: Cli) -> Result<()> {
                 &emb,
             ));
             let index = engine.spawn_vector_index();
+            let consolidation = engine.spawn_consolidation();
             let res = serve_engine(&cfg, engine.clone(), "writer", listener, started).await;
-            if let Some(t) = index {
+            for t in [index, consolidation].into_iter().flatten() {
                 t.abort();
             }
             res?;

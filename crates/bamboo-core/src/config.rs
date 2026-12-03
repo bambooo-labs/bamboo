@@ -435,6 +435,16 @@ impl BambooConfig {
                     .into(),
             ));
         }
+        let co = &self.engine.consolidation;
+        if !(co.similarity.is_finite() && co.similarity > 0.0 && co.similarity <= 1.0)
+            || co.neighbours == 0
+            || co.batch == 0
+        {
+            return Err(BambooError::Config(
+                "engine.consolidation: similarity must be in (0, 1], neighbours and batch > 0"
+                    .into(),
+            ));
+        }
         if !(vi.retrain_growth.is_finite() && vi.retrain_growth > 1.0) {
             return Err(BambooError::Config(
                 "engine.vector_index.retrain_growth must be a number above 1".into(),
@@ -766,6 +776,9 @@ pub struct EngineConfig {
     /// Suggested memories (`[engine.suggestions]`).
     #[serde(default)]
     pub suggestions: SuggestionsConfig,
+    /// Merging near-duplicate memories (`[engine.consolidation]`).
+    #[serde(default)]
+    pub consolidation: ConsolidationConfig,
     /// IVF vector index (`[engine.vector_index]`).
     #[serde(default)]
     pub vector_index: VectorIndexConfig,
@@ -800,6 +813,53 @@ pub struct VectorIndexConfig {
     /// How often the writer checks whether to train, in seconds.
     #[serde(default = "default_ivf_check_secs")]
     pub check_secs: u64,
+}
+
+/// Merging near-duplicate memories (`memory.consolidate`). Off by default;
+/// dry runs work either way.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidationConfig {
+    /// Allow real runs, and run in the writer every `interval_secs`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Vector similarity (cosine) from which two memories are compared.
+    #[serde(default = "default_consolidation_similarity")]
+    pub similarity: f64,
+    /// Nearest memories compared with each one.
+    #[serde(default = "default_consolidation_neighbours")]
+    pub neighbours: usize,
+    /// Most memories examined per run (the newest first).
+    #[serde(default = "default_consolidation_batch")]
+    pub batch: usize,
+    /// Seconds between automatic runs while enabled; 0 = only on request.
+    #[serde(default = "default_consolidation_interval")]
+    pub interval_secs: u64,
+}
+
+fn default_consolidation_similarity() -> f64 {
+    0.9
+}
+fn default_consolidation_neighbours() -> usize {
+    10
+}
+fn default_consolidation_batch() -> usize {
+    1_000
+}
+fn default_consolidation_interval() -> u64 {
+    3_600
+}
+
+impl Default for ConsolidationConfig {
+    fn default() -> Self {
+        ConsolidationConfig {
+            enabled: false,
+            similarity: default_consolidation_similarity(),
+            neighbours: default_consolidation_neighbours(),
+            batch: default_consolidation_batch(),
+            interval_secs: default_consolidation_interval(),
+        }
+    }
 }
 
 fn default_ivf_min_vectors() -> u64 {
@@ -911,6 +971,7 @@ impl Default for EngineConfig {
             limits: QueryLimits::default(),
             suggestions: SuggestionsConfig::default(),
             vector_index: VectorIndexConfig::default(),
+            consolidation: ConsolidationConfig::default(),
         }
     }
 }
@@ -1139,6 +1200,11 @@ grpc_listen       = "127.0.0.1:9090"
             config_err("[engine.vector_index]\nretrain_growth = 1.0\n").contains("retrain_growth")
         );
         assert!(config_err("[engine.vector_index]\nbogus = 1\n").contains("bogus"));
+        let c = parse("[engine.consolidation]\nenabled = true\nsimilarity = 0.8\n").unwrap();
+        assert!(c.engine.consolidation.enabled);
+        assert_eq!(c.engine.consolidation.interval_secs, 3_600);
+        assert!(config_err("[engine.consolidation]\nsimilarity = 1.5\n").contains("similarity"));
+        assert!(config_err("[engine.consolidation]\nbatch = 0\n").contains("batch"));
     }
 
     #[test]

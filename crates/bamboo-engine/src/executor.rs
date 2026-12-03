@@ -54,6 +54,8 @@ pub struct ExecEnv {
     /// The partition's `VI/` index, if it has one.
     pub ivf: Option<Arc<crate::ivf::IvfState>>,
     pub vector_index: bamboo_core::config::VectorIndexConfig,
+    /// Merging near-duplicates (`memory.consolidate`).
+    pub consolidation: bamboo_core::config::ConsolidationConfig,
 }
 
 impl ExecEnv {
@@ -1370,6 +1372,7 @@ impl<'a> Executor<'a> {
                 | Procedure::Suggestions
                 | Procedure::Approve
                 | Procedure::Dismiss => self.call_suggestion(proc, &a, guard).await?,
+                Procedure::Consolidate => self.call_consolidate(&a, guard).await?,
             };
             for res in results {
                 let mut nr = r.clone();
@@ -1611,6 +1614,89 @@ impl<'a> Executor<'a> {
                 .unwrap_or(RtValue::Null),
         );
         Ok(vec![m])
+    }
+
+    async fn call_consolidate(
+        &mut self,
+        a: &[RtValue],
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        use crate::consolidate;
+        let scope: ScopeSet = (*guard.scope).clone();
+        if !scope.admin {
+            return Err(BambooError::Forbidden(format!(
+                "`{}` may not consolidate memories (administrator required)",
+                scope.principal
+            )));
+        }
+        let cfg = self.env.consolidation.clone();
+        let m = match a.first() {
+            None | Some(RtValue::Null) => BTreeMap::new(),
+            Some(v) => match v.to_value() {
+                Some(Value::Map(m)) => m,
+                _ => return Err(type_err("memory.consolidate options must be a map")),
+            },
+        };
+        const KNOWN: [&str; 5] = ["dry_run", "similarity", "neighbours", "batch", "since"];
+        if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+            return Err(BambooError::InvalidArgument(format!(
+                "unknown memory.consolidate option `{bad}`"
+            )));
+        }
+        let dry_run = match m.get("dry_run") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(type_err("dry_run must be a boolean")),
+        };
+        if !dry_run && !cfg.enabled {
+            return Err(BambooError::Config(
+                "consolidation is off; set [engine.consolidation] enabled = true, \
+                 or pass {dry_run: true} to see what it would change"
+                    .into(),
+            ));
+        }
+        let count = |k: &str, d: usize| -> Result<usize> {
+            match m.get(k) {
+                None | Some(Value::Null) => Ok(d),
+                Some(Value::Int(i)) if *i > 0 => Ok(usize::try_from(*i).unwrap_or(usize::MAX)),
+                Some(_) => Err(type_err(format!("{k} must be a positive integer"))),
+            }
+        };
+        let similarity = match m.get("similarity") {
+            None | Some(Value::Null) => cfg.similarity,
+            Some(Value::Float(f)) if *f > 0.0 && *f <= 1.0 => *f,
+            Some(Value::Int(1)) => 1.0,
+            Some(_) => return Err(type_err("similarity must be a number in (0, 1]")),
+        };
+        let since = match m.get("since") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(crate::graph::value_to_micros(v, "since")?),
+        };
+        let opts = consolidate::Options {
+            similarity,
+            neighbours: count("neighbours", cfg.neighbours)?,
+            batch: count("batch", cfg.batch)?,
+            since,
+        };
+        let ivf = self.env.ivf_search();
+        let (dims, model) = (self.env.dims, self.env.vector_model);
+        let tx = self.tx()?;
+        let changes = consolidate::plan(&*tx, &scope, &opts, dims, model, ivf).await?;
+        if !dry_run {
+            consolidate::apply(tx, &scope, &changes).await?;
+        }
+        Ok(changes
+            .into_iter()
+            .map(|c| {
+                let mut m = BTreeMap::new();
+                m.insert("action", RtValue::Str(c.action.into()));
+                m.insert("kept", RtValue::Str(c.kept.as_string()));
+                m.insert("other", RtValue::Str(c.other.as_string()));
+                m.insert("similarity", RtValue::Float(c.similarity));
+                m.insert("reason", RtValue::Str(c.reason));
+                m
+            })
+            .collect())
     }
 
     async fn call_suggestion(

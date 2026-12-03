@@ -84,6 +84,7 @@ pub enum Procedure {
     Suggestions,
     Approve,
     Dismiss,
+    Consolidate,
 }
 
 impl Procedure {
@@ -97,6 +98,7 @@ impl Procedure {
             "memory.suggestions" => Some(Procedure::Suggestions),
             "memory.approve" => Some(Procedure::Approve),
             "memory.dismiss" => Some(Procedure::Dismiss),
+            "memory.consolidate" => Some(Procedure::Consolidate),
             _ => None,
         }
     }
@@ -111,13 +113,18 @@ impl Procedure {
             Procedure::Suggestions => "memory.suggestions",
             Procedure::Approve => "memory.approve",
             Procedure::Dismiss => "memory.dismiss",
+            Procedure::Consolidate => "memory.consolidate",
         }
     }
 
     pub fn writes(&self) -> bool {
         matches!(
             self,
-            Procedure::Invalidate | Procedure::Suggest | Procedure::Approve | Procedure::Dismiss
+            Procedure::Invalidate
+                | Procedure::Suggest
+                | Procedure::Approve
+                | Procedure::Dismiss
+                | Procedure::Consolidate
         )
     }
 
@@ -131,6 +138,7 @@ impl Procedure {
             Procedure::Suggestions => "memory.suggestions()",
             Procedure::Approve => "memory.approve(suggestion_id :: STRING, fact :: NODE)",
             Procedure::Dismiss => "memory.dismiss(suggestion_id :: STRING)",
+            Procedure::Consolidate => "memory.consolidate(options = {} :: MAP)",
         }
     }
 
@@ -163,6 +171,7 @@ impl Procedure {
             ],
             Procedure::Approve => &["node", "id", "suggestion"],
             Procedure::Dismiss => &["id", "dismissed"],
+            Procedure::Consolidate => &["action", "kept", "other", "similarity", "reason"],
         }
     }
 
@@ -175,10 +184,11 @@ impl Procedure {
             Procedure::Suggestions => (0, 0),
             Procedure::Approve => (2, 2),
             Procedure::Dismiss => (1, 1),
+            Procedure::Consolidate => (0, 1),
         }
     }
 
-    pub fn all() -> [Procedure; 8] {
+    pub fn all() -> [Procedure; 9] {
         [
             Procedure::Recall,
             Procedure::Keyword,
@@ -188,6 +198,7 @@ impl Procedure {
             Procedure::Suggestions,
             Procedure::Approve,
             Procedure::Dismiss,
+            Procedure::Consolidate,
         ]
     }
 }

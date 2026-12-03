@@ -292,6 +292,95 @@ impl Engine {
         }))
     }
 
+    /// Run consolidation in every partition this process writes, one atomic
+    /// write per partition, over memories created since `since`. Returns
+    /// the changes per partition (made unless `dry_run`).
+    pub async fn consolidate(
+        &self,
+        since: Option<bamboo_core::model::Micros>,
+        dry_run: bool,
+    ) -> Result<Vec<(String, Vec<crate::consolidate::Change>)>> {
+        let co = &self.cfg.consolidation;
+        if !dry_run && !co.enabled {
+            return Err(BambooError::Config(
+                "consolidation is off ([engine.consolidation] enabled = false)".into(),
+            ));
+        }
+        let model = crate::embed::VectorModel::of(self.embedder.as_deref());
+        let mut scope = ScopeSet::new("bamboo");
+        scope.admin = true;
+        let opts = crate::consolidate::Options {
+            similarity: co.similarity,
+            neighbours: co.neighbours,
+            batch: co.batch,
+            since,
+        };
+        let mut out = Vec::new();
+        for (name, h) in &self.partitions {
+            let Some(w) = &h.writer else { continue };
+            let mut txn = match w.begin(None).await? {
+                Begin::Fresh(t) => t,
+                Begin::Duplicate(_) => {
+                    return Err(BambooError::Internal(
+                        "a write without an idempotency key was reported as a duplicate".into(),
+                    ))
+                }
+            };
+            let ivf = crate::ivf::IvfSearch::choose(
+                txn.tx.ivf.as_deref(),
+                &self.cfg.vector_index,
+                self.cfg.default_vec_dims,
+                model.tag,
+            );
+            let changes = crate::consolidate::plan(
+                &txn.tx,
+                &scope,
+                &opts,
+                self.cfg.default_vec_dims,
+                model,
+                ivf,
+            )
+            .await?;
+            if !dry_run && !changes.is_empty() {
+                crate::consolidate::apply(&mut txn.tx, &scope, &changes).await?;
+                w.commit(txn, "{}".into()).await?;
+            }
+            out.push((name.clone(), changes));
+        }
+        Ok(out)
+    }
+
+    /// While consolidation is enabled, run it every `interval_secs` over
+    /// the memories created since the previous run (the newest `batch` at
+    /// the first run).
+    pub fn spawn_consolidation(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        let co = self.cfg.consolidation.clone();
+        if !co.enabled
+            || co.interval_secs == 0
+            || self.partitions.values().all(|h| h.writer.is_none())
+        {
+            return None;
+        }
+        let engine = Arc::downgrade(self);
+        Some(tokio::spawn(async move {
+            let mut since = None;
+            loop {
+                tokio::time::sleep(Duration::from_secs(co.interval_secs)).await;
+                let Some(e) = engine.upgrade() else { return };
+                let started = now_micros();
+                match e.consolidate(since, false).await {
+                    Ok(done) => {
+                        for (partition, changes) in done.iter().filter(|(_, c)| !c.is_empty()) {
+                            tracing::info!(%partition, changes = changes.len(), "consolidated memories");
+                        }
+                        since = Some(started);
+                    }
+                    Err(err) => tracing::warn!("consolidation: {err}"),
+                }
+            }
+        }))
+    }
+
     /// Execute one Cypher statement for `scope`.
     pub async fn execute(&self, scope: &ScopeSet, req: QueryRequest) -> Result<QueryResponse> {
         let (partition, h) = self.resolve(req.partition.as_deref())?;
@@ -308,6 +397,7 @@ impl Engine {
             suggestions: self.cfg.suggestions.clone(),
             ivf: None,
             vector_index: self.cfg.vector_index.clone(),
+            consolidation: self.cfg.consolidation.clone(),
         };
         let timeout = Duration::from_millis(self.cfg.limits.timeout_ms.max(1));
         if let Statement::Admin(cmd) = &stmt {

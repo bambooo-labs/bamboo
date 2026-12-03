@@ -213,6 +213,36 @@ A suggestion waits under `SG/{uuid}`, outside the graph. It becomes a memory onl
 
 Over MCP, approval is the person saying yes to the `approve_suggestion` call; clients set to run tools without asking weaken that, so use `/v1/suggestions` for approval there. Whether storing such data is allowed is for each company to check with its own counsel against the data-protection rules that apply to it, for example the GDPR.
 
+### Consolidation
+
+Over time an agent stores the same fact twice, or a fact and its contradiction. `memory.consolidate` finds them and records what it found. It never deletes anything or changes an id. It is off until a workspace turns it on (`[engine.consolidation] enabled = true`); dry runs work either way. It needs an administrator, because it reads every scope.
+
+For each of the newest `batch` (1,000) current facts, it takes the `neighbours` (10) nearest by vector, through the `VI/` index on larger stores, with cosine similarity of at least `similarity` (0.9). A pair is compared only when both facts are current and in the same scope: the same visibility, and the same owner if private. Facts already linked by consolidation or supersession are skipped. Then, from the words:
+
+| Finding | Rule | What is written |
+|---|---|---|
+| `supersede` | The same words, ignoring case and punctuation | The newer fact supersedes the older, as with `memory.invalidate`: the older one gets `valid_to` and stays for `as_of` queries |
+| `same_as` | At least 80% of the content words in common, and the same numbers and negations | `(newer)-[:SAME_AS]->(older)`. Both stay current; recall returns only the better-ranked one |
+| `conflict` | A different number, or a negation on one side only, with at least 60% of the words in common; or one word swapped after the first ("Frank lives in Paris" / "Frank lives in Berlin") | `(newer)-[:CONFLICTS_WITH]->(older)` with `similarity` and `reason`, flagged for a person, who resolves it with `memory.invalidate` or by deleting the edge. Nothing is resolved automatically |
+
+```cypher
+CALL memory.consolidate({dry_run: true}) YIELD action, kept, other, similarity, reason
+RETURN action, kept, other, similarity, reason
+```
+
+Options: `dry_run` (false), `similarity`, `neighbours`, `batch`, and `since` (only facts created from then on). A run computes its full change list before writing anything, so a dry run returns exactly the changes a real run makes, and the real run commits them in one atomic write. While enabled, the writer also runs it every `interval_secs` (3,600; 0 turns that off), each time over the facts created since the previous run.
+
+Measured on a labelled set of 28 pairs with a bag-of-words test embedder, using a low threshold (0.5) so that every pair and some unrelated ones reach the word rules (`cargo test -p bamboo-engine --test consolidation merge_precision -- --nocapture`):
+
+| | Result |
+|---|---|
+| Merges that joined true duplicates (precision) | 11 of 11 (1.00) |
+| Duplicates merged | 11 of 12 |
+| Contradictions flagged | 9 of 10 |
+| Flags that were real contradictions | 9 of 11 |
+
+The rules prefer flags to merges: "Dan owns the search service" / "Dan owns the payments service" is flagged even though both can be true, and a person dismisses it. They miss rewordings that change many words ("monthly" / "every month") and values split into several words ("eu-west-1" / "us-east-1"). With a real embedding model, which pairs reach the rules depends on the model; this set has not been measured with one.
+
 ### HTTPS and sign-in
 
 **HTTPS.** With `--tls-cert` and `--tls-key` (PEM; or `BAMBOO_TLS_CERT` / `BAMBOO_TLS_KEY`, or `gateway.tls_cert` / `tls_key`), `serve` and `gateway` serve the HTTP API over TLS (rustls, aws-lc-rs) with HTTP/2 and HTTP/1.1 by ALPN, on the same `--http` address. The certificate file holds the full chain; `bamboo doctor` loads both files and warns when a non-loopback address serves plain HTTP. gRPC stays plaintext: keep it on a private network, or put a TLS proxy in front.
@@ -319,6 +349,7 @@ The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Re
 | `memory.suggestions()` | `id, text, about, source, owner, created_at, expires_at` |
 | `memory.approve(suggestion_id, fact)` | `node, id, suggestion` |
 | `memory.dismiss(suggestion_id)` | `id, dismissed` |
+| `memory.consolidate(options?)` | `action, kept, other, similarity, reason` (administrators; options: `dry_run`, `similarity`, `neighbours`, `batch`, `since`) |
 
   `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `w_rrf`, `w_recency`, `w_confidence`, `half_life_days`.
 
@@ -375,7 +406,7 @@ bamboo gateway   --config config/cloudflare-r2.toml
 |---|---|
 | `[storage]` | `url` (a connection string, see below), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http`. Optional. |
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
-| `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]`, `[engine.suggestions]` (`enabled` = false, `ttl_days` = 14, `max_pending` = 50, `confidence` = 0.6), `[engine.vector_index]` (`enabled` = true, `min_vectors` = 5000, `probe_dims` = 0 for all, `nprobe` = 0 for automatic, `train_sample` = 50000, `retrain_growth` = 2.0, `check_secs` = 600) |
+| `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]`, `[engine.suggestions]` (`enabled` = false, `ttl_days` = 14, `max_pending` = 50, `confidence` = 0.6), `[engine.consolidation]` (`enabled` = false, `similarity` = 0.9, `neighbours` = 10, `batch` = 1000, `interval_secs` = 3600), `[engine.vector_index]` (`enabled` = true, `min_vectors` = 5000, `probe_dims` = 0 for all, `nprobe` = 0 for automatic, `train_sample` = 50000, `retrain_growth` = 2.0, `check_secs` = 600) |
 | `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms`, `query_prefix`, `document_prefix` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
 | `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key` |
 
@@ -532,19 +563,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **91.9%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov); other Rust versions can differ by a few tenths):
+Line coverage is **92.0%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov); other Rust versions can differ by a few tenths):
 
 | Crate | Line coverage |
 |---|---|
-| `bamboo-core` | 95.6% |
+| `bamboo-core` | 95.7% |
 | `bamboo-index` | 98.6% |
 | `bamboo-storage` | 91.2% |
-| `bamboo-cypher` | 92.6% |
-| `bamboo-engine` | 90.4% |
+| `bamboo-cypher` | 92.7% |
+| `bamboo-engine` | 90.9% |
 | `bamboo-gateway` | 94.4% |
 | `bamboo-cli` | 85.1% |
 | `bamboo-bench` | 95.0% |
-| **Total** | **91.9%** |
+| **Total** | **92.0%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 
@@ -560,7 +591,7 @@ CI runs the same command on every push and pull request. The coverage job fails 
 
 ## Phase 1 scope
 
-Phase 1 deliberately leaves out ingestion connectors, consolidation daemons and org hierarchies.
+Phase 1 deliberately leaves out ingestion connectors and org hierarchies.
 
 ### Known limitations
 

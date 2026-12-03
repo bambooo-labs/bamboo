@@ -13,7 +13,8 @@
 //!    seeds, skipping edges whose 17-byte hop header fails the temporal filter.
 //! 4. **Rank**: `0.65·rrf̂ + 0.20·recency + 0.15·confidence` over `:Fact`
 //!    candidates, attaching entity context and `(:Episode)` provenance.
-//! 5. **Pack** greedily into `token_budget` (`⌈bytes/4⌉`).
+//! 5. **Pack** greedily into `token_budget` (`⌈bytes/4⌉`), skipping a fact
+//!    linked `SAME_AS` to one already packed.
 
 use crate::embed::VectorModel;
 use crate::graph::{doc_freq, fts_stats, get_vertex, hops, postings, vertex_visible, Direction};
@@ -427,7 +428,7 @@ async fn vector_entries(
 ///
 /// Refuses to compare vectors from another embedding model: their scores
 /// would be meaningless and silently corrupt the ranking.
-async fn vector_candidates(
+pub(crate) async fn vector_candidates(
     kv: &dyn KvRead,
     query: &VectorQuery,
     budget: &ScanBudget,
@@ -615,12 +616,25 @@ pub async fn recall(
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
     let candidates = ranked.len();
 
-    // 5. Context + provenance, then greedy token packing.
+    // 5. Context + provenance, then greedy token packing. A memory linked
+    //    `SAME_AS` to one already returned says the same thing: skip it.
     let mut hits = Vec::new();
     let mut used = 0usize;
+    let mut returned: HashSet<ObjectId> = HashSet::new();
+    let same_as = [crate::consolidate::SAME_AS.to_string()];
     for (v, f, s) in ranked {
         if hits.len() >= opts.limit {
             break;
+        }
+        let twin = hops(kv, &v.id, Direction::Both, &same_as, MAX_HOPS_PER_VERTEX)
+            .await?
+            .iter()
+            .any(|h| {
+                temporal.admits(h.header.valid_from, h.header.valid_to, now)
+                    && returned.contains(&h.neighbor)
+            });
+        if twin {
+            continue;
         }
         let (entities, sources) = context(kv, &mut vis, &v, temporal, now).await?;
         let bytes =
@@ -630,6 +644,7 @@ pub async fn recall(
             continue;
         }
         used += tokens;
+        returned.insert(v.id);
         hits.push(RecallHit {
             bm25_rank: bm_rank.get(&v.id).copied(),
             vec_rank: vec_rank.get(&v.id).copied(),

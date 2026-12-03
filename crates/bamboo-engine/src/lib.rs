@@ -21,6 +21,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod compactor;
+pub mod consolidate;
 pub mod embed;
 pub mod engine;
 pub mod executor;
