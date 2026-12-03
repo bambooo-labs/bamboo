@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use bamboo_core::config::BambooConfig;
-use bamboo_core::error::{BambooError, Result};
+use bamboo_core::error::Result;
 use bamboo_core::model::Value;
 use bamboo_core::ScopeSet;
 use bamboo_engine::embed::Embedder;
@@ -157,19 +157,11 @@ async fn queries_get_the_query_prefix_and_vectors_carry_the_model() {
     );
     assert_eq!(a.seen.lock().unwrap().as_slice(), ["ask: checkout trouble"]);
 
-    // Another model must not be compared with these vectors.
+    // Another model's vectors are skipped, not compared; recall still works.
     let b = Model::new(22, "", "");
     e.set_embedder(b.clone());
-    let err = recall(&e).await.unwrap_err();
-    assert!(
-        matches!(err, BambooError::Config(_)) && err.to_string().contains("bamboo reembed"),
-        "{err}"
-    );
-    assert!(vector_only(&e)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("reembed"));
+    recall(&e).await.unwrap();
+    assert!(vector_only(&e).await.unwrap().rows.is_empty());
 
     // reembed rebuilds both vectors with model B and its document prefix.
     let r = reembed(&writer(&e), b.as_ref(), 64, false).await.unwrap();
@@ -209,11 +201,7 @@ async fn untagged_vectors_work_only_without_prefixes() {
 
     let prefixed = Model::new(44, "ask: ", "doc: ");
     e.set_embedder(prefixed.clone());
-    assert!(recall(&e)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("reembed"));
+    assert!(vector_only(&e).await.unwrap().rows.is_empty());
 
     let r = reembed(&writer(&e), prefixed.as_ref(), 1, false)
         .await
@@ -248,10 +236,9 @@ async fn vectors_without_text_are_reported_or_dropped() {
         (kept.reembedded, kept.without_text, kept.dropped),
         (1, 1, 0)
     );
-    assert!(
-        recall(&e).await.is_err(),
-        "the untextual vector is still foreign"
-    );
+    // The untextual vector is still foreign: skipped, the other one used.
+    recall(&e).await.unwrap();
+    assert_eq!(vector_only(&e).await.unwrap().rows.len(), 1);
 
     let dropped = reembed(&writer(&e), m.as_ref(), 64, true).await.unwrap();
     assert_eq!(

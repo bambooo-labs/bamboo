@@ -426,8 +426,10 @@ async fn vector_entries(
 /// Vector branch: SIMD int8 dot product over the `VEC/` entries (all of
 /// them, or those in the nearest `VI/` clusters).
 ///
-/// Refuses to compare vectors from another embedding model: their scores
-/// would be meaningless and silently corrupt the ranking.
+/// Skips vectors from another embedding model (their scores would be
+/// meaningless) and warns once per search, so keyword results and the
+/// vectors already made with the current model keep working after a model
+/// or prefix change, until `bamboo reembed` rebuilds the rest.
 pub(crate) async fn vector_candidates(
     kv: &dyn KvRead,
     query: &VectorQuery,
@@ -451,11 +453,11 @@ pub(crate) async fn vector_candidates(
     }
     let mut scored: Vec<(ObjectId, f64)> = best.into_iter().collect();
     if foreign > 0 {
-        return Err(BambooError::Config(format!(
-            "{foreign} stored vector(s) were made by a different embedding model or prefix \
-             setting than the one configured now; run `bamboo reembed` to rebuild them \
-             with the current model"
-        )));
+        tracing::warn!(
+            "skipped {foreign} stored vector(s) made by a different embedding model or \
+             prefix setting than the one configured now; run `bamboo reembed` to rebuild \
+             them with the current model"
+        );
     }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     Ok((scored, entries.len()))
