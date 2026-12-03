@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Elastic-2.0
 """Embed every distinct document and question text in prepared corpora with a
-local ONNX embedding model (fastembed; no API key, no network after the model
-download) and write the binary cache `bamboo-bench --embeddings` reads.
+local ONNX embedding model (fastembed, or ONNX Runtime directly for
+EmbeddingGemma 2; no API key, no network after the model download) and write the binary cache `bamboo-bench --embeddings` reads.
 
     python embed_local.py OUT_CACHE PREPARED_JSONL [PREPARED_JSONL ...]
         [--model BAAI/bge-base-en-v1.5] [--batch 32] [--threads N]
@@ -11,7 +11,12 @@ download) and write the binary cache `bamboo-bench --embeddings` reads.
 * Questions and documents get the model's task prefixes, the same ones
   Bamboo's embedder adds (BGE: a retrieval instruction on questions only;
   nomic: `search_query: ` / `search_document: `; EmbeddingGemma:
-  `task: search result | query: ` / `title: none | text: `).
+  `task: search result | query: ` / `title: none | text: `, for both
+  versions).
+* EmbeddingGemma 2 (`onnx-community/embeddinggemma-2-ONNX`) runs through
+  ONNX Runtime with its text model only (`onnx/model.onnx`, 270M
+  parameters; the vision and audio encoders are not downloaded), since
+  fastembed does not list it. Its `sentence_embedding` output is used.
 * `--max-bytes` keeps the first N bytes of each document (cut at a word):
   2048 is Bamboo's piece size, the most it embeds as one vector. The model
   also truncates at its own context.
@@ -46,7 +51,48 @@ PREFIXES = {
     "nomic-ai/nomic-embed-text-v1.5": ("search_query: ", "search_document: "),
     "nomic-ai/nomic-embed-text-v1.5-Q": ("search_query: ", "search_document: "),
     "google/embeddinggemma-300m": ("task: search result | query: ", "title: none | text: "),
+    "onnx-community/embeddinggemma-2-ONNX": ("task: search result | query: ", "title: none | text: "),
 }
+GEMMA2 = "onnx-community/embeddinggemma-2-ONNX"
+
+
+class Gemma2Text:
+    """EmbeddingGemma 2's text model through ONNX Runtime, with the same
+    `embed(texts, batch_size)` as fastembed's TextEmbedding."""
+
+    def __init__(self, cache_dir, threads=None):
+        import onnxruntime as ort
+        from huggingface_hub import snapshot_download
+        from tokenizers import Tokenizer
+
+        files = ["onnx/model.onnx", "onnx/model.onnx_data", "tokenizer.json"]
+        path = snapshot_download(GEMMA2, cache_dir=cache_dir, allow_patterns=files)
+        self.tok = Tokenizer.from_file(os.path.join(path, "tokenizer.json"))
+        self.tok.enable_truncation(2048)
+        opts = ort.SessionOptions()
+        if threads:
+            opts.intra_op_num_threads = threads
+        self.session = ort.InferenceSession(
+            os.path.join(path, "onnx/model.onnx"), opts, providers=["CPUExecutionProvider"]
+        )
+        # Text only: the other modalities get no tokens.
+        self.empty = {
+            name: np.zeros((0, 512), dtype=np.float32)
+            for name in ("image_features", "video_features", "audio_features")
+        }
+
+    def embed(self, texts, batch_size=32):
+        for i in range(0, len(texts), batch_size):
+            enc = self.tok.encode_batch(texts[i : i + batch_size])
+            width = max(len(e.ids) for e in enc)
+            ids = np.zeros((len(enc), width), dtype=np.int64)
+            mask = np.zeros((len(enc), width), dtype=np.int64)
+            for r, e in enumerate(enc):
+                ids[r, : len(e.ids)] = e.ids
+                mask[r, : len(e.ids)] = 1
+            feed = {"input_ids": ids, "attention_mask": mask, **self.empty}
+            (vecs,) = self.session.run(["sentence_embedding"], feed)
+            yield from vecs
 
 
 def cut(text, max_bytes):
@@ -96,7 +142,10 @@ def main():
     docs, queries = collect(args.prepared)
     docs = {h: cut(t, args.max_bytes) for h, t in docs.items()}
     cache = os.path.abspath(os.environ.get("FASTEMBED_CACHE_PATH", "fastembed_cache"))
-    model = TextEmbedding(args.model, threads=args.threads, cache_dir=cache)
+    if args.model == GEMMA2:
+        model = Gemma2Text(cache, threads=args.threads)
+    else:
+        model = TextEmbedding(args.model, threads=args.threads, cache_dir=cache)
     qpre, dpre = PREFIXES.get(args.model, ("", ""))
     print(f"{args.model}: {len(docs)} documents, {len(queries)} questions", file=sys.stderr, flush=True)
 
