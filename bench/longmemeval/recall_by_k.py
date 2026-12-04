@@ -8,8 +8,10 @@ same prepared corpus, scored with LongMemEval's own `eval_utils.py`.
 RANKINGS is any JSONL with `question_id` and `ranked_ids` per line: the
 `*.ranks.jsonl` that `bamboo-bench` writes, or the per-question `*.jsonl` that
 `score.py` and `baseline_bm25.py` write (their top 100 is enough for k <= 100).
-A ranking shorter than both K_MAX and its corpus is rejected, since recall
-past its end would come from corpus order.
+A system that returns fewer than K_MAX documents is completed in corpus
+order, as `score.py` does. A `score.py` / `baseline_bm25.py` file, which keeps
+only the head of each ranking, is rejected when that head is shorter than
+K_MAX, since recall past it would come from corpus order.
 Each question goes through `lme_common.score`, the function `score.py` uses,
 with the cut-offs 1..K_MAX instead of LongMemEval's 1, 3, 5, 10, 30, 50, so
 the values at 1, 3, 5, 10 and 30 equal `score.py`'s summaries. Abstention and
@@ -29,7 +31,13 @@ from bakeoff import split_of
 
 
 def load(path):
-    return {r["question_id"]: r["ranked_ids"] for r in map(json.loads, open(path))}
+    """question_id -> (ranked_ids, truncated). Rows that carry `metrics` come
+    from score.py or baseline_bm25.py, which keep only the head of each
+    ranking; a bamboo-bench row holds everything the system returned."""
+    return {
+        r["question_id"]: (r["ranked_ids"], "metrics" in r)
+        for r in map(json.loads, open(path))
+    }
 
 
 def parse_specs(specs):
@@ -76,12 +84,13 @@ def main():
             if q["question_id"] not in ranked:
                 raise SystemExit(f"{label}: missing ranking for {q['question_id']}")
             ids = [d["id"] for d in q["docs"]]
-            given = ranked[q["question_id"]]
-            if len(given) < min(a.k_max, len(ids)):
+            given, truncated = ranked[q["question_id"]]
+            if truncated and len(given) < min(a.k_max, len(ids)):
                 raise SystemExit(
-                    f"{label}: {q['question_id']} has {len(given)} ranked ids, fewer than "
-                    f"--k-max {a.k_max} and the {len(ids)} documents; recall past "
-                    f"{len(given)} would come from corpus order"
+                    f"{label}: {path} keeps only the top {len(given)} ids for "
+                    f"{q['question_id']}, fewer than --k-max {a.k_max}; recall past "
+                    f"{len(given)} would come from corpus order. Use the *.ranks.jsonl "
+                    "or a smaller --k-max."
                 )
             ranking = lc.complete_ranking(given, ids)
             metrics = lc.score(eu, ranking, ids, "session", ks=ks)["session"]

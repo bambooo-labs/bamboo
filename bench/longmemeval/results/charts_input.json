@@ -55,7 +55,7 @@
     },
     {
       "label": "Evidence in top 10, local semantic",
-      "bench": "LongMemEval-S \u00b7 local EmbeddingGemma",
+      "bench": "LongMemEval-S \u00b7 held-out",
       "recall_by_k": {
         "system": "bamboo_memory_recall_hybrid_embeddinggemma",
         "k": 10

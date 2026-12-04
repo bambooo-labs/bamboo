@@ -9,7 +9,7 @@ All memory is kept in a folder on your computer or in a cloud storage bucket (Am
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-cards-dark.svg">
-  <img alt="Bamboo on LongMemEval: 84.6% answer accuracy on LongMemEval-S with DeepSeek reading Bamboo's top 10 sessions, 91.0% with perfect memory (the same model given only the true evidence), all the evidence in the top 10 for 95.5% of questions with local semantic search (EmbeddingGemma), 70.9% Recall@5 at 1M tokens on LongMemEval-M (22.7% more than BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
+  <img alt="Bamboo on LongMemEval: 84.6% answer accuracy on LongMemEval-S with DeepSeek reading Bamboo's top 10 sessions, 91.0% with perfect memory (the same model given only the true evidence), all the evidence in the top 10 for 96.1% of held-out questions with local semantic search (EmbeddingGemma), 70.9% Recall@5 at 1M tokens on LongMemEval-M (22.7% more than BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
 </picture>
 
 ## Why Bamboo
@@ -127,10 +127,10 @@ We tested Bamboo on [LongMemEval](https://github.com/xiaowu0162/longmemeval), a 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-half-dark.svg">
-  <img alt="Smooth line chart of retrieval recall on LongMemEval-S as more sessions are returned, Bamboo combined search (words and meaning, local EmbeddingGemma, the default model) vs BM25. Bamboo: 82.3% in the top 3, 92.1% in the top 6, 94.7% in the top 9, 97.6% in the top 12, 98.8% in the top 15. BM25: 65.4%, 77.3%, 80.7%, 84.2% and 85.2%. At the top 15, Bamboo is 13.6 percentage points ahead." src="docs/assets/bench-half-light.svg">
+  <img alt="Smooth line chart of retrieval recall on LongMemEval-S (336 held-out questions) as more sessions are returned, Bamboo combined search (words and meaning, local EmbeddingGemma, the default model) vs BM25. Bamboo: 82.1% in the top 3, 92.9% in the top 6, 95.5% in the top 9, 97.3% in the top 12, 98.8% in the top 15. BM25: 66.1%, 78.0%, 81.5%, 85.1% and 85.7%. At the top 15, Bamboo is 13.1 percentage points ahead." src="docs/assets/bench-half-light.svg">
 </picture>
 
-The chart shows how often Bamboo finds everything needed to answer, compared with the test's standard baseline (BM25). With meaning-based search running locally (EmbeddingGemma, the default model, no internet or API key needed), Bamboo's combined search stays 13 to 17 points ahead: it finds it all in the top 10 for **95.5%** of questions and in the top 15 for **98.8%**, against 82.3% and 85.2% for the baseline (all 419 scored questions; the model table below uses the held-out questions). Word search alone reaches 89.3% in the top 10. With very long histories (about 1 million tokens) the gap grows: **70.9% against 57.8%** in the top 5.
+The chart shows how often Bamboo finds everything needed to answer, compared with the test's standard baseline (BM25). With meaning-based search running locally (EmbeddingGemma, the default model, no internet or API key needed), Bamboo's combined search stays 12 to 16 points ahead: it finds it all in the top 10 for **96.1%** of questions and in the top 15 for **98.8%**, against 83.3% and 85.7% for the baseline. Word search alone reaches 89.6% in the top 10. These numbers are on the 336 questions kept aside for testing, as in the model table below, with EmbeddingGemma run as its ONNX build through fastembed (`embed_local.py`), not through Ollama. With very long histories (about 1 million tokens) the gap grows: **70.9% against 57.8%** in the top 5.
 
 Meaning-based search runs on your own computer, with no internet or API key. We compared four local models on the same test and made the best one, EmbeddingGemma, the default. These are the share of questions where all the evidence is in the 10 best results (from 336 questions kept aside for testing; we chose the model on the others):
 

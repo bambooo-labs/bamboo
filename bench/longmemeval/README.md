@@ -115,16 +115,16 @@ What this shows:
 
 Numbers are in `results/nomic_results.json`.
 
-Recall_all at every cut-off (the README chart uses 3, 6, 9, 12 and 15):
+Recall_all at every cut-off on the 336 held-out questions (the README chart uses 3, 6, 9, 12 and 15, and the top-10 card the EmbeddingGemma value at 10). The nomic row is on these questions only, so it differs from the 419-question numbers above:
 
 | Sessions returned | 3 | 6 | 9 | 10 | 12 | 15 | 20 | 25 | 30 |
 |---|---|---|---|---|---|---|---|---|---|
-| LongMemEval `flat-bm25` | 65.4% | 77.3% | 80.7% | 82.3% | 84.2% | 85.2% | 90.0% | 92.1% | 95.7% |
-| Bamboo `memory.keyword` | 76.4% | 84.0% | 87.8% | 89.3% | 90.9% | 91.6% | 93.1% | 95.0% | 97.4% |
-| Bamboo `memory.recall` (hybrid, nomic) | 77.8% | 88.1% | 92.1% | 93.6% | 95.0% | 96.4% | 97.9% | 98.6% | 99.3% |
-| **Bamboo `memory.recall` (hybrid, EmbeddingGemma, the default)** | **82.3%** | **92.1%** | **94.7%** | **95.5%** | **97.6%** | **98.8%** | **100.0%** | **100.0%** | **100.0%** |
+| LongMemEval `flat-bm25` | 66.1% | 78.0% | 81.5% | 83.3% | 85.1% | 85.7% | 90.8% | 93.2% | 96.1% |
+| Bamboo `memory.keyword` | 76.2% | 83.6% | 87.8% | 89.6% | 91.4% | 92.0% | 93.2% | 95.2% | 97.6% |
+| Bamboo `memory.recall` (hybrid, nomic) | 78.9% | 89.0% | 93.2% | 94.6% | 95.8% | 97.0% | 98.5% | 98.8% | 99.4% |
+| **Bamboo `memory.recall` (hybrid, EmbeddingGemma, the default)** | **82.1%** | **92.9%** | **95.5%** | **96.1%** | **97.3%** | **98.8%** | **100.0%** | **100.0%** | **100.0%** |
 
-The README chart plots the EmbeddingGemma hybrid. It leads `flat-bm25` by 13.2 to 17.4 points at every cut-off from 2 to 15 sessions and finds every question's evidence from 20 sessions on; the gap then narrows as BM25 approaches 100% (at 50 sessions every session is returned). The EmbeddingGemma rankings are the `run recall` rankings behind `results/p2a-embeddinggemma.json`. `results/recall_by_k.json` has every cut-off from 1 to 30, computed by `recall_by_k.py` from the same rankings.
+The README chart plots the EmbeddingGemma hybrid. It leads `flat-bm25` by 12.2 to 16.4 points at every cut-off from 2 to 15 sessions and finds every question's evidence from 20 sessions on; the gap then narrows as BM25 approaches 100% (at 50 sessions every session is returned). The EmbeddingGemma rankings are the `run recall` rankings behind `results/p2a-embeddinggemma.json` (its held-out top-5 and top-10 values, 90.5% and 96.1%, are the ones here), with EmbeddingGemma run as its ONNX build through fastembed (`embed_local.py`); Ollama's build may differ slightly. `results/recall_by_k.json` has every cut-off from 1 to 30, computed by `recall_by_k.py --split heldout` from the same rankings, and `make_charts.py` reads the chart and the card from it.
 
 ## Choosing the default local embedding model
 
