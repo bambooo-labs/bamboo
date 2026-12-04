@@ -4,7 +4,7 @@ Guidance for Claude Code when working in this repository.
 
 ## What this is
 
-Bamboo is graph memory for AI agents, stored in object storage (S3, R2, SeaweedFS, RustFS or a local folder). It is a Rust workspace queried with openCypher over HTTP/2 JSON and gRPC. The CLI binary is `bamboo` (`serve`, `gateway`, `writer`, `reader`, `compactor`, `conformance`, `inspect`, `doctor`, `token`, `mcp`, `proxy`, `connect`, `service`). A config file is optional: flags, then `BAMBOO_*` environment variables, then the file, then defaults (`crates/bamboo-cli/src/settings.rs`); storage is one connection string (`crates/bamboo-core/src/storage_url.rs`).
+Bamboo is graph memory for AI agents, stored in object storage (S3, R2, SeaweedFS, RustFS or a local folder). It is a Rust workspace queried with openCypher over HTTP/2 JSON and gRPC. The CLI binary is `bamboo` (`serve`, `gateway`, `writer`, `reader`, `compactor`, `conformance`, `inspect`, `doctor`, `token`, `reembed`, `mcp`, `proxy`, `connect`, `service`). A config file is optional: flags, then `BAMBOO_*` environment variables, then the file, then defaults (`crates/bamboo-cli/src/settings.rs`); storage is one connection string (`crates/bamboo-core/src/storage_url.rs`).
 
 Everything is named **Bamboo / `bamboo`**: crates, types (`BambooError`, `BambooConfig`), gRPC `bamboo.v1.Bamboo`, metrics `bamboo_*`. The old name `ogm` must not come back anywhere, except in the "Upgrading from `ogm`" notes in `docs/REFERENCE.md`.
 
@@ -40,11 +40,11 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests under coverage, and f
 
 Dependencies: `bamboo-core` has none; `bamboo-storage`, `bamboo-index` and `bamboo-cypher` depend only on core; `bamboo-engine` builds on all four; `bamboo-gateway` on the engine; `bamboo-cli` on the gateway. Keep core, index and cypher free of I/O. `bamboo-bench` is the LongMemEval harness and is not shipped. What each crate does is in `docs/REFERENCE.md` (Repository layout).
 
-Integration tests per phase: `crates/bamboo-storage/tests/gate2.rs`, `crates/bamboo-engine/tests/gate{3,4,5}.rs`, `crates/bamboo-gateway/tests/gate6.rs`, `crates/bamboo-cli/tests/cli.rs`, plus `bamboo-cypher/tests/robustness.rs`, `bamboo-engine/tests/{expressions,queries,helpers,embeddings}.rs` and `bamboo-gateway/tests/{units,signin}.rs`.
+Integration tests per phase: `crates/bamboo-storage/tests/gate2.rs`, `crates/bamboo-engine/tests/gate{3,4,5}.rs`, `crates/bamboo-gateway/tests/gate6.rs`, `crates/bamboo-cli/tests/cli.rs`, plus `bamboo-cypher/tests/robustness.rs`, `bamboo-engine/tests/{expressions,queries,helpers,embeddings,models,suggestions,vector_index,consolidation}.rs` and `bamboo-gateway/tests/{units,signin}.rs`.
 
 ## Architecture rules
 
-1. **UUIDv7 identifies the object; the key prefix identifies the record type.** Ids are never prefixed, mutated or reused, and `id` cannot be set. The 13 key prefixes and their encodings are in `docs/REFERENCE.md` (Storage layout).
+1. **UUIDv7 identifies the object; the key prefix identifies the record type.** Ids are never prefixed, mutated or reused, and `id` cannot be set. The 15 key prefixes and their encodings are in `docs/REFERENCE.md` (Storage layout).
 2. **One atomic SlateDB `WriteBatch` per statement**: records, adjacency, label/property indexes, BM25 postings, int8 vectors and the `TX/` idempotency record commit together. No sidecar search or vector files.
 3. **History is immutable.** `memory.invalidate` sets `valid_to` and writes `(new)-[:SUPERSEDES]->(old)`; old `FT/` and `VEC/` entries stay for `as_of` queries.
 4. **`file://` and `s3://` behave the same.** Switching changes only `[storage]` and `[cache.foyer]` in config.

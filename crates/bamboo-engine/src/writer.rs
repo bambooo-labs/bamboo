@@ -102,6 +102,10 @@ pub struct PartitionWriter {
     state: Arc<Mutex<WriterState>>,
     cfg: EngineConfig,
     epoch: u64,
+    /// The `VI/` index, which every write keeps current.
+    ivf: crate::ivf::IvfCache,
+    /// Vectors committed since this writer opened.
+    vectors_written: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for PartitionWriter {
@@ -223,6 +227,8 @@ impl PartitionWriter {
             })),
             cfg: cfg.clone(),
             epoch,
+            ivf: crate::ivf::IvfCache::default(),
+            vectors_written: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
@@ -298,12 +304,14 @@ impl PartitionWriter {
                 }
             }
         }
-        let tx = GraphTx::new(
+        let mut tx = GraphTx::new(
             self.db.clone() as Arc<dyn KvRead>,
             guard.schema.clone(),
             self.cfg.default_vec_dims,
             now,
         );
+        // Under the write lock, so no build step can change it meanwhile.
+        tx.ivf = self.ivf.current(self.db.as_ref()).await?;
         Ok(Begin::Fresh(Box::new(WriteTxn {
             _guard: guard,
             tx,
@@ -336,6 +344,7 @@ impl PartitionWriter {
         }
         let seq = guard.last_seq + 1;
         let schema = tx.schema.clone();
+        let vectors_written = tx.vectors_written;
         let mut batch = WriteBatch::new();
         // Visible-commit marker for readers' `min_seq` barrier (same batch, same seq).
         batch.put(Key::CatalogSeq.encode()?, encode_seq(seq));
@@ -368,6 +377,8 @@ impl PartitionWriter {
         guard.last_seq = handle.seqnum();
         guard.schema = schema;
         drop(guard);
+        self.vectors_written
+            .fetch_add(vectors_written, std::sync::atomic::Ordering::Relaxed);
         let timeout = Duration::from_millis(self.cfg.durability_timeout_ms.max(1));
         match tokio::time::timeout(timeout, handle.await_durable()).await {
             Ok(Ok(())) => Ok(CommitOutcome {
@@ -387,6 +398,12 @@ impl PartitionWriter {
                 timeout.as_millis()
             ))),
         }
+    }
+
+    /// Vectors committed since this writer opened.
+    pub fn vectors_written(&self) -> u64 {
+        self.vectors_written
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Flush everything and release the lease (graceful shutdown).

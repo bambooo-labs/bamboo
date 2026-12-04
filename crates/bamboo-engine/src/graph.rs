@@ -10,9 +10,9 @@ use crate::kv::KvRead;
 use async_trait::async_trait;
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::keys::{
-    adj_in_prefix, adj_in_type_prefix, adj_out_prefix, adj_out_type_prefix, label_prefix,
-    posting_prefix, prop_index_prefix, prop_index_value_prefix, schema_prefix, validate_token, Key,
-    SortableValue, P_SCHEMA, P_VERTEX,
+    adj_in_prefix, adj_in_type_prefix, adj_out_prefix, adj_out_type_prefix, ivf_owner_prefix,
+    label_prefix, posting_prefix, prop_index_prefix, prop_index_value_prefix, schema_prefix,
+    validate_token, vector_pieces_prefix, Key, SortableValue, P_SCHEMA, P_VERTEX,
 };
 use bamboo_core::model::{
     decode_doc_freq, decode_record, encode_doc_freq, encode_record, parse_rfc3339, EdgeHopHeader,
@@ -21,10 +21,10 @@ use bamboo_core::model::{
 };
 use bamboo_core::{ObjectId, ScopeSet};
 use bamboo_index::bm25::{diff as text_diff, DocTerms};
+use bamboo_index::pieces::MAX_PIECES;
 use bamboo_index::vector::QuantizedVec;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound;
 use std::sync::Arc;
 
 /// Property holding indexed full text.
@@ -402,10 +402,45 @@ pub fn value_to_embedding(v: &Value) -> Result<Vec<f32>> {
     }
 }
 
-/// Pending change to a vertex's `VEC/` entry.
+/// Interpret an `embedding` value: a list of numbers is one vector, a list
+/// of lists is one vector per piece of a long memory (see
+/// [`bamboo_index::pieces`]).
+pub fn value_to_embedding_change(v: &Value) -> Result<EmbeddingChange> {
+    match v {
+        Value::Null => Ok(EmbeddingChange::Remove),
+        Value::List(items) if matches!(items.first(), Some(Value::List(_))) => {
+            if items.len() > MAX_PIECES {
+                return Err(BambooError::InvalidArgument(format!(
+                    "embedding has {} pieces; at most {MAX_PIECES} are stored",
+                    items.len()
+                )));
+            }
+            let mut pieces = items
+                .iter()
+                .map(value_to_embedding)
+                .collect::<Result<Vec<_>>>()?;
+            if pieces.iter().any(Vec::is_empty) {
+                return Err(BambooError::Type(
+                    "each embedding piece must be a non-empty list of numbers".into(),
+                ));
+            }
+            if pieces.len() == 1 {
+                Ok(EmbeddingChange::Set(pieces.remove(0)))
+            } else {
+                Ok(EmbeddingChange::Pieces(pieces))
+            }
+        }
+        other => Ok(EmbeddingChange::Set(value_to_embedding(other)?)),
+    }
+}
+
+/// Pending change to a vertex's `VEC/` entries.
 #[derive(Clone, Debug, PartialEq)]
 pub enum EmbeddingChange {
+    /// One vector for the whole object.
     Set(Vec<f32>),
+    /// One vector per piece of a long memory, in text order (two or more).
+    Pieces(Vec<Vec<f32>>),
     Remove,
 }
 
@@ -459,13 +494,7 @@ pub fn set_vertex_property(
             };
             Ok(None)
         }
-        EMBEDDING_PROPERTY => {
-            if value.is_null() {
-                Ok(Some(EmbeddingChange::Remove))
-            } else {
-                Ok(Some(EmbeddingChange::Set(value_to_embedding(&value)?)))
-            }
-        }
+        EMBEDDING_PROPERTY => Ok(Some(value_to_embedding_change(&value)?)),
         _ => {
             if value.is_null() {
                 v.properties.remove(key);
@@ -623,6 +652,13 @@ pub struct GraphTx {
     pub dims: usize,
     pub now: Micros,
     pub stats: WriteStats,
+    /// Model tag stored with every vector this transaction writes (`0` = none).
+    pub vector_tag: u64,
+    /// The `VI/` index versions new vectors are listed in, if any.
+    pub ivf: Option<Arc<crate::ivf::IvfState>>,
+    /// Vectors written (each piece counts), so the writer knows when the
+    /// index may need retraining.
+    pub vectors_written: u64,
 }
 
 impl std::fmt::Debug for GraphTx {
@@ -643,18 +679,21 @@ impl KvRead for GraphTx {
         }
     }
 
-    async fn scan_prefix(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Bytes, Bytes)>> {
-        let upper = match bamboo_core::keys::prefix_upper_bound(prefix) {
-            Some(u) => Bound::Excluded(u),
-            None => Bound::Unbounded,
+    async fn scan_range(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let Some(range) = crate::kv::range_bounds(prefix, after) else {
+            return Ok(Vec::new());
         };
-        let range = (Bound::Included(prefix.to_vec()), upper);
         let pending: Vec<(&Vec<u8>, &Option<Bytes>)> =
             self.overlay.range::<Vec<u8>, _>(range).collect();
         let deletes = pending.iter().filter(|(_, v)| v.is_none()).count();
         let base = self
             .base
-            .scan_prefix(prefix, limit.saturating_add(deletes))
+            .scan_range(prefix, after, limit.saturating_add(deletes))
             .await?;
         let mut merged: BTreeMap<Bytes, Bytes> = base.into_iter().collect();
         for (k, v) in pending {
@@ -680,6 +719,9 @@ impl GraphTx {
             dims,
             now,
             stats: WriteStats::default(),
+            vector_tag: 0,
+            ivf: None,
+            vectors_written: 0,
         }
     }
 
@@ -733,8 +775,10 @@ impl GraphTx {
             }
         }
         self.write_vertex(None, &rec).await?;
-        if let Some(EmbeddingChange::Set(e)) = embedding {
-            self.set_vector(&rec.id, Some(&e))?;
+        match embedding {
+            Some(EmbeddingChange::Set(e)) => self.write_vectors(&rec.id, &[e])?,
+            Some(EmbeddingChange::Pieces(p)) => self.write_vectors(&rec.id, &p)?,
+            Some(EmbeddingChange::Remove) | None => {}
         }
         self.stats.nodes_created += 1;
         self.stats.labels_added += rec.labels.len() as u64;
@@ -857,31 +901,121 @@ impl GraphTx {
         Ok(())
     }
 
-    /// Write or remove `VEC/{id}` (L2-normalized, int8-quantized).
-    pub fn set_vector(&mut self, id: &ObjectId, embedding: Option<&[f32]>) -> Result<()> {
-        let key = enc(Key::Vector(*id))?;
-        match embedding {
-            None => self.delete(key),
-            Some(e) => {
-                if e.len() != self.dims {
-                    return Err(BambooError::InvalidArgument(format!(
-                        "embedding has {} dimensions, partition expects {}",
-                        e.len(),
-                        self.dims
-                    )));
+    fn quantize(&self, e: &[f32]) -> Result<Vec<u8>> {
+        if e.len() != self.dims {
+            return Err(BambooError::InvalidArgument(format!(
+                "embedding has {} dimensions, partition expects {}",
+                e.len(),
+                self.dims
+            )));
+        }
+        Ok(QuantizedVec::quantize_normalized(e)?.to_bytes_tagged(self.vector_tag))
+    }
+
+    /// Write an object's vectors (L2-normalized, int8-quantized): the first
+    /// at `VEC/{id}`, later pieces at `VEC/{id}/{nnn}`, each also listed in
+    /// the `VI/` index versions of its model. The object must have none yet
+    /// (see [`Self::clear_vectors`]).
+    fn write_vectors(&mut self, id: &ObjectId, pieces: &[Vec<f32>]) -> Result<()> {
+        if pieces.len() > MAX_PIECES {
+            return Err(BambooError::InvalidArgument(format!(
+                "embedding has {} pieces; at most {MAX_PIECES} are stored",
+                pieces.len()
+            )));
+        }
+        for (i, e) in pieces.iter().enumerate() {
+            let piece = u16::try_from(i)
+                .map_err(|_| BambooError::InvalidArgument("too many embedding pieces".into()))?;
+            let bytes = self.quantize(e)?;
+            let key = if piece == 0 {
+                Key::Vector(*id)
+            } else {
+                Key::VectorPiece { id: *id, piece }
+            };
+            self.put(enc(key)?, bytes.clone());
+            self.list_in_index(id, piece, e, &bytes)?;
+            self.vectors_written += 1;
+        }
+        Ok(())
+    }
+
+    /// List one vector in every index version of its model.
+    fn list_in_index(&mut self, id: &ObjectId, piece: u16, e: &[f32], bytes: &[u8]) -> Result<()> {
+        let Some(state) = self.ivf.clone() else {
+            return Ok(());
+        };
+        // Assign from the stored (int8) vector, exactly as a build does, so a
+        // vector written during a build always lands in the same cluster.
+        let stored = QuantizedVec::from_bytes(bytes, e.len())?.to_f32();
+        for v in state.versions() {
+            if v.v.model_tag != self.vector_tag || v.v.dims as usize != e.len() {
+                continue;
+            }
+            let cluster = v.centroids.assign(&stored);
+            let version = v.v.version;
+            self.put(
+                enc(Key::IvfEntry {
+                    version,
+                    cluster,
+                    id: *id,
+                    piece,
+                })?,
+                bytes.to_vec(),
+            );
+            self.put(
+                enc(Key::IvfOwner {
+                    version,
+                    id: *id,
+                    piece,
+                })?,
+                cluster.to_le_bytes().to_vec(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Remove all of an object's vectors and their `VI/` listings.
+    async fn clear_vectors(&mut self, id: &ObjectId) -> Result<()> {
+        self.delete(enc(Key::Vector(*id))?);
+        let old = self
+            .scan_prefix(&vector_pieces_prefix(id), usize::MAX)
+            .await?;
+        for (k, _) in old {
+            self.delete(k.to_vec());
+        }
+        let Some(state) = self.ivf.clone() else {
+            return Ok(());
+        };
+        for v in state.versions() {
+            let version = v.v.version;
+            let owners = self
+                .scan_prefix(&ivf_owner_prefix(version, id), usize::MAX)
+                .await?;
+            for (k, val) in owners {
+                if let (Key::IvfOwner { piece, .. }, Ok(c)) =
+                    (Key::decode(&k)?, <[u8; 4]>::try_from(val.as_ref()))
+                {
+                    self.delete(enc(Key::IvfEntry {
+                        version,
+                        cluster: u32::from_le_bytes(c),
+                        id: *id,
+                        piece,
+                    })?);
                 }
-                let q = QuantizedVec::quantize_normalized(e)?;
-                self.put(key, q.to_bytes());
+                self.delete(k.to_vec());
             }
         }
         Ok(())
     }
 
-    /// Apply an embedding change produced by [`set_vertex_property`].
-    pub fn apply_embedding(&mut self, id: &ObjectId, change: &EmbeddingChange) -> Result<()> {
+    /// Apply an embedding change produced by [`set_vertex_property`],
+    /// replacing all of the object's vectors.
+    pub async fn apply_embedding(&mut self, id: &ObjectId, change: &EmbeddingChange) -> Result<()> {
+        self.clear_vectors(id).await?;
         match change {
-            EmbeddingChange::Set(e) => self.set_vector(id, Some(e)),
-            EmbeddingChange::Remove => self.set_vector(id, None),
+            EmbeddingChange::Set(e) => self.write_vectors(id, std::slice::from_ref(e)),
+            EmbeddingChange::Pieces(p) => self.write_vectors(id, p),
+            EmbeddingChange::Remove => Ok(()),
         }
     }
 
@@ -912,7 +1046,7 @@ impl GraphTx {
             self.delete(k);
         }
         self.apply_text(id, v.text(), None).await?;
-        self.delete(enc(Key::Vector(*id))?);
+        self.clear_vectors(id).await?;
         self.delete(enc(Key::Vertex(*id))?);
         self.stats.nodes_deleted += 1;
         Ok(true)

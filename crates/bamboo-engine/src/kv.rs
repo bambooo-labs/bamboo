@@ -17,16 +17,39 @@ use std::sync::Arc;
 pub trait KvRead: Send + Sync {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>>;
 
+    /// Entries whose key starts with `prefix` and sorts after `after` (all
+    /// of them when `None`), in key order, at most `limit`. Lets long scans
+    /// go page by page.
+    async fn scan_range(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>>;
+
     /// All entries whose key starts with `prefix`, in key order, at most `limit`.
-    async fn scan_prefix(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Bytes, Bytes)>>;
+    async fn scan_prefix(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Bytes, Bytes)>> {
+        self.scan_range(prefix, None, limit).await
+    }
 }
 
-fn prefix_bounds(prefix: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
-    let upper = match prefix_upper_bound(prefix) {
-        Some(u) => Bound::Excluded(u),
-        None => Bound::Unbounded,
+/// A key range: lower and upper bound.
+pub type KeyRange = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+/// Bounds of the keys starting with `prefix`, after `after` if given;
+/// `None` when no such key can exist (`after` is past the prefix).
+pub fn range_bounds(prefix: &[u8], after: Option<&[u8]>) -> Option<KeyRange> {
+    let upper = prefix_upper_bound(prefix);
+    let lower = match after {
+        Some(a) if a >= prefix => {
+            if upper.as_deref().is_some_and(|u| a >= u) {
+                return None;
+            }
+            Bound::Excluded(a.to_vec())
+        }
+        _ => Bound::Included(prefix.to_vec()),
     };
-    (Bound::Included(prefix.to_vec()), upper)
+    Some((lower, upper.map_or(Bound::Unbounded, Bound::Excluded)))
 }
 
 async fn drain(mut it: slatedb::DbIterator, limit: usize) -> Result<Vec<(Bytes, Bytes)>> {
@@ -45,10 +68,16 @@ impl KvRead for Db {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         DbReadOps::get(self, key).await.map_err(map_slate_err)
     }
-    async fn scan_prefix(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Bytes, Bytes)>> {
-        let it = DbReadOps::scan(self, prefix_bounds(prefix))
-            .await
-            .map_err(map_slate_err)?;
+    async fn scan_range(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let Some(range) = range_bounds(prefix, after) else {
+            return Ok(Vec::new());
+        };
+        let it = DbReadOps::scan(self, range).await.map_err(map_slate_err)?;
         drain(it, limit).await
     }
 }
@@ -58,10 +87,16 @@ impl KvRead for DbSnapshot {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         DbReadOps::get(self, key).await.map_err(map_slate_err)
     }
-    async fn scan_prefix(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Bytes, Bytes)>> {
-        let it = DbReadOps::scan(self, prefix_bounds(prefix))
-            .await
-            .map_err(map_slate_err)?;
+    async fn scan_range(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let Some(range) = range_bounds(prefix, after) else {
+            return Ok(Vec::new());
+        };
+        let it = DbReadOps::scan(self, range).await.map_err(map_slate_err)?;
         drain(it, limit).await
     }
 }
@@ -71,10 +106,16 @@ impl KvRead for DbReader {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         DbReader::get(self, key).await.map_err(map_slate_err)
     }
-    async fn scan_prefix(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Bytes, Bytes)>> {
-        let it = DbReader::scan(self, prefix_bounds(prefix))
-            .await
-            .map_err(map_slate_err)?;
+    async fn scan_range(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let Some(range) = range_bounds(prefix, after) else {
+            return Ok(Vec::new());
+        };
+        let it = DbReader::scan(self, range).await.map_err(map_slate_err)?;
         drain(it, limit).await
     }
 }
@@ -84,8 +125,13 @@ impl<T: KvRead + ?Sized> KvRead for Arc<T> {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         (**self).get(key).await
     }
-    async fn scan_prefix(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Bytes, Bytes)>> {
-        (**self).scan_prefix(prefix, limit).await
+    async fn scan_range(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        (**self).scan_range(prefix, after, limit).await
     }
 }
 
@@ -141,10 +187,15 @@ impl KvRead for Budgeted<'_> {
         self.budget.charge(1)?;
         self.inner.get(key).await
     }
-    async fn scan_prefix(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Bytes, Bytes)>> {
+    async fn scan_range(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
         // Ask for one more than the budget allows so overruns are detected.
         let cap = limit.min(self.budget.remaining().saturating_add(1));
-        let v = self.inner.scan_prefix(prefix, cap).await?;
+        let v = self.inner.scan_range(prefix, after, cap).await?;
         self.budget.charge(v.len() as u64)?;
         Ok(v)
     }
@@ -161,12 +212,73 @@ impl KvRead for MemKv {
     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         Ok(self.map.get(key).cloned())
     }
-    async fn scan_prefix(&self, prefix: &[u8], limit: usize) -> Result<Vec<(Bytes, Bytes)>> {
+    async fn scan_range(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Bytes, Bytes)>> {
+        let Some(range) = range_bounds(prefix, after) else {
+            return Ok(Vec::new());
+        };
         Ok(self
             .map
-            .range::<Vec<u8>, _>(prefix_bounds(prefix))
+            .range::<Vec<u8>, _>(range)
             .take(limit)
             .map(|(k, v)| (Bytes::from(k.clone()), v.clone()))
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem(keys: &[&str]) -> MemKv {
+        MemKv {
+            map: keys
+                .iter()
+                .map(|k| (k.as_bytes().to_vec(), Bytes::from_static(b"v")))
+                .collect(),
+        }
+    }
+
+    async fn keys(kv: &dyn KvRead, prefix: &str, after: Option<&str>, limit: usize) -> Vec<String> {
+        kv.scan_range(prefix.as_bytes(), after.map(str::as_bytes), limit)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| String::from_utf8(k.to_vec()).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn scan_range_pages_through_a_prefix() {
+        let kv = mem(&["A/1", "B/1", "B/2", "B/3", "C/1"]);
+        assert_eq!(keys(&kv, "B/", None, 10).await, ["B/1", "B/2", "B/3"]);
+        assert_eq!(keys(&kv, "B/", None, 2).await, ["B/1", "B/2"]);
+        assert_eq!(keys(&kv, "B/", Some("B/2"), 10).await, ["B/3"]);
+        assert_eq!(keys(&kv, "B/", Some("B/3"), 10).await, Vec::<String>::new());
+        // `after` before the prefix starts at the prefix; past it, nothing.
+        assert_eq!(keys(&kv, "B/", Some("A/9"), 1).await, ["B/1"]);
+        assert_eq!(keys(&kv, "B/", Some("C/0"), 10).await, Vec::<String>::new());
+        assert_eq!(keys(&kv, "B/", Some("B0"), 10).await, Vec::<String>::new());
+        assert_eq!(kv.scan_prefix(b"B/", 10).await.unwrap().len(), 3);
+        // Budgeted views charge what they return and stop at the limit.
+        let budget = ScanBudget::new(2);
+        let b = Budgeted {
+            inner: &kv,
+            budget: &budget,
+        };
+        assert_eq!(keys(&b, "B/", Some("B/1"), 10).await, ["B/2", "B/3"]);
+        assert!(b.scan_range(b"B/", None, 10).await.is_err());
+    }
+
+    #[test]
+    fn bounds_of_an_all_ff_prefix_are_open_above() {
+        let (lo, hi) = range_bounds(&[0xFF, 0xFF], None).unwrap();
+        assert_eq!(lo, Bound::Included(vec![0xFF, 0xFF]));
+        assert_eq!(hi, Bound::Unbounded);
+        assert!(range_bounds(&[0xFF], Some(&[0xFF, 1])).is_some());
     }
 }

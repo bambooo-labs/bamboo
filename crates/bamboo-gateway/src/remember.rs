@@ -15,7 +15,7 @@
 use crate::service::{Caller, CypherCall, QueryService};
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::model::{parse_rfc3339, TemporalFilter, Value, Visibility};
-use bamboo_engine::embed::{embed_one, Embedder};
+use bamboo_engine::embed::{embed_pieces, Embedder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -42,6 +42,10 @@ pub struct RememberCall {
     pub supersedes: Option<String>,
     pub partition: Option<String>,
     pub idempotency_key: Option<String>,
+    /// Id of the suggested memory this write approves (`memory.approve`):
+    /// the fact is created private, and the suggestion is removed in the
+    /// same atomic write.
+    pub suggestion: Option<String>,
 }
 
 /// What was written.
@@ -60,10 +64,11 @@ fn invalid(msg: impl Into<String>) -> BambooError {
     BambooError::InvalidArgument(msg.into())
 }
 
-/// Build the statement and its parameters (no I/O; `embedding` already computed).
+/// Build the statement and its parameters (no I/O; `embedding` already
+/// computed: one vector per piece of the text).
 pub fn statement(
     call: &RememberCall,
-    embedding: Option<Vec<f32>>,
+    embedding: Option<Vec<Vec<f32>>>,
 ) -> Result<(String, BTreeMap<String, Value>)> {
     let text = call.text.trim();
     if text.is_empty() {
@@ -141,11 +146,16 @@ pub fn statement(
         p.insert("vf".into(), Value::Int(parse_rfc3339(t.trim())?));
         props.push("valid_from: $vf".into());
     }
-    if let Some(e) = embedding {
-        p.insert(
-            "emb".into(),
-            Value::List(e.into_iter().map(|x| Value::Float(f64::from(x))).collect()),
-        );
+    if let Some(mut pieces) = embedding.filter(|p| !p.is_empty()) {
+        let list =
+            |v: Vec<f32>| Value::List(v.into_iter().map(|x| Value::Float(f64::from(x))).collect());
+        // One piece is stored as a plain vector, several as a list of them.
+        let value = if pieces.len() == 1 {
+            list(pieces.remove(0))
+        } else {
+            Value::List(pieces.into_iter().map(list).collect())
+        };
+        p.insert("emb".into(), value);
         props.push("embedding: $emb".into());
     }
     let mut create = format!("CREATE (f:Fact {{{}}})", props.join(", "));
@@ -164,6 +174,16 @@ pub fn statement(
         p.insert("old".into(), Value::String(old.to_string()));
         clauses.push("WITH f CALL memory.invalidate($old, f) YIELD edge".into());
     }
+    if let Some(sg) = call
+        .suggestion
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        bamboo_core::ObjectId::parse(sg)?;
+        p.insert("sg".into(), Value::String(sg.to_string()));
+        clauses.push("WITH f CALL memory.approve($sg, f) YIELD suggestion".into());
+    }
     clauses.push("RETURN id(f) AS id".into());
     Ok((clauses.join(" "), p))
 }
@@ -178,8 +198,8 @@ pub async fn remember(
     // Validate before spending an embedding call.
     statement(&call, None)?;
     let embedding = match embedder {
-        Some(e) => match embed_one(e, call.text.trim()).await {
-            Ok(v) => Some(v),
+        Some(e) => match embed_pieces(e, &[call.text.trim().to_string()]).await {
+            Ok(mut v) => v.pop(),
             Err(err) => {
                 // Keep the memory: keyword and graph recall still find it.
                 tracing::warn!("storing memory without a vector: {err}");
@@ -200,6 +220,7 @@ pub async fn remember(
                 idempotency_key: call.idempotency_key,
                 temporal: TemporalFilter::All,
                 min_seq: 0,
+                server_vectors: embedded,
             },
         )
         .await?;
@@ -251,7 +272,7 @@ mod tests {
             supersedes: Some("01a22151-612d-772d-be29-759a24a63df5".into()),
             ..RememberCall::default()
         };
-        let (q, p) = statement(&full, Some(vec![0.5, 0.5])).unwrap();
+        let (q, p) = statement(&full, Some(vec![vec![0.5, 0.5]])).unwrap();
         assert_eq!(
             q,
             "MERGE (a0:Entity {name: $a0}) ON CREATE SET a0.visibility = $vis \
@@ -263,6 +284,16 @@ mod tests {
         );
         assert_eq!(p.len(), 9);
         bamboo_cypher::parse(&q).unwrap();
+
+        // A long memory's pieces go in as a list of vectors.
+        let (_, p) = statement(&call("t"), Some(vec![vec![1.0], vec![0.0]])).unwrap();
+        assert!(
+            matches!(&p["emb"], Value::List(l) if l.len() == 2 && matches!(l[0], Value::List(_))),
+            "{:?}",
+            p["emb"]
+        );
+        let (_, p) = statement(&call("t"), Some(Vec::new())).unwrap();
+        assert!(!p.contains_key("emb"));
     }
 
     #[test]

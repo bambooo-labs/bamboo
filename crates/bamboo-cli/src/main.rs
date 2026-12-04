@@ -27,6 +27,7 @@ mod settings;
 
 use anyhow::{bail, Context, Result};
 use bamboo_core::config::{BambooConfig, Exposure};
+use bamboo_core::error::BambooError;
 use bamboo_engine::writer::WriterIdentity;
 use bamboo_engine::Engine;
 use bamboo_gateway::auth::Authenticator;
@@ -152,6 +153,23 @@ enum Cmd {
         #[command(flatten)]
         listen: Listen,
     },
+    /// Rebuild stored vectors with the configured embedding model, after
+    /// changing models or prefixes. Stop `bamboo serve` first.
+    Reembed {
+        #[command(flatten)]
+        src: Source,
+        /// Partitions to rebuild (default: all configured).
+        #[arg(long)]
+        partition: Vec<String>,
+        /// Texts per embedding request and per atomic write.
+        #[arg(long, default_value_t = bamboo_engine::reembed::DEFAULT_REEMBED_BATCH)]
+        batch: usize,
+        /// Remove vectors on objects with no text (they cannot be rebuilt).
+        #[arg(long)]
+        drop_without_text: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// MCP server on stdin/stdout for Claude Desktop, Cursor and other apps.
     /// Forwards to a running Bamboo (`bamboo serve`).
     Mcp {
@@ -184,8 +202,12 @@ enum Cmd {
         #[arg(long, default_value_t = 1_200)]
         token_budget: usize,
         /// Also store each latest user message as a private memory.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "suggest")]
         remember: bool,
+        /// Hold each latest user message as a suggested memory instead, for
+        /// the person to approve (needs suggestions turned on in Bamboo).
+        #[arg(long)]
+        suggest: bool,
         /// Listen on a non-loopback address (anyone who can reach it uses your memory).
         #[arg(long)]
         allow_remote: bool,
@@ -371,6 +393,90 @@ fn identity(endpoint: String) -> WriterIdentity {
 
 type DynEmbedder = Arc<dyn bamboo_engine::embed::Embedder>;
 
+/// `bamboo reembed`: takes each partition's writer lease, so a running
+/// server must be stopped first (two writers would fence each other).
+async fn reembed(
+    src: Source,
+    partition: Vec<String>,
+    batch: usize,
+    drop_without_text: bool,
+    json: bool,
+) -> Result<()> {
+    let cfg = load(&src, &Listen::default())?;
+    let Some(emb) = embedder(&cfg)? else {
+        bail!("embeddings are off: set BAMBOO_EMBEDDING_URL (or [embedding] url) to the model to rebuild with");
+    };
+    let parts = partitions_or_all(&cfg, &partition)?;
+    let backend = storage(&cfg).await?;
+    let cache = cache(&cfg).await?;
+    bamboo_storage::lease::ensure_catalog(&backend.store, &cfg.engine.partitions).await?;
+    let mut id = identity(String::new());
+    id.lease_wait = Duration::from_secs(2);
+    let engine = match Engine::open_writers(backend.store.clone(), &cfg, Some(&cache), id, &parts).await {
+        Ok(e) => with_embedder(e, &Some(emb.clone())),
+        Err(BambooError::LeaseHeld { partition, .. }) => bail!(
+            "partition `{partition}` is in use by a running Bamboo (`bamboo serve` or `bamboo writer`); \
+             stop it, run `bamboo reembed`, then start it again"
+        ),
+        Err(e) => return Err(e.into()),
+    };
+    eprintln!("re-embedding with {}", emb.describe());
+    let mut reports = Vec::new();
+    let mut result = Ok(());
+    for p in &parts {
+        let Some(w) = engine.handle(p).and_then(|h| h.writer.clone()) else {
+            continue;
+        };
+        match bamboo_engine::reembed::reembed(&w, emb.as_ref(), batch, drop_without_text).await {
+            Ok(r) => reports.push(r),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    // A new model needs new cluster centres; retrain where the index is stale.
+    let mut index = Vec::new();
+    if result.is_ok() {
+        match engine.maintain_vector_index(false).await {
+            Ok(r) => index = r,
+            Err(e) => result = Err(e),
+        }
+    }
+    engine.close().await?;
+    cache.cache.close().await.ok();
+    result?;
+    for r in index.iter().filter(|r| r.action == "built") {
+        eprintln!(
+            "{}: vector index retrained ({} vectors, {} clusters)",
+            r.partition, r.vectors, r.nlist
+        );
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    } else {
+        for r in &reports {
+            println!(
+                "{}: {} rebuilt, {} added, {} already current",
+                r.partition, r.reembedded, r.added, r.current
+            );
+            if r.without_text > 0 {
+                println!(
+                    "  {} vector(s) belong to objects with no text and {}",
+                    r.without_text,
+                    if r.dropped > 0 {
+                        "were removed"
+                    } else {
+                        "were left as they are; recall refuses them until they are set again \
+                         or removed with --drop-without-text"
+                    }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The `[embedding]` client, if configured.
 fn embedder(cfg: &BambooConfig) -> Result<Option<DynEmbedder>> {
     let e = bamboo_engine::embed::HttpEmbedder::from_config(
@@ -486,6 +592,8 @@ async fn run(cli: Cli) -> Result<()> {
                 Vec::new(),
                 String::new(),
             );
+            let index = engine.spawn_vector_index();
+            let consolidation = engine.spawn_consolidation();
             let rx = shutdown_channel();
             let res = run_front_ends(
                 &cfg,
@@ -497,6 +605,9 @@ async fn run(cli: Cli) -> Result<()> {
                 rx,
             )
             .await;
+            for t in [index, consolidation].into_iter().flatten() {
+                t.abort();
+            }
             engine.close().await?;
             cache.cache.close().await.ok();
             res
@@ -552,7 +663,13 @@ async fn run(cli: Cli) -> Result<()> {
                 .await?,
                 &emb,
             ));
-            serve_engine(&cfg, engine.clone(), "writer", listener, started).await?;
+            let index = engine.spawn_vector_index();
+            let consolidation = engine.spawn_consolidation();
+            let res = serve_engine(&cfg, engine.clone(), "writer", listener, started).await;
+            for t in [index, consolidation].into_iter().flatten() {
+                t.abort();
+            }
+            res?;
             engine.close().await?;
             cache.cache.close().await.ok();
             Ok(())
@@ -666,6 +783,13 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Token { cmd } => token(cmd).await,
+        Cmd::Reembed {
+            src,
+            partition,
+            batch,
+            drop_without_text,
+            json,
+        } => reembed(src, partition, batch, drop_without_text, json).await,
         Cmd::Proxy {
             listen,
             upstream,
@@ -674,6 +798,7 @@ async fn run(cli: Cli) -> Result<()> {
             k,
             token_budget,
             remember,
+            suggest,
             allow_remote,
         } => {
             if !bamboo_core::config::is_loopback(&listen) && !allow_remote {
@@ -691,6 +816,7 @@ async fn run(cli: Cli) -> Result<()> {
                 k,
                 token_budget,
                 remember,
+                suggest,
             })?;
             let (l, addr) = bind(&listen).await?;
             println!("READY role=proxy http={addr} upstream={upstream}");

@@ -13,6 +13,8 @@
 //! * `x-bamboo-token` on a request selects whose memory to use (multi-user
 //!   apps); otherwise `--token`. `x-bamboo-memory: off` skips memory.
 //! * `--remember` also stores each latest user message as a private memory.
+//! * `--suggest` holds it as a suggested memory instead; nothing is stored
+//!   until the person approves it (`GET /v1/suggestions` on Bamboo).
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -57,7 +59,12 @@ pub struct ProxyConfig {
     pub token_budget: usize,
     /// Store each latest user message as a memory.
     pub remember: bool,
+    /// Hold each latest user message as a suggested memory instead.
+    pub suggest: bool,
 }
+
+/// Longest message held as a suggestion: suggestions are single facts.
+const MAX_SUGGESTION_BYTES: usize = 2_048;
 
 struct Proxy {
     cfg: ProxyConfig,
@@ -249,12 +256,23 @@ impl Proxy {
     }
 
     fn remember(&self, text: String, model: String, token: Option<String>) {
-        let key = remember_key(token.as_deref(), &text);
-        let req = self
-            .client
-            .post(format!("{}/v1/remember", self.cfg.memory))
-            .timeout(RECALL_TIMEOUT)
-            .json(&json!({"text": text, "source": format!("proxy://{model}"), "idempotency_key": key}));
+        let source = format!("proxy://{model}");
+        let req = if self.cfg.suggest {
+            // Too long for one fact, or cut short for recall.
+            if text.len() > MAX_SUGGESTION_BYTES || text.chars().count() >= MAX_QUERY_CHARS {
+                return;
+            }
+            // Suggestions are deduplicated by text, so retries are harmless.
+            self.client
+                .post(format!("{}/v1/suggestions", self.cfg.memory))
+                .json(&json!({"suggestions": [{"text": text, "source": source}]}))
+        } else {
+            let key = remember_key(token.as_deref(), &text);
+            self.client
+                .post(format!("{}/v1/remember", self.cfg.memory))
+                .json(&json!({"text": text, "source": source, "idempotency_key": key}))
+        }
+        .timeout(RECALL_TIMEOUT);
         let req = match token {
             Some(t) => req.bearer_auth(t),
             None => req,
@@ -311,7 +329,7 @@ async fn handle(State(p): State<Arc<Proxy>>, req: Request) -> Response {
                     Some(_) => status_header = Some("facts=0".into()),
                     None => status_header = Some("unavailable".into()),
                 }
-                if p.cfg.remember && ends_with_user_text(&json_body) {
+                if (p.cfg.remember || p.cfg.suggest) && ends_with_user_text(&json_body) {
                     let model = json_body
                         .get("model")
                         .and_then(J::as_str)
@@ -422,11 +440,24 @@ mod tests {
             )
             .route(
                 "/v1/remember",
+                post({
+                    let remembered = remembered.clone();
+                    move |headers: HeaderMap, axum::Json(b): axum::Json<J>| {
+                        let remembered = remembered.clone();
+                        async move {
+                            remembered.lock().unwrap().push((headers, b, "remember".into()));
+                            axum::Json(json!({"id": "x"}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/suggestions",
                 post(move |headers: HeaderMap, axum::Json(b): axum::Json<J>| {
                     let remembered = remembered.clone();
                     async move {
-                        remembered.lock().unwrap().push((headers, b, String::new()));
-                        axum::Json(json!({"id": "x"}))
+                        remembered.lock().unwrap().push((headers, b, "suggest".into()));
+                        axum::Json(json!({"results": []}))
                     }
                 }),
             );
@@ -434,6 +465,10 @@ mod tests {
     }
 
     async fn proxy(up: &str, memory: &str, remember: bool) -> String {
+        proxy_with(up, memory, remember, false).await
+    }
+
+    async fn proxy_with(up: &str, memory: &str, remember: bool, suggest: bool) -> String {
         serve(
             app(ProxyConfig {
                 upstream: up.into(),
@@ -442,6 +477,7 @@ mod tests {
                 k: 5,
                 token_budget: 800,
                 remember,
+                suggest,
             })
             .unwrap(),
         )
@@ -657,6 +693,37 @@ mod tests {
             .contains("book a table for two"));
         assert_ne!(remember_key(Some("a"), "t"), remember_key(Some("b"), "t"));
         assert!(!ends_with_user_text(&json!({"messages": []})));
+    }
+
+    #[tokio::test]
+    async fn suggest_holds_user_turns_for_approval() {
+        let seen: Seen = Arc::default();
+        let held: Seen = Arc::default();
+        let up = upstream(seen.clone()).await;
+        let mem = bamboo(1, held.clone()).await;
+        let px = proxy_with(&format!("{up}/v1"), &mem, false, true).await;
+        for text in [
+            "deploys go out on Tuesdays",
+            &"x".repeat(MAX_SUGGESTION_BYTES + 1),
+        ] {
+            client()
+                .post(format!("{px}/v1/chat/completions"))
+                .header("x-bamboo-token", "bmb_alice")
+                .json(&json!({"model": "m", "messages": [{"role": "user", "content": text}]}))
+                .send()
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let held = held.lock().unwrap().clone();
+        assert_eq!(held.len(), 1, "too long for one fact: not suggested");
+        let (headers, body, route) = &held[0];
+        assert_eq!(route, "suggest", "suggested, not stored");
+        assert_eq!(
+            body["suggestions"][0],
+            json!({"text": "deploys go out on Tuesdays", "source": "proxy://m"})
+        );
+        assert_eq!(headers["authorization"], "Bearer bmb_alice");
     }
 
     #[test]

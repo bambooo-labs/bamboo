@@ -13,7 +13,7 @@ use crate::graph::{
 };
 use crate::kv::{Budgeted, KvRead, ScanBudget};
 use crate::procedures::invalidate;
-use crate::recall::{keyword, recall, vector, RecallOptions};
+use crate::recall::{keyword, recall, vector, RecallOptions, VectorQuery};
 use crate::value::{cypher_cmp, cypher_eq, order_cmp, RtValue};
 use bamboo_core::config::QueryLimits;
 use bamboo_core::error::{BambooError, Result};
@@ -47,6 +47,30 @@ pub struct ExecEnv {
     pub now: Micros,
     /// Embeds `memory.recall` query text when no vector is passed.
     pub embedder: Option<std::sync::Arc<dyn crate::embed::Embedder>>,
+    /// Which stored vectors may be compared, and the tag new vectors get.
+    pub vector_model: crate::embed::VectorModel,
+    /// Suggested memories (`memory.suggest` and friends).
+    pub suggestions: bamboo_core::config::SuggestionsConfig,
+    /// The partition's `VI/` index, if it has one.
+    pub ivf: Option<Arc<crate::ivf::IvfState>>,
+    pub vector_index: bamboo_core::config::VectorIndexConfig,
+    /// Merging near-duplicates (`memory.consolidate`).
+    pub consolidation: bamboo_core::config::ConsolidationConfig,
+    /// Tag written vectors with `vector_model` (they came from the server's
+    /// embedder); otherwise they are stored untagged.
+    pub server_vectors: bool,
+}
+
+impl ExecEnv {
+    /// How vector searches should use the `VI/` index, if at all.
+    pub fn ivf_search(&self) -> Option<crate::ivf::IvfSearch> {
+        crate::ivf::IvfSearch::choose(
+            self.ivf.as_deref(),
+            &self.vector_index,
+            self.dims,
+            self.vector_model.tag,
+        )
+    }
 }
 
 /// Executor output.
@@ -73,7 +97,14 @@ fn type_err(m: impl Into<String>) -> BambooError {
 }
 
 impl<'a> Executor<'a> {
-    pub fn new(store: Store<'a>, env: &'a ExecEnv) -> Self {
+    pub fn new(mut store: Store<'a>, env: &'a ExecEnv) -> Self {
+        if let Store::Write(tx) = &mut store {
+            tx.vector_tag = if env.server_vectors {
+                env.vector_model.tag
+            } else {
+                0
+            };
+        }
         Executor {
             store,
             env,
@@ -1128,7 +1159,7 @@ impl<'a> Executor<'a> {
             let tx = self.tx()?;
             tx.update_vertex(&old, &new).await?;
             if let Some(c) = change {
-                tx.apply_embedding(&id, &c)?;
+                tx.apply_embedding(&id, &c).await?;
             }
             tx.stats.properties_set += 1;
         } else {
@@ -1173,7 +1204,7 @@ impl<'a> Executor<'a> {
             let tx = self.tx()?;
             tx.update_vertex(&old, &new).await?;
             if drop_embedding {
-                tx.apply_embedding(&id, &EmbeddingChange::Remove)?;
+                tx.apply_embedding(&id, &EmbeddingChange::Remove).await?;
             }
         } else {
             let tx = self.tx()?;
@@ -1344,6 +1375,11 @@ impl<'a> Executor<'a> {
                 Procedure::Recall => self.call_recall(&a, guard).await?,
                 Procedure::Keyword | Procedure::Vector => self.call_single(proc, &a, guard).await?,
                 Procedure::Invalidate => self.call_invalidate(&a, guard).await?,
+                Procedure::Suggest
+                | Procedure::Suggestions
+                | Procedure::Approve
+                | Procedure::Dismiss => self.call_suggestion(proc, &a, guard).await?,
+                Procedure::Consolidate => self.call_consolidate(&a, guard).await?,
             };
             for res in results {
                 let mut nr = r.clone();
@@ -1356,7 +1392,7 @@ impl<'a> Executor<'a> {
                 out.push(nr);
             }
         }
-        if matches!(proc, Procedure::Invalidate) {
+        if matches!(proc, Procedure::Invalidate | Procedure::Approve) {
             return self.refresh(out).await;
         }
         Ok(out)
@@ -1411,7 +1447,7 @@ impl<'a> Executor<'a> {
             if !text.trim().is_empty() {
                 // Recall still works on keywords and the graph if the
                 // embedding service is down.
-                match crate::embed::embed_one(e.as_ref(), &text).await {
+                match crate::embed::embed_query(e.as_ref(), &text).await {
                     Ok(v) => qv = Some(v),
                     Err(err) => {
                         tracing::warn!("recall without vectors: embedding the query failed: {err}")
@@ -1420,6 +1456,8 @@ impl<'a> Executor<'a> {
             }
         }
         let mut opts = self.arg_opts(a.get(2))?;
+        opts.vector_model = self.env.vector_model;
+        opts.ivf = self.env.ivf_search();
         if opts.as_of.is_none() {
             if let TemporalFilter::AsOf(t) = guard.temporal {
                 opts.as_of = Some(t);
@@ -1518,8 +1556,8 @@ impl<'a> Executor<'a> {
             vector(
                 &kv,
                 &guard.scope,
-                &v,
-                self.env.dims,
+                &VectorQuery::new(&v, self.env.dims, self.env.vector_model)?
+                    .with_index(self.env.ivf_search()),
                 k,
                 temporal,
                 &self.budget,
@@ -1583,6 +1621,193 @@ impl<'a> Executor<'a> {
                 .unwrap_or(RtValue::Null),
         );
         Ok(vec![m])
+    }
+
+    async fn call_consolidate(
+        &mut self,
+        a: &[RtValue],
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        use crate::consolidate;
+        let scope: ScopeSet = (*guard.scope).clone();
+        if !scope.admin {
+            return Err(BambooError::Forbidden(format!(
+                "`{}` may not consolidate memories (administrator required)",
+                scope.principal
+            )));
+        }
+        let cfg = self.env.consolidation.clone();
+        let m = match a.first() {
+            None | Some(RtValue::Null) => BTreeMap::new(),
+            Some(v) => match v.to_value() {
+                Some(Value::Map(m)) => m,
+                _ => return Err(type_err("memory.consolidate options must be a map")),
+            },
+        };
+        const KNOWN: [&str; 5] = ["dry_run", "similarity", "neighbours", "batch", "since"];
+        if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+            return Err(BambooError::InvalidArgument(format!(
+                "unknown memory.consolidate option `{bad}`"
+            )));
+        }
+        let dry_run = match m.get("dry_run") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(type_err("dry_run must be a boolean")),
+        };
+        if !dry_run && !cfg.enabled {
+            return Err(BambooError::Config(
+                "consolidation is off; set [engine.consolidation] enabled = true, \
+                 or pass {dry_run: true} to see what it would change"
+                    .into(),
+            ));
+        }
+        let count = |k: &str, d: usize| -> Result<usize> {
+            match m.get(k) {
+                None | Some(Value::Null) => Ok(d),
+                Some(Value::Int(i)) if *i > 0 => Ok(usize::try_from(*i).unwrap_or(usize::MAX)),
+                Some(_) => Err(type_err(format!("{k} must be a positive integer"))),
+            }
+        };
+        let similarity = match m.get("similarity") {
+            None | Some(Value::Null) => cfg.similarity,
+            Some(Value::Float(f)) if *f > 0.0 && *f <= 1.0 => *f,
+            Some(Value::Int(1)) => 1.0,
+            Some(_) => return Err(type_err("similarity must be a number in (0, 1]")),
+        };
+        let since = match m.get("since") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(crate::graph::value_to_micros(v, "since")?),
+        };
+        let opts = consolidate::Options {
+            similarity,
+            neighbours: count("neighbours", cfg.neighbours)?,
+            batch: count("batch", cfg.batch)?,
+            since,
+        };
+        let ivf = self.env.ivf_search();
+        let (dims, model) = (self.env.dims, self.env.vector_model);
+        let tx = self.tx()?;
+        let changes = consolidate::plan(&*tx, &scope, &opts, dims, model, ivf).await?;
+        if !dry_run {
+            consolidate::apply(tx, &scope, &changes).await?;
+        }
+        Ok(changes
+            .into_iter()
+            .map(|c| {
+                let mut m = BTreeMap::new();
+                m.insert("action", RtValue::Str(c.action.into()));
+                m.insert("kept", RtValue::Str(c.kept.as_string()));
+                m.insert("other", RtValue::Str(c.other.as_string()));
+                m.insert("similarity", RtValue::Float(c.similarity));
+                m.insert("reason", RtValue::Str(c.reason));
+                m
+            })
+            .collect())
+    }
+
+    async fn call_suggestion(
+        &mut self,
+        proc: Procedure,
+        a: &[RtValue],
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        use crate::suggest;
+        let name = proc.name();
+        let id_arg = |v: Option<&RtValue>, what: &str| -> Result<ObjectId> {
+            match v {
+                Some(RtValue::Str(s)) => ObjectId::parse(s),
+                Some(RtValue::Node(n)) if what == "fact" => Ok(n.id),
+                _ => Err(type_err(format!("{name} {what} must be an id string"))),
+            }
+        };
+        let scope: ScopeSet = (*guard.scope).clone();
+        let cfg = self.env.suggestions.clone();
+        let micros = |m: Micros| RtValue::Str(format_micros(m));
+        let mut m = BTreeMap::new();
+        match proc {
+            Procedure::Suggest => {
+                let text = match a.first() {
+                    Some(RtValue::Str(s)) => s.clone(),
+                    _ => return Err(type_err("memory.suggest needs the suggested text")),
+                };
+                let opts = match a.get(1) {
+                    None | Some(RtValue::Null) => BTreeMap::new(),
+                    Some(v) => match v.to_value() {
+                        Some(Value::Map(m)) => m,
+                        _ => return Err(type_err("memory.suggest options must be a map")),
+                    },
+                };
+                let mut about = Vec::new();
+                let mut source = None;
+                for (k, v) in opts {
+                    match (k.as_str(), v) {
+                        ("about", Value::List(items)) => {
+                            for i in items {
+                                match i {
+                                    Value::String(s) => about.push(s),
+                                    _ => return Err(type_err("`about` must be a list of strings")),
+                                }
+                            }
+                        }
+                        ("about", Value::Null) | ("source", Value::Null) => {}
+                        ("source", Value::String(s)) => source = Some(s),
+                        (k, _) => {
+                            return Err(BambooError::InvalidArgument(format!(
+                                "memory.suggest option `{k}` is unknown or has the wrong type \
+                                 (expected `about` list, `source` string)"
+                            )))
+                        }
+                    }
+                }
+                let r = suggest::suggest(self.tx()?, &cfg, &scope, &text, about, source).await?;
+                m.insert(
+                    "id",
+                    r.id.map_or(RtValue::Null, |i| RtValue::Str(i.as_string())),
+                );
+                m.insert("status", RtValue::Str(r.status.into()));
+                m.insert("reason", r.reason.map_or(RtValue::Null, RtValue::Str));
+                m.insert("expires_at", r.expires_at.map_or(RtValue::Null, micros));
+                Ok(vec![m])
+            }
+            Procedure::Suggestions => {
+                let kv = self.kv();
+                let held = suggest::list(&kv, &scope, self.env.now).await?;
+                Ok(held
+                    .into_iter()
+                    .map(|s| {
+                        let mut m = BTreeMap::new();
+                        m.insert("id", RtValue::Str(s.id.as_string()));
+                        m.insert("text", RtValue::Str(s.text));
+                        m.insert(
+                            "about",
+                            RtValue::List(s.about.into_iter().map(RtValue::Str).collect()),
+                        );
+                        m.insert("source", s.source.map_or(RtValue::Null, RtValue::Str));
+                        m.insert("owner", RtValue::Str(s.owner));
+                        m.insert("created_at", micros(s.created_at));
+                        m.insert("expires_at", micros(s.expires_at));
+                        m
+                    })
+                    .collect())
+            }
+            Procedure::Approve => {
+                let sid = id_arg(a.first(), "suggestion_id")?;
+                let fact = id_arg(a.get(1), "fact")?;
+                let v = suggest::approve(self.tx()?, &cfg, &scope, &sid, &fact).await?;
+                m.insert("id", RtValue::Str(v.id.as_string()));
+                m.insert("suggestion", RtValue::Str(sid.as_string()));
+                m.insert("node", RtValue::Node(Arc::new(v)));
+                Ok(vec![m])
+            }
+            _ => {
+                let sid = id_arg(a.first(), "suggestion_id")?;
+                let gone = suggest::dismiss(self.tx()?, &scope, &sid).await?;
+                m.insert("id", RtValue::Str(sid.as_string()));
+                m.insert("dismissed", RtValue::Bool(gone));
+                Ok(vec![m])
+            }
+        }
     }
 
     // ----- expressions ----------------------------------------------------

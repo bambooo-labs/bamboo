@@ -21,14 +21,18 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod compactor;
+pub mod consolidate;
 pub mod embed;
 pub mod engine;
 pub mod executor;
 pub mod graph;
+pub mod ivf;
 pub mod kv;
 pub mod procedures;
 pub mod reader;
 pub mod recall;
+pub mod reembed;
+pub mod suggest;
 pub mod value;
 pub mod writer;
 

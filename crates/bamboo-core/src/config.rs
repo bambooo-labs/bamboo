@@ -34,7 +34,7 @@ pub struct EmbeddingConfig {
     /// (`https://api.openai.com/v1`) or `ollama` (`http://127.0.0.1:11434/v1`).
     #[serde(default)]
     pub url: String,
-    /// Model name; presets default to `text-embedding-3-small` and `nomic-embed-text`.
+    /// Model name; presets default to `text-embedding-3-small` and `embeddinggemma`.
     #[serde(default)]
     pub model: String,
     /// Ask for `engine.default_vec_dims` dimensions (models that can shorten
@@ -44,9 +44,49 @@ pub struct EmbeddingConfig {
     /// Request timeout (default 10 s).
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Text put before each search query. Unset = the model's known prefix
+    /// (see [`known_prefixes`]); `""` sends queries as they are.
+    #[serde(default)]
+    pub query_prefix: Option<String>,
+    /// Text put before each stored memory. Unset = the model's known prefix.
+    #[serde(default)]
+    pub document_prefix: Option<String>,
     /// API key. Only ever read from `BAMBOO_EMBEDDING_API_KEY`, never from a file.
     #[serde(skip)]
     pub api_key: Option<String>,
+}
+
+/// Instruction used by BGE-style models for short search queries.
+const SEARCH_INSTRUCTION: &str = "Represent this sentence for searching relevant passages: ";
+
+/// The task prefixes a model was trained with, as `(query, document)`.
+///
+/// Models trained with prefixes lose accuracy without them, and servers
+/// such as Ollama do not add them. Unknown models get none.
+pub fn known_prefixes(model: &str) -> (&'static str, &'static str) {
+    let m = model.to_ascii_lowercase();
+    if m.contains("embeddinggemma") {
+        ("task: search result | query: ", "title: none | text: ")
+    } else if m.contains("nomic-embed-text") {
+        ("search_query: ", "search_document: ")
+    } else if m.contains("snowflake-arctic-embed2")
+        || (m.contains("snowflake-arctic-embed") && m.contains("v2"))
+    {
+        // Version 2 was trained with `query: `, not the BGE instruction.
+        ("query: ", "")
+    } else if m.contains("e5-") && m.contains("instruct") {
+        // Instruction-style E5 needs a task sentence; no safe default.
+        ("", "")
+    } else if m.contains("e5-") {
+        ("query: ", "passage: ")
+    } else if (m.contains("bge-") && m.contains("-en"))
+        || m.contains("mxbai-embed-large")
+        || m.contains("snowflake-arctic-embed")
+    {
+        (SEARCH_INSTRUCTION, "")
+    } else {
+        ("", "")
+    }
 }
 
 impl std::fmt::Debug for EmbeddingConfig {
@@ -56,6 +96,8 @@ impl std::fmt::Debug for EmbeddingConfig {
             .field("model", &self.model)
             .field("send_dimensions", &self.send_dimensions)
             .field("timeout_ms", &self.timeout_ms)
+            .field("query_prefix", &self.query_prefix)
+            .field("document_prefix", &self.document_prefix)
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
             .finish()
     }
@@ -69,7 +111,34 @@ pub struct EmbeddingEndpoint {
     pub model: String,
     pub send_dimensions: bool,
     pub timeout_ms: u64,
+    /// Put before search queries.
+    pub query_prefix: String,
+    /// Put before stored memories.
+    pub document_prefix: String,
     pub api_key: Option<String>,
+}
+
+impl EmbeddingEndpoint {
+    /// A non-zero tag naming the model, vector size and document prefix.
+    /// Vectors carry it, so vectors from different models are never
+    /// compared. The query prefix is left out: stored vectors never see it,
+    /// so changing it alone needs no re-embedding.
+    pub fn model_tag(&self, dims: usize) -> u64 {
+        // FNV-1a 64: stable across builds and platforms.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in [
+            "bamboo-vector-v1",
+            self.model.as_str(),
+            &dims.to_string(),
+            self.document_prefix.as_str(),
+        ] {
+            for b in part.bytes().chain(std::iter::once(0)) {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h.max(1)
+    }
 }
 
 impl std::fmt::Debug for EmbeddingEndpoint {
@@ -79,6 +148,8 @@ impl std::fmt::Debug for EmbeddingEndpoint {
             .field("model", &self.model)
             .field("send_dimensions", &self.send_dimensions)
             .field("timeout_ms", &self.timeout_ms)
+            .field("query_prefix", &self.query_prefix)
+            .field("document_prefix", &self.document_prefix)
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
             .finish()
     }
@@ -100,7 +171,7 @@ impl EmbeddingConfig {
         }
         let (base, model, dims) = match url.to_ascii_lowercase().as_str() {
             "openai" => ("https://api.openai.com/v1", "text-embedding-3-small", true),
-            "ollama" => ("http://127.0.0.1:11434/v1", "nomic-embed-text", false),
+            "ollama" => ("http://127.0.0.1:11434/v1", "embeddinggemma", false),
             _ => (url, "", false),
         };
         if !(base.starts_with("http://") || base.starts_with("https://")) {
@@ -122,8 +193,14 @@ impl EmbeddingConfig {
         } else {
             format!("{base}/embeddings")
         };
+        let (qp, dp) = known_prefixes(&model);
         Ok(Some(EmbeddingEndpoint {
             url,
+            query_prefix: self.query_prefix.clone().unwrap_or_else(|| qp.to_string()),
+            document_prefix: self
+                .document_prefix
+                .clone()
+                .unwrap_or_else(|| dp.to_string()),
             model,
             send_dimensions: self.send_dimensions.unwrap_or(dims),
             timeout_ms: self
@@ -224,6 +301,12 @@ impl BambooConfig {
         if let Some(v) = take("BAMBOO_EMBEDDING_API_KEY") {
             self.embedding.api_key = Some(v);
         }
+        if let Some(v) = take("BAMBOO_EMBEDDING_QUERY_PREFIX") {
+            self.embedding.query_prefix = Some(env_prefix(&v));
+        }
+        if let Some(v) = take("BAMBOO_EMBEDDING_DOCUMENT_PREFIX") {
+            self.embedding.document_prefix = Some(env_prefix(&v));
+        }
         if let Some(v) = take("BAMBOO_VECTOR_DIMS") {
             self.engine.default_vec_dims = v.parse().map_err(|_| {
                 BambooError::Config(format!(
@@ -233,6 +316,9 @@ impl BambooConfig {
         }
         if let Some(v) = take("BAMBOO_REQUIRE_TOKEN") {
             self.gateway.allow_anonymous = !parse_bool("BAMBOO_REQUIRE_TOKEN", &v)?;
+        }
+        if let Some(v) = take("BAMBOO_SUGGESTIONS") {
+            self.engine.suggestions.enabled = parse_bool("BAMBOO_SUGGESTIONS", &v)?;
         }
         let cache_gb = take("BAMBOO_CACHE_GB");
         if let Some(dir) = take("BAMBOO_CACHE_DIR") {
@@ -345,6 +431,34 @@ impl BambooConfig {
                 "engine.lease_ttl_ms must be > 0 (a zero TTL expires every lease at once)".into(),
             ));
         }
+        let vi = &self.engine.vector_index;
+        if vi.probe_dims > self.engine.default_vec_dims {
+            return Err(BambooError::Config(format!(
+                "engine.vector_index.probe_dims must be 0 (all) or at most default_vec_dims ({})",
+                self.engine.default_vec_dims
+            )));
+        }
+        if vi.nprobe > 65_536 || vi.train_sample == 0 || vi.check_secs == 0 {
+            return Err(BambooError::Config(
+                "engine.vector_index: nprobe must be 0..=65536, train_sample and check_secs > 0"
+                    .into(),
+            ));
+        }
+        let co = &self.engine.consolidation;
+        if !(co.similarity.is_finite() && co.similarity > 0.0 && co.similarity <= 1.0)
+            || co.neighbours == 0
+            || co.batch == 0
+        {
+            return Err(BambooError::Config(
+                "engine.consolidation: similarity must be in (0, 1], neighbours and batch > 0"
+                    .into(),
+            ));
+        }
+        if !(vi.retrain_growth.is_finite() && vi.retrain_growth > 1.0) {
+            return Err(BambooError::Config(
+                "engine.vector_index.retrain_growth must be a number above 1".into(),
+            ));
+        }
         let f = &self.cache.foyer;
         // `nvme_capacity_mb` takes precedence over `_gb` (see
         // `nvme_capacity_bytes`), so either one enables the L2 tier.
@@ -384,7 +498,7 @@ impl BambooConfig {
 pub const DEFAULT_CACHE_GB: u64 = 10;
 
 /// Environment variables understood by [`BambooConfig::apply_env`].
-pub const ENV_VARS: [(&str, &str); 17] = [
+pub const ENV_VARS: [(&str, &str); 20] = [
     ("BAMBOO_CONFIG", "path of the TOML config file (optional)"),
     (
         "BAMBOO_STORAGE_URL",
@@ -428,6 +542,14 @@ pub const ENV_VARS: [(&str, &str); 17] = [
         "API key for the embeddings endpoint (never stored in files)",
     ),
     (
+        "BAMBOO_EMBEDDING_QUERY_PREFIX",
+        "text put before search queries (default: the model's known prefix)",
+    ),
+    (
+        "BAMBOO_EMBEDDING_DOCUMENT_PREFIX",
+        "text put before stored memories (default: the model's known prefix)",
+    ),
+    (
         "BAMBOO_VECTOR_DIMS",
         "vector dimensions (engine.default_vec_dims, default 768)",
     ),
@@ -435,7 +557,21 @@ pub const ENV_VARS: [(&str, &str); 17] = [
         "BAMBOO_REQUIRE_TOKEN",
         "true turns anonymous access off: every request needs a bearer token",
     ),
+    (
+        "BAMBOO_SUGGESTIONS",
+        "on lets AI agents suggest memories for a person to approve",
+    ),
 ];
+
+/// A prefix from the environment, where surrounding spaces are trimmed:
+/// `none` turns the prefix off, anything else gets one trailing space.
+fn env_prefix(v: &str) -> String {
+    if v.eq_ignore_ascii_case("none") {
+        String::new()
+    } else {
+        format!("{v} ")
+    }
+}
 
 /// Parse a boolean environment value (`true/false`, `1/0`, `yes/no`, `on/off`).
 fn parse_bool(name: &str, v: &str) -> Result<bool> {
@@ -646,6 +782,162 @@ pub struct EngineConfig {
     pub embedded_compactor: bool,
     #[serde(default)]
     pub limits: QueryLimits,
+    /// Suggested memories (`[engine.suggestions]`).
+    #[serde(default)]
+    pub suggestions: SuggestionsConfig,
+    /// Merging near-duplicate memories (`[engine.consolidation]`).
+    #[serde(default)]
+    pub consolidation: ConsolidationConfig,
+    /// IVF vector index (`[engine.vector_index]`).
+    #[serde(default)]
+    pub vector_index: VectorIndexConfig,
+}
+
+/// The `VI/` IVF vector index: search looks in the nearest clusters only
+/// instead of scanning every vector.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VectorIndexConfig {
+    /// Train and use the index. Off: every search is an exact scan.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Vectors needed before the index is trained; smaller stores are
+    /// scanned exactly, which is faster at that size.
+    #[serde(default = "default_ivf_min_vectors")]
+    pub min_vectors: u64,
+    /// Components compared with the cluster centres; 0 = all of them. A
+    /// smaller number only suits models trained to be truncated (Matryoshka
+    /// models); the full vector is always used for the final scores.
+    #[serde(default)]
+    pub probe_dims: usize,
+    /// Clusters searched per query; 0 picks an eighth of them (at least 8).
+    #[serde(default)]
+    pub nprobe: usize,
+    /// Vectors sampled to learn the centres.
+    #[serde(default = "default_ivf_train_sample")]
+    pub train_sample: usize,
+    /// Retrain once the store has grown by this factor since training.
+    #[serde(default = "default_ivf_retrain_growth")]
+    pub retrain_growth: f64,
+    /// How often the writer checks whether to train, in seconds.
+    #[serde(default = "default_ivf_check_secs")]
+    pub check_secs: u64,
+}
+
+/// Merging near-duplicate memories (`memory.consolidate`). Off by default;
+/// dry runs work either way.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsolidationConfig {
+    /// Allow real runs, and run in the writer every `interval_secs`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Vector similarity (cosine) from which two memories are compared.
+    #[serde(default = "default_consolidation_similarity")]
+    pub similarity: f64,
+    /// Nearest memories compared with each one.
+    #[serde(default = "default_consolidation_neighbours")]
+    pub neighbours: usize,
+    /// Most memories examined per run (the newest first).
+    #[serde(default = "default_consolidation_batch")]
+    pub batch: usize,
+    /// Seconds between automatic runs while enabled; 0 = only on request.
+    #[serde(default = "default_consolidation_interval")]
+    pub interval_secs: u64,
+}
+
+fn default_consolidation_similarity() -> f64 {
+    0.9
+}
+fn default_consolidation_neighbours() -> usize {
+    10
+}
+fn default_consolidation_batch() -> usize {
+    1_000
+}
+fn default_consolidation_interval() -> u64 {
+    3_600
+}
+
+impl Default for ConsolidationConfig {
+    fn default() -> Self {
+        ConsolidationConfig {
+            enabled: false,
+            similarity: default_consolidation_similarity(),
+            neighbours: default_consolidation_neighbours(),
+            batch: default_consolidation_batch(),
+            interval_secs: default_consolidation_interval(),
+        }
+    }
+}
+
+fn default_ivf_min_vectors() -> u64 {
+    5_000
+}
+fn default_ivf_train_sample() -> usize {
+    50_000
+}
+fn default_ivf_retrain_growth() -> f64 {
+    2.0
+}
+fn default_ivf_check_secs() -> u64 {
+    600
+}
+
+impl Default for VectorIndexConfig {
+    fn default() -> Self {
+        VectorIndexConfig {
+            enabled: true,
+            min_vectors: default_ivf_min_vectors(),
+            probe_dims: 0,
+            nprobe: 0,
+            train_sample: default_ivf_train_sample(),
+            retrain_growth: default_ivf_retrain_growth(),
+            check_secs: default_ivf_check_secs(),
+        }
+    }
+}
+
+/// Suggested memories: facts an AI proposes and a person approves before
+/// anything is stored. Off until a workspace turns it on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SuggestionsConfig {
+    /// Accept new suggestions and approvals. Listing and dismissing held
+    /// suggestions always works, so people can clear them after turning
+    /// this off.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Days an unapproved suggestion is kept before it expires.
+    #[serde(default = "default_suggestion_ttl_days")]
+    pub ttl_days: u32,
+    /// Most suggestions held for one person at a time.
+    #[serde(default = "default_max_pending")]
+    pub max_pending: usize,
+    /// Confidence given to approved suggestions (at most this).
+    #[serde(default = "default_suggestion_confidence")]
+    pub confidence: f64,
+}
+
+fn default_suggestion_ttl_days() -> u32 {
+    14
+}
+fn default_max_pending() -> usize {
+    50
+}
+fn default_suggestion_confidence() -> f64 {
+    0.6
+}
+
+impl Default for SuggestionsConfig {
+    fn default() -> Self {
+        SuggestionsConfig {
+            enabled: false,
+            ttl_days: default_suggestion_ttl_days(),
+            max_pending: default_max_pending(),
+            confidence: default_suggestion_confidence(),
+        }
+    }
 }
 
 fn default_partitions() -> Vec<String> {
@@ -686,6 +978,9 @@ impl Default for EngineConfig {
             durability_timeout_ms: default_durability_timeout_ms(),
             embedded_compactor: true,
             limits: QueryLimits::default(),
+            suggestions: SuggestionsConfig::default(),
+            vector_index: VectorIndexConfig::default(),
+            consolidation: ConsolidationConfig::default(),
         }
     }
 }
@@ -896,6 +1191,32 @@ grpc_listen       = "127.0.0.1:9090"
     }
 
     #[test]
+    fn vector_index_settings_are_checked() {
+        let c = parse("[engine.vector_index]\nenabled = false\nmin_vectors = 5\nprobe_dims = 64\n")
+            .unwrap();
+        assert_eq!(
+            (
+                c.engine.vector_index.enabled,
+                c.engine.vector_index.min_vectors,
+                c.engine.vector_index.probe_dims
+            ),
+            (false, 5, 64)
+        );
+        assert!(config_err("[engine.vector_index]\nprobe_dims = 100000\n").contains("probe_dims"));
+        assert!(config_err("[engine.vector_index]\nnprobe = 70000\n").contains("nprobe"));
+        assert!(config_err("[engine.vector_index]\ncheck_secs = 0\n").contains("check_secs"));
+        assert!(
+            config_err("[engine.vector_index]\nretrain_growth = 1.0\n").contains("retrain_growth")
+        );
+        assert!(config_err("[engine.vector_index]\nbogus = 1\n").contains("bogus"));
+        let c = parse("[engine.consolidation]\nenabled = true\nsimilarity = 0.8\n").unwrap();
+        assert!(c.engine.consolidation.enabled);
+        assert_eq!(c.engine.consolidation.interval_secs, 3_600);
+        assert!(config_err("[engine.consolidation]\nsimilarity = 1.5\n").contains("similarity"));
+        assert!(config_err("[engine.consolidation]\nbatch = 0\n").contains("batch"));
+    }
+
+    #[test]
     fn shipped_profiles_parse_and_validate() {
         let local =
             BambooConfig::from_toml_str(include_str!("../../../config/local-dev.toml")).unwrap();
@@ -1036,6 +1357,9 @@ grpc_listen       = "127.0.0.1:9090"
         assert!(c
             .apply_env(&env(&[("BAMBOO_REQUIRE_TOKEN", "maybe")]))
             .is_err());
+        assert!(!c.engine.suggestions.enabled, "off by default");
+        c.apply_env(&env(&[("BAMBOO_SUGGESTIONS", "on")])).unwrap();
+        assert!(c.engine.suggestions.enabled);
     }
 
     #[test]
@@ -1083,6 +1407,71 @@ grpc_listen       = "127.0.0.1:9090"
         assert!(config_err("[embedding]\nurl = 'http://x/v1'\n").contains("embedding.model"));
         assert!(config_err("[embedding]\nurl = 'ftp://x'\nmodel = 'm'\n").contains("http(s)"));
         assert!(config_err("[embedding]\napi_key = 'sk'\n").contains("unknown field"));
+    }
+
+    #[test]
+    fn embedding_prefixes_follow_the_model() {
+        assert_eq!(
+            known_prefixes("nomic-embed-text:v1.5"),
+            ("search_query: ", "search_document: ")
+        );
+        assert_eq!(
+            known_prefixes("EmbeddingGemma-300m"),
+            ("task: search result | query: ", "title: none | text: ")
+        );
+        assert_eq!(known_prefixes("BAAI/bge-base-en-v1.5").1, "");
+        assert!(known_prefixes("bge-base-en-v1.5")
+            .0
+            .starts_with("Represent"));
+        assert_eq!(
+            known_prefixes("intfloat/multilingual-e5-large"),
+            ("query: ", "passage: ")
+        );
+        assert_eq!(known_prefixes("text-embedding-3-small"), ("", ""));
+        for v2 in [
+            "snowflake-arctic-embed2",
+            "Snowflake/snowflake-arctic-embed-l-v2.0",
+        ] {
+            assert_eq!(known_prefixes(v2), ("query: ", ""), "{v2}");
+        }
+        assert!(known_prefixes("snowflake-arctic-embed:m")
+            .0
+            .starts_with("Represent"));
+        assert_eq!(known_prefixes("intfloat/e5-mistral-7b-instruct"), ("", ""));
+
+        let mut c = parse("[embedding]\nurl = 'ollama'\n").unwrap();
+        let e = c.embedding.resolve().unwrap().unwrap();
+        assert_eq!(e.query_prefix, "task: search result | query: ");
+        assert_eq!(e.document_prefix, "title: none | text: ");
+        let tag = e.model_tag(768);
+        assert_ne!(tag, 0);
+        assert_eq!(tag, e.model_tag(768), "stable");
+        assert_ne!(tag, e.model_tag(512), "vector size is part of the tag");
+
+        // An explicit empty prefix turns it off. Only the document prefix
+        // changes the tag: stored vectors never see the query prefix.
+        c.embedding.query_prefix = Some(String::new());
+        let off = c.embedding.resolve().unwrap().unwrap();
+        assert_eq!(off.query_prefix, "");
+        assert_eq!(off.model_tag(768), tag);
+        c.embedding.document_prefix = Some(String::new());
+        let doc_off = c.embedding.resolve().unwrap().unwrap();
+        assert_ne!(doc_off.model_tag(768), tag);
+        c.embedding.document_prefix = None;
+
+        let applied = c
+            .apply_env(&env(&[
+                ("BAMBOO_EMBEDDING_QUERY_PREFIX", " ask: "),
+                ("BAMBOO_EMBEDDING_DOCUMENT_PREFIX", "NONE"),
+            ]))
+            .unwrap();
+        assert_eq!(applied.len(), 2);
+        let e = c.embedding.resolve().unwrap().unwrap();
+        assert_eq!(
+            (e.query_prefix.as_str(), e.document_prefix.as_str()),
+            ("ask: ", "")
+        );
+        assert!(format!("{e:?}").contains("ask: "));
         assert!(BambooConfig::unconfigured()
             .apply_env(&env(&[("BAMBOO_VECTOR_DIMS", "big")]))
             .is_err());

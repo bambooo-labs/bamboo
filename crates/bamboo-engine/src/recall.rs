@@ -13,18 +13,21 @@
 //!    seeds, skipping edges whose 17-byte hop header fails the temporal filter.
 //! 4. **Rank**: `0.65·rrf̂ + 0.20·recency + 0.15·confidence` over `:Fact`
 //!    candidates, attaching entity context and `(:Episode)` provenance.
-//! 5. **Pack** greedily into `token_budget` (`⌈bytes/4⌉`).
+//! 5. **Pack** greedily into `token_budget` (`⌈bytes/4⌉`), skipping a fact
+//!    linked `SAME_AS` to one already packed.
 
+use crate::embed::VectorModel;
 use crate::graph::{doc_freq, fts_stats, get_vertex, hops, postings, vertex_visible, Direction};
+use crate::ivf::IvfSearch;
 use crate::kv::{KvRead, ScanBudget};
 use crate::procedures::FROM;
 use bamboo_core::error::{BambooError, Result};
-use bamboo_core::keys::{Key, P_VECTOR};
+use bamboo_core::keys::{ivf_list_prefix, Key, P_VECTOR};
 use bamboo_core::model::{format_micros, Micros, TemporalFilter, Value, VertexRecord};
 use bamboo_core::{ObjectId, ScopeSet};
 use bamboo_index::bm25::{query_terms, Bm25Accumulator, Bm25Params};
 use bamboo_index::fusion::{final_score, rrf, RankWeights, RRF_K};
-use bamboo_index::vector::QuantizedVec;
+use bamboo_index::vector::{encoded_model, QuantizedVec};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Label of recallable memories.
@@ -55,6 +58,12 @@ pub struct RecallOptions {
     /// Maximum facts returned (before budget packing).
     pub limit: usize,
     pub weights: RankWeights,
+    /// Which stored vectors may be compared with the query vector. Set by
+    /// the engine from its embedding model, never by callers.
+    pub vector_model: VectorModel,
+    /// Search the `VI/` index instead of scanning every vector. Set by the
+    /// engine, never by callers.
+    pub ivf: Option<IvfSearch>,
 }
 
 impl Default for RecallOptions {
@@ -69,6 +78,8 @@ impl Default for RecallOptions {
             max_postings_per_term: 5_000,
             limit: 20,
             weights: RankWeights::default(),
+            vector_model: VectorModel::UNCHECKED,
+            ivf: None,
         }
     }
 }
@@ -164,6 +175,8 @@ impl RecallOptions {
                 w_confidence: opt_f64(m, "w_confidence", d.weights.w_confidence)?,
                 half_life_days: opt_f64(m, "half_life_days", d.weights.half_life_days)?,
             },
+            vector_model: d.vector_model,
+            ivf: None,
         })
     }
 
@@ -343,21 +356,108 @@ async fn bm25_candidates(
     Ok((acc.top_k(usize::MAX), scanned))
 }
 
-/// Vector branch: SIMD int8 dot product over every `VEC/` entry.
-async fn vector_candidates(
+/// A query vector, the model that made it, and the index to search.
+pub struct VectorQuery {
+    pub vec: QuantizedVec,
+    pub model: VectorModel,
+    /// `None` scans every vector (the exact reference).
+    pub ivf: Option<IvfSearch>,
+}
+
+impl VectorQuery {
+    /// Normalize and quantize `v`, which must have `dims` components.
+    pub fn new(v: &[f32], dims: usize, model: VectorModel) -> Result<Self> {
+        Ok(VectorQuery {
+            vec: quantize_query(v, dims)?,
+            model,
+            ivf: None,
+        })
+    }
+
+    /// Search `ivf` instead of scanning every vector.
+    pub fn with_index(mut self, ivf: Option<IvfSearch>) -> Self {
+        self.ivf = ivf;
+        self
+    }
+}
+
+/// The `VEC/` entries to score: every one, or with the `VI/` index only
+/// those listed in the clusters nearest the query.
+async fn vector_entries(
     kv: &dyn KvRead,
-    query: &QuantizedVec,
+    query: &VectorQuery,
+    budget: &ScanBudget,
+) -> Result<Vec<(ObjectId, Vec<u8>)>> {
+    let mut out = Vec::new();
+    match &query.ivf {
+        None => {
+            let entries = kv
+                .scan_prefix(P_VECTOR, budget.remaining().saturating_add(1))
+                .await?;
+            budget.charge(entries.len() as u64)?;
+            for (k, v) in entries {
+                if let Key::Vector(id) | Key::VectorPiece { id, .. } = Key::decode(&k)? {
+                    out.push((id, v.to_vec()));
+                }
+            }
+        }
+        Some(ix) => {
+            let version = ix.version.v.version;
+            let probe = ix.version.centroids.probe(&query.vec.to_f32(), ix.nprobe);
+            for cluster in probe {
+                let entries = kv
+                    .scan_prefix(
+                        &ivf_list_prefix(version, cluster)?,
+                        budget.remaining().saturating_add(1),
+                    )
+                    .await?;
+                budget.charge(entries.len() as u64)?;
+                for (k, v) in entries {
+                    if let Key::IvfEntry { id, .. } = Key::decode(&k)? {
+                        out.push((id, v.to_vec()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Vector branch: SIMD int8 dot product over the `VEC/` entries (all of
+/// them, or those in the nearest `VI/` clusters).
+///
+/// Skips vectors from another embedding model (their scores would be
+/// meaningless) and warns once per search, so keyword results and the
+/// vectors already made with the current model keep working after a model
+/// or prefix change, until `bamboo reembed` rebuilds the rest.
+pub(crate) async fn vector_candidates(
+    kv: &dyn KvRead,
+    query: &VectorQuery,
     budget: &ScanBudget,
 ) -> Result<(Vec<(ObjectId, f64)>, usize)> {
-    let entries = kv
-        .scan_prefix(P_VECTOR, budget.remaining().saturating_add(1))
-        .await?;
-    budget.charge(entries.len() as u64)?;
-    let mut scored = Vec::with_capacity(entries.len());
-    for (k, v) in &entries {
-        if let Key::Vector(id) = Key::decode(k)? {
-            scored.push((id, f64::from(query.dot_encoded(v)?)));
+    let entries = vector_entries(kv, query, budget).await?;
+    let dims = query.vec.dims();
+    // A long memory has one vector per piece and scores by its best piece.
+    let mut best: HashMap<ObjectId, f64> = HashMap::with_capacity(entries.len());
+    let mut foreign = 0usize;
+    for (id, v) in &entries {
+        let id = *id;
+        if !query.model.accepts(encoded_model(v, dims)?) {
+            foreign += 1;
+            continue;
         }
+        let score = f64::from(query.vec.dot_encoded(v)?);
+        best.entry(id)
+            .and_modify(|s| *s = s.max(score))
+            .or_insert(score);
+    }
+    let mut scored: Vec<(ObjectId, f64)> = best.into_iter().collect();
+    if foreign > 0 {
+        tracing::warn!(
+            "skipped {foreign} stored vector(s) made by a different embedding model or \
+             prefix setting than the one configured now; run `bamboo reembed` to rebuild \
+             them with the current model"
+        );
     }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     Ok((scored, entries.len()))
@@ -394,15 +494,13 @@ pub async fn keyword(
 pub async fn vector(
     kv: &dyn KvRead,
     scope: &ScopeSet,
-    query: &[f32],
-    dims: usize,
+    query: &VectorQuery,
     k: usize,
     temporal: TemporalFilter,
     budget: &ScanBudget,
 ) -> Result<Vec<(VertexRecord, f64)>> {
     let now = bamboo_core::model::now_micros();
-    let q = quantize_query(query, dims)?;
-    let (cands, _) = vector_candidates(kv, &q, budget).await?;
+    let (cands, _) = vector_candidates(kv, query, budget).await?;
     let mut vis = Visible::new(kv, scope, temporal, now);
     let top = vis.top_visible(cands, k).await?;
     collect_records(&mut vis, top).await
@@ -435,7 +533,7 @@ pub async fn recall(
     let temporal = opts.temporal();
     let reference = opts.as_of.unwrap_or(now);
     let qv = match query_vec {
-        Some(v) => Some(quantize_query(v, dims)?),
+        Some(v) => Some(VectorQuery::new(v, dims, opts.vector_model)?.with_index(opts.ivf.clone())),
         None => None,
     };
 
@@ -520,12 +618,25 @@ pub async fn recall(
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
     let candidates = ranked.len();
 
-    // 5. Context + provenance, then greedy token packing.
+    // 5. Context + provenance, then greedy token packing. A memory linked
+    //    `SAME_AS` to one already returned says the same thing: skip it.
     let mut hits = Vec::new();
     let mut used = 0usize;
+    let mut returned: HashSet<ObjectId> = HashSet::new();
+    let same_as = [crate::consolidate::SAME_AS.to_string()];
     for (v, f, s) in ranked {
         if hits.len() >= opts.limit {
             break;
+        }
+        let twin = hops(kv, &v.id, Direction::Both, &same_as, MAX_HOPS_PER_VERTEX)
+            .await?
+            .iter()
+            .any(|h| {
+                temporal.admits(h.header.valid_from, h.header.valid_to, now)
+                    && returned.contains(&h.neighbor)
+            });
+        if twin {
+            continue;
         }
         let (entities, sources) = context(kv, &mut vis, &v, temporal, now).await?;
         let bytes =
@@ -535,6 +646,7 @@ pub async fn recall(
             continue;
         }
         used += tokens;
+        returned.insert(v.id);
         hits.push(RecallHit {
             bm25_rank: bm_rank.get(&v.id).copied(),
             vec_rank: vec_rank.get(&v.id).copied(),

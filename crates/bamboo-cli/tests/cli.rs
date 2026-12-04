@@ -205,7 +205,7 @@ fn serve_starts_and_recalls_in_under_two_seconds() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("QuantizedVec { scale:"), "{text}");
-    assert!(text.contains("dims: 4, bytes: 8"), "{text}");
+    assert!(text.contains("bytes: 8"), "{text}");
 }
 
 #[test]
@@ -557,6 +557,51 @@ fn text_only_memory_with_server_side_embeddings() {
         "{r}"
     );
     assert_eq!(r["facts"][0]["via"], serde_json::json!(["vector"]));
+
+    // Rebuilding vectors needs the writer lease: refused while serving.
+    let out = with_env(clean_cmd(&["reembed"])).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("in use by a running Bamboo"), "{err}");
+
+    // Change the document prefix: the old vectors no longer match the model
+    // (the query prefix alone would not: stored vectors never see it).
+    #[cfg(unix)]
+    {
+        let stopped = Command::new("kill")
+            .args(["-TERM", &serve.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(stopped.success());
+        let mut serve = serve;
+        serve.child.wait().unwrap();
+        let prefixed = |args: &[&str]| {
+            let mut c = with_env(clean_cmd(args));
+            c.env("BAMBOO_EMBEDDING_DOCUMENT_PREFIX", "doc:");
+            c
+        };
+        let out = prefixed(&["reembed"]).output().unwrap();
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && report.contains("2 rebuilt, 0 added, 0 already current"),
+            "{report}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let serve = start_ready(prefixed(&[
+            "serve",
+            "--http",
+            "127.0.0.1:0",
+            "--grpc",
+            "127.0.0.1:0",
+        ]));
+        let (s, r) = post(
+            &serve.http,
+            "/v1/recall",
+            &serde_json::json!({"query": "checkout trouble", "k": 1}),
+        );
+        assert_eq!(s, 200, "{r}");
+        assert_eq!(r["facts"][0]["via"], serde_json::json!(["vector"]), "{r}");
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@
 use bamboo_core::keys::{render_key, Key};
 use bamboo_core::model::{
     decode_doc_freq, decode_record, decode_seq, EdgeHopHeader, EdgeRecord, FtPosting, FtsStats,
-    PartitionMeta, SchemaEntry, TxOutcomeRecord, VertexRecord,
+    IvfMeta, PartitionMeta, SchemaEntry, SuggestionRecord, TxOutcomeRecord, VertexRecord,
 };
 
 fn json<T: serde::Serialize>(v: &T) -> String {
@@ -24,12 +24,13 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::Posting { .. }) => FtPosting::decode(value).map(|p| format!("{p:?}")),
         Ok(Key::DocFreq { .. }) => decode_doc_freq(value).map(|d| format!("doc_freq = {d}")),
         Ok(Key::FtsStats) => FtsStats::decode(value).map(|s| format!("{s:?}")),
-        Ok(Key::Vector(_)) => {
+        // The dimension count is not in the value (an optional model tag
+        // follows the components), so only the size is shown.
+        Ok(Key::Vector(_) | Key::VectorPiece { .. }) => {
             if value.len() >= 4 {
                 let scale = f32::from_le_bytes([value[0], value[1], value[2], value[3]]);
                 Ok(format!(
-                    "QuantizedVec {{ scale: {scale}, dims: {}, bytes: {} }}",
-                    value.len() - 4,
+                    "QuantizedVec {{ scale: {scale}, bytes: {} }}",
                     value.len()
                 ))
             } else {
@@ -40,6 +41,18 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::Schema { .. }) => decode_record::<SchemaEntry>(value).map(|r| json(&r)),
         Ok(Key::CatalogMeta) => decode_record::<PartitionMeta>(value).map(|r| json(&r)),
         Ok(Key::CatalogSeq) => decode_seq(value).map(|s| format!("seq = {s}")),
+        Ok(Key::Suggestion(_)) => decode_record::<SuggestionRecord>(value).map(|r| json(&r)),
+        Ok(Key::IvfMeta) => decode_record::<IvfMeta>(value).map(|r| json(&r)),
+        Ok(Key::IvfCentroid { .. }) => Ok(format!("centre ({} dims)", value.len() / 4)),
+        Ok(Key::IvfEntry { .. }) => Ok(format!("listed vector ({} bytes)", value.len())),
+        Ok(Key::IvfOwner { .. }) => <[u8; 4]>::try_from(value)
+            .map(|c| format!("cluster = {}", u32::from_le_bytes(c)))
+            .map_err(|_| {
+                bamboo_core::error::BambooError::Storage(format!(
+                    "cluster is {} bytes, not 4",
+                    value.len()
+                ))
+            }),
         Err(e) => Ok(format!("<undecodable key: {e}> {} bytes", value.len())),
     };
     match v {
@@ -140,7 +153,12 @@ mod tests {
             (
                 key(Key::Vector(id)),
                 [0.5f32.to_le_bytes().to_vec(), vec![1, 2, 3]].concat(),
-                "scale: 0.5, dims: 3, bytes: 7",
+                "scale: 0.5, bytes: 7",
+            ),
+            (
+                key(Key::VectorPiece { id, piece: 2 }),
+                [0.25f32.to_le_bytes().to_vec(), vec![1, 2]].concat(),
+                "/002 -> QuantizedVec { scale: 0.25, bytes: 6 }",
             ),
             (key(Key::Vector(id)), vec![1, 2], "<2 bytes>"),
             (
@@ -156,6 +174,61 @@ mod tests {
             (
                 key(Key::Tx(IdempotencyKey::new("ops-482").unwrap())),
                 vec![0xff],
+                "<undecodable value",
+            ),
+            (
+                key(Key::Suggestion(id)),
+                encode_record(&bamboo_core::model::SuggestionRecord {
+                    id,
+                    owner: "alice".into(),
+                    text: "deploys go out on Tuesdays".into(),
+                    about: vec![],
+                    source: None,
+                    created_at: 0,
+                    expires_at: 1,
+                })
+                .unwrap(),
+                "\"text\":\"deploys go out on Tuesdays\"",
+            ),
+            (
+                key(Key::IvfMeta),
+                encode_record(&IvfMeta::default()).unwrap(),
+                "\"active\":null",
+            ),
+            (
+                key(Key::IvfCentroid {
+                    version: 1,
+                    cluster: 2,
+                }),
+                vec![0; 16],
+                "centre (4 dims)",
+            ),
+            (
+                key(Key::IvfEntry {
+                    version: 1,
+                    cluster: 2,
+                    id,
+                    piece: 0,
+                }),
+                vec![0; 12],
+                "listed vector (12 bytes)",
+            ),
+            (
+                key(Key::IvfOwner {
+                    version: 1,
+                    id,
+                    piece: 0,
+                }),
+                7u32.to_le_bytes().to_vec(),
+                "cluster = 7",
+            ),
+            (
+                key(Key::IvfOwner {
+                    version: 1,
+                    id,
+                    piece: 0,
+                }),
+                vec![1],
                 "<undecodable value",
             ),
         ];

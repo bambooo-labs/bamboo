@@ -31,6 +31,7 @@ pub mod oauth;
 pub mod remember;
 pub mod router;
 pub mod service;
+pub mod suggest;
 pub mod tls;
 
 /// Generated protobuf/gRPC types for `bamboo.v1`.
