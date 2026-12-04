@@ -182,55 +182,48 @@ pub struct FulltextRebuild {
 
 /// When `FTS/version` is older than [`TOKEN_VERSION`], bring `FT/`, `FT$/`
 /// and `FTS/stats` to exactly what statement writes produce with the
-/// current analysis, in batches of `chunk` vertices or keys, so memory stays
-/// bounded by one chunk plus the vocabulary:
+/// current analysis, in durable batches of at most `chunk` operations, so
+/// memory stays bounded by one page of `chunk` vertices, one batch and the
+/// vocabulary:
 ///
-/// 1. each vertex's old-analysis postings that the new analysis no longer
-///    produces are deleted and its new postings written;
-/// 2. `FT$/` is rewritten and terms nothing produces any more are dropped,
-///    as are `FT/` entries for them (left over from an inconsistent index);
-/// 3. `FTS/stats` and `FTS/version` are written last.
+/// 1. every vertex's postings under the new analysis are written; nothing is
+///    deleted yet, so readers still on the old version find every term they
+///    found before;
+/// 2. `FT$/` is written for every term the new analysis produces;
+/// 3. `FTS/stats`, `FTS/version` and the `FTS/cleanup` marker are written in
+///    one batch: readers switch to the new analysis, whose entries are all
+///    in place;
+/// 4. [`fulltext_cleanup`] removes the old analysis's entries.
 ///
-/// Until step 3, readers still see the old version and analyze queries the old
-/// way, against a partly converted index. A crash part-way leaves the
-/// version old, so the next writer runs the whole rebuild again (every step
-/// is idempotent). `None` when the index is already current.
+/// A crash before step 3 leaves the old version, and the next writer runs the
+/// whole rebuild again (steps 1 and 2 only overwrite). A crash in step 4
+/// leaves the marker, and the next writer finishes the cleanup. Also
+/// finishes an interrupted cleanup when the index is already current. `None`
+/// when there was nothing to do.
 pub async fn fulltext_rebuild(db: &slatedb::Db, chunk: usize) -> Result<Option<FulltextRebuild>> {
     let kv: &dyn KvRead = db;
     let from_version = fts_version(kv).await?;
-    if from_version >= TOKEN_VERSION {
-        return Ok(None);
-    }
     let chunk = chunk.max(1);
     let mut report = FulltextRebuild {
         from_version,
         ..FulltextRebuild::default()
     };
+    if from_version >= TOKEN_VERSION {
+        return Ok(fulltext_cleanup(db, chunk, &mut report)
+            .await?
+            .then_some(report));
+    }
     let mut doc_freq: BTreeMap<String, u32> = BTreeMap::new();
     let mut stats = FtsStats::default();
 
-    // 1. Postings, one chunk of vertices per batch.
+    // 1. New postings, one page of vertices at a time.
+    let mut batch = RebuildBatch::default();
     let mut after: Option<Bytes> = None;
     loop {
         let page = kv.scan_range(P_VERTEX, after.as_deref(), chunk).await?;
-        let mut batch = RebuildBatch::default();
         for (_, v) in &page {
             let rec: VertexRecord = decode_record(v)?;
-            let Some(text) = rec.text() else {
-                continue;
-            };
-            let new = DocTerms::analyze(text);
-            if let Some(old) = DocTerms::analyze_version(text, from_version) {
-                for term in old.terms.keys() {
-                    if !new.as_ref().is_some_and(|n| n.terms.contains_key(term)) {
-                        batch.delete(enc(Key::Posting {
-                            term: term.clone(),
-                            id: rec.id,
-                        })?);
-                    }
-                }
-            }
-            let Some(doc) = new else {
+            let Some(doc) = rec.text().and_then(DocTerms::analyze) else {
                 continue;
             };
             stats.doc_count += 1;
@@ -247,51 +240,114 @@ pub async fn fulltext_rebuild(db: &slatedb::Db, chunk: usize) -> Result<Option<F
                     })?,
                     p.encode().to_vec(),
                 );
+                batch.flush_if_full(db, chunk, &mut report).await?;
                 *doc_freq.entry(term.clone()).or_insert(0) += 1;
             }
         }
-        batch.write(db, &mut report).await?;
         match page.last() {
             Some((k, _)) if page.len() == chunk => after = Some(k.clone()),
             _ => break,
         }
     }
 
-    // 2. Document frequencies, and postings of terms that are gone.
-    sweep(
-        db,
-        P_DOC_FREQ,
-        chunk,
-        &mut report,
-        |k| matches!(Key::decode(k), Ok(Key::DocFreq { term }) if !doc_freq.contains_key(&term)),
-    )
-    .await?;
-    let mut batch = RebuildBatch::default();
+    // 2. Document frequencies of the new terms.
     for (term, n) in &doc_freq {
         batch.put(
             enc(Key::DocFreq { term: term.clone() })?,
             encode_doc_freq(*n).to_vec(),
         );
-        if batch.len >= chunk {
-            std::mem::take(&mut batch).write(db, &mut report).await?;
-        }
+        batch.flush_if_full(db, chunk, &mut report).await?;
     }
     batch.write(db, &mut report).await?;
-    sweep(db, P_POSTING, chunk, &mut report, |k| {
-        matches!(Key::decode(k), Ok(Key::Posting { term, .. }) if !doc_freq.contains_key(&term))
-    })
-    .await?;
+    drop(doc_freq);
 
-    // 3. Statistics and version last.
+    // 3. Switch readers over, and mark the old entries for removal.
     let mut batch = RebuildBatch::default();
     batch.put(enc(Key::FtsStats)?, stats.encode().to_vec());
     batch.put(
         enc(Key::FtsVersion)?,
         encode_token_version(TOKEN_VERSION).to_vec(),
     );
+    batch.put(
+        enc(Key::FtsCleanup)?,
+        encode_token_version(from_version).to_vec(),
+    );
     batch.write(db, &mut report).await?;
+
+    // 4. Old entries.
+    fulltext_cleanup(db, chunk, &mut report).await?;
     report.documents = stats.doc_count;
     Ok(Some(report))
+}
+
+/// Step 4 of [`fulltext_rebuild`]: while `FTS/cleanup` names an older
+/// analysis, delete each vertex's postings that only that analysis produced,
+/// then document frequencies and postings of terms the current analysis
+/// never produces, and finally the marker. Every step is idempotent. `false`
+/// when there is no marker.
+async fn fulltext_cleanup(
+    db: &slatedb::Db,
+    chunk: usize,
+    report: &mut FulltextRebuild,
+) -> Result<bool> {
+    let kv: &dyn KvRead = db;
+    let Some(marker) = kv.get(&enc(Key::FtsCleanup)?).await? else {
+        return Ok(false);
+    };
+    let old_version = decode_token_version(&marker)?;
+    report.from_version = old_version;
+    let mut vocabulary: BTreeSet<String> = BTreeSet::new();
+    let mut batch = RebuildBatch::default();
+    let mut after: Option<Bytes> = None;
+    loop {
+        let page = kv.scan_range(P_VERTEX, after.as_deref(), chunk).await?;
+        for (_, v) in &page {
+            let rec: VertexRecord = decode_record(v)?;
+            let Some(text) = rec.text() else {
+                continue;
+            };
+            let new = DocTerms::analyze(text);
+            if let Some(old) = DocTerms::analyze_version(text, old_version) {
+                for term in old.terms.keys() {
+                    if !new.as_ref().is_some_and(|n| n.terms.contains_key(term)) {
+                        batch.delete(enc(Key::Posting {
+                            term: term.clone(),
+                            id: rec.id,
+                        })?);
+                        batch.flush_if_full(db, chunk, report).await?;
+                    }
+                }
+            }
+            if let Some(new) = new {
+                vocabulary.extend(new.terms.into_keys());
+            }
+        }
+        match page.last() {
+            Some((k, _)) if page.len() == chunk => after = Some(k.clone()),
+            _ => break,
+        }
+    }
+    batch.write(db, report).await?;
+    sweep(
+        db,
+        P_DOC_FREQ,
+        chunk,
+        report,
+        |k| matches!(Key::decode(k), Ok(Key::DocFreq { term }) if !vocabulary.contains(&term)),
+    )
+    .await?;
+    sweep(
+        db,
+        P_POSTING,
+        chunk,
+        report,
+        |k| matches!(Key::decode(k), Ok(Key::Posting { term, .. }) if !vocabulary.contains(&term)),
+    )
+    .await?;
+    let mut batch = RebuildBatch::default();
+    batch.delete(enc(Key::FtsCleanup)?);
+    batch.write(db, report).await?;
+    Ok(true)
 }
 
 /// A write batch that counts its operations.
@@ -310,6 +366,19 @@ impl RebuildBatch {
     fn delete(&mut self, k: Vec<u8>) {
         self.batch.delete(k);
         self.len += 1;
+    }
+
+    /// Write the batch once it holds `chunk` operations, and start a new one.
+    async fn flush_if_full(
+        &mut self,
+        db: &slatedb::Db,
+        chunk: usize,
+        report: &mut FulltextRebuild,
+    ) -> Result<()> {
+        if self.len >= chunk {
+            std::mem::take(self).write(db, report).await?;
+        }
+        Ok(())
     }
 
     /// Write and wait until durable (nothing to do when empty).

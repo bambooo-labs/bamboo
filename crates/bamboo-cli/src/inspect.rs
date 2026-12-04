@@ -26,6 +26,9 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::DocFreq { .. }) => decode_doc_freq(value).map(|d| format!("doc_freq = {d}")),
         Ok(Key::FtsStats) => FtsStats::decode(value).map(|s| format!("{s:?}")),
         Ok(Key::FtsVersion) => decode_token_version(value).map(|v| format!("token_version = {v}")),
+        Ok(Key::FtsCleanup) => {
+            decode_token_version(value).map(|v| format!("cleanup_from_version = {v}"))
+        }
         // The dimension count is not in the value (an optional model tag
         // follows the components), so only the size is shown.
         Ok(Key::Vector(_) | Key::VectorPiece { .. }) => {
@@ -160,6 +163,11 @@ mod tests {
                 "token_version = 2",
             ),
             (
+                key(Key::FtsCleanup),
+                encode_token_version(1).to_vec(),
+                "cleanup_from_version = 1",
+            ),
+            (
                 key(Key::Vector(id)),
                 [0.5f32.to_le_bytes().to_vec(), vec![1, 2, 3]].concat(),
                 "scale: 0.5, bytes: 7",
@@ -266,6 +274,7 @@ mod tests {
             key(Key::DocFreq { term: "x".into() }),
             key(Key::FtsStats),
             key(Key::FtsVersion),
+            key(Key::FtsCleanup),
             key(Key::Vertex(id)),
         ] {
             let out = describe(&k, &[1, 2]);

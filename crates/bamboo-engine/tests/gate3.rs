@@ -6,8 +6,8 @@ use bamboo_core::config::EngineConfig;
 use bamboo_core::keys::{Key, P_DOC_FREQ, P_FTS, P_LABEL, P_POSTING};
 use bamboo_core::model::{
     decode_doc_freq, decode_record, decode_token_version, encode_doc_freq, encode_record,
-    parse_rfc3339, EdgeHopHeader, FtPosting, FtsStats, PartitionMeta, TemporalFilter, Value,
-    VertexRecord, Visibility, FORMAT_VERSION,
+    encode_token_version, parse_rfc3339, EdgeHopHeader, FtPosting, FtsStats, PartitionMeta,
+    TemporalFilter, Value, VertexRecord, Visibility, FORMAT_VERSION,
 };
 use bamboo_core::{BambooError, IdempotencyKey, ObjectId, ScopeSet};
 use bamboo_engine::graph::{
@@ -955,6 +955,45 @@ async fn old_keyword_index_is_rebuilt_on_open() {
     assert_eq!((r.from_version, r.documents), (1, 2));
     assert!(r.batches > 10, "{r:?}");
     assert_eq!(keyword_index(db.as_ref()).await, expected);
+
+    // A rebuild interrupted after the switch to the new version, while the
+    // old entries were being removed: the index already answers with the
+    // new analysis, and the next rebuild call finishes the cleanup.
+    downgrade_keyword_index(&db, &ids).await;
+    // Everything the new analysis writes is in place (steps 1 to 3) ...
+    for k in [
+        Key::FtsVersion,
+        Key::FtsStats,
+        Key::Posting {
+            term: "fail".into(),
+            id: ids[0],
+        },
+    ] {
+        let k = k.encode().unwrap();
+        db.put(k.clone(), expected.get(k.as_slice()).unwrap().clone())
+            .await
+            .unwrap();
+    }
+    // ... and the version-1 entries are still there, so a reader that saw
+    // the old version before the switch still finds the unstemmed word.
+    let version_now = db.get(&version_key).await.unwrap().unwrap();
+    db.put(version_key.clone(), encode_token_version(1))
+        .await
+        .unwrap();
+    assert_eq!(kw("Deployments", db.clone()).await, vec![ids[0]]);
+    db.put(version_key.clone(), version_now).await.unwrap();
+    let cleanup_key = Key::FtsCleanup.encode().unwrap();
+    db.put(cleanup_key.clone(), encode_token_version(1))
+        .await
+        .unwrap();
+    let mut both = kw("Deployments", db.clone()).await;
+    both.sort();
+    assert_eq!(both, want, "readers use the new entries during cleanup");
+    let r = fulltext_rebuild(db.as_ref(), 1).await.unwrap().unwrap();
+    assert_eq!(r.from_version, 1);
+    assert!(db.get(&cleanup_key).await.unwrap().is_none());
+    assert_eq!(keyword_index(db.as_ref()).await, expected);
+    assert!(fulltext_rebuild(db.as_ref(), 1).await.unwrap().is_none());
     drop(db);
     // A partition written by a newer format is refused, as an older binary
     // refuses this one now.
