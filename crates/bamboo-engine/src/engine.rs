@@ -350,6 +350,7 @@ impl Engine {
                         ))
                     }
                 };
+                txn.audit = crate::audit::AuditContext::system("consolidate");
                 changes = crate::consolidate::still_valid(&txn.tx, &scope, changes).await?;
                 crate::consolidate::apply(&mut txn.tx, &scope, &changes).await?;
                 w.commit(txn, "{}".into()).await?;
@@ -430,6 +431,7 @@ impl Engine {
                 Begin::Duplicate(o) => return Ok(replay(&partition, o)),
                 Begin::Fresh(t) => t,
             };
+            txn.audit = crate::audit::AuditContext::statement(scope, &req.query);
             // `begin` loaded the index; writes keep it current even while
             // searches are told not to use it.
             env.ivf.clone_from(&txn.tx.ivf);
@@ -590,6 +592,7 @@ impl Engine {
                     Begin::Duplicate(o) => return Ok(replay(partition, o)),
                     Begin::Fresh(t) => t,
                 };
+                txn.audit = crate::audit::AuditContext::admin(scope, &req.query);
                 let now = txn.tx.now;
                 let (name, changed) = match cmd {
                     AdminCommand::CreateIndex {

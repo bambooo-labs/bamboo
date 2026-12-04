@@ -153,7 +153,10 @@ pub async fn reembed(
 
 async fn fresh(writer: &PartitionWriter) -> Result<Box<crate::writer::WriteTxn>> {
     match writer.begin(None).await? {
-        Begin::Fresh(t) => Ok(t),
+        Begin::Fresh(mut t) => {
+            t.audit = crate::audit::AuditContext::system("reembed");
+            Ok(t)
+        }
         Begin::Duplicate(_) => Err(BambooError::Internal(
             "a write without an idempotency key was reported as a duplicate".into(),
         )),

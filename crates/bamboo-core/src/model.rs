@@ -482,6 +482,49 @@ pub struct SuggestionRecord {
     pub expires_at: Micros,
 }
 
+/// What one committed write changed (`AU/t/{!seq}{uuid}`, listed for its
+/// principal under `AU/a/{len}{actor}{!seq}{uuid}`). Written by the partition
+/// writer in the same atomic batch as the change, so a write that fails
+/// leaves no entry and a write retried with the same idempotency key within
+/// the idempotency window (`tx_ttl_secs`) leaves one.
+/// Never edited or deleted by any API.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AuditRecord {
+    pub id: crate::ObjectId,
+    /// Commit sequence number of the batch.
+    pub seq: u64,
+    pub at: Micros,
+    /// Principal that made the change, or `system` for maintenance.
+    pub actor: String,
+    /// `statement`, `admin`, `consolidate`, `vector-index`, `reembed`,
+    /// `housekeeping`, or `internal` for any other write the server makes on
+    /// its own.
+    pub action: String,
+    /// Written by the server itself rather than for a principal. Only
+    /// administrators read these, whatever a principal is called.
+    pub maintenance: bool,
+    /// SHA-256 (hex) of the Cypher text, when the write came from one. The
+    /// text is not stored, but the hash is unsalted and parameters are not
+    /// hashed, so a guessed statement with inline literals can be confirmed
+    /// against it.
+    pub statement_sha256: Option<String>,
+    pub idempotency_key: Option<String>,
+    /// Vertices, relationships and suggestions created, updated and deleted
+    /// (at most [`AUDIT_MAX_IDS`] in all; the rest are counted in `ids_omitted`).
+    pub created: Vec<crate::ObjectId>,
+    pub updated: Vec<crate::ObjectId>,
+    pub deleted: Vec<crate::ObjectId>,
+    pub ids_omitted: u64,
+    pub nodes_created: u64,
+    pub nodes_deleted: u64,
+    pub relationships_created: u64,
+    pub relationships_deleted: u64,
+    pub properties_set: u64,
+}
+
+/// Most object ids listed in one [`AuditRecord`].
+pub const AUDIT_MAX_IDS: usize = 10_000;
+
 /// One trained version of the IVF vector index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IvfVersion {
