@@ -1267,7 +1267,9 @@ impl<'a> Executor<'a> {
                 RtValue::Null => Ok(()),
                 RtValue::Node(n) => {
                     if self.load_modifiable_vertex(&n.id, guard).await?.is_some() {
-                        self.tx()?.delete_vertex(&n.id, detach).await?;
+                        self.tx()?
+                            .delete_vertex_for(&n.id, detach, Some(&guard.scope))
+                            .await?;
                     }
                     Ok(())
                 }

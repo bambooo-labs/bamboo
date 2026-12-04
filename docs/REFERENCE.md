@@ -249,14 +249,15 @@ The rules prefer flags to merges: "Dan owns the search service" / "Dan owns the 
 Every committed write leaves one entry under `AU/`: who made it, when, what kind of write it was, and which objects it created, updated or deleted. The partition writer adds the entry to the same atomic batch as the change, and knows which objects are new from the statement itself, so it adds no reads to the commit. So:
 
 * a write that fails, or is never committed, leaves no entry;
-* a write retried with the same idempotency key is answered from `TX/` and leaves exactly one entry;
+* a write retried with the same idempotency key within the idempotency window (`tx_ttl_secs`) is answered from `TX/` and leaves exactly one entry; a retry after the window runs the write again and leaves a second;
 * entries cannot be edited or deleted: no statement, procedure or maintenance job writes under `AU/`, only the commit itself;
-* objects a statement removes as housekeeping rather than for the caller (suggestions that expired, dropped by the next `memory.suggest`) go into a second entry in the same batch, by `system` with action `housekeeping`, so the caller's entry names only what they changed.
+* objects a statement removes as housekeeping rather than for the caller go into a second entry in the same batch, by `system` with action `housekeeping`, so the caller's entry names only what they changed and can see: suggestions that expired (dropped by the next `memory.suggest`), and relationships a `DETACH DELETE` removes whose other end the caller cannot read;
+* re-embedding changes only a memory's vectors; its entry lists that memory under `updated`.
 
 | Field | Meaning |
 |---|---|
 | `actor` | The principal that ran the statement, or `system` for the server's own maintenance |
-| `action` | `statement` (Cypher, including memory procedures), `admin` (index commands), or for maintenance `consolidate`, `vector-index`, `reembed` or `housekeeping` |
+| `action` | `statement` (Cypher, including memory procedures), `admin` (index commands), or for maintenance `consolidate`, `vector-index`, `reembed`, `housekeeping`, or `internal` for any other write the server makes on its own |
 | `maintenance` | `true` for the server's own maintenance. Only administrators read these, even if a principal is called `system` |
 | `statement_sha256` | SHA-256 of the Cypher text. The text is not stored, but the hash is unsalted and parameters are not hashed, so anyone who can read the entry can confirm a guessed statement with inline literals; pass memory content as parameters. The idempotency key is stored as sent |
 | `created`, `updated`, `deleted` | Ids of the vertices, relationships and suggestions the write touched (up to 10,000; the rest are counted in `ids_omitted`) |

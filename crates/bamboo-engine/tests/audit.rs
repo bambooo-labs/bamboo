@@ -311,6 +311,82 @@ async fn maintenance_writes_are_audited() {
         .collect();
     assert!(!re.is_empty());
     assert!(re.iter().all(|r| r.actor == "system"));
+    // Re-embedding writes only vectors; its entries name the memories.
+    let touched: usize = re.iter().map(|r| r.updated.len()).sum();
+    assert_eq!(touched, rep.reembedded + rep.added, "{re:?}");
+    assert!(re
+        .iter()
+        .all(|r| r.created.is_empty() && r.deleted.is_empty()));
+}
+
+/// `DETACH DELETE` removes relationships other principals drew to the
+/// vertex; those the caller cannot see go into the `system` entry.
+#[tokio::test]
+async fn detached_relationships_the_caller_cannot_see_are_housekeeping() {
+    let e = engine().await;
+    let member = |who: &str| ScopeSet {
+        company: true,
+        ..ScopeSet::new(who)
+    };
+    let shared = run_as(
+        &e,
+        &member("alex"),
+        "CREATE (a:Fact {text: 'shared', visibility: 'company'}) RETURN id(a) AS id",
+        &[],
+        None,
+    )
+    .await
+    .unwrap()
+    .rows[0][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let link = "MATCH (a) WHERE id(a) = $a CREATE (b:Fact {text: $t})-[r:ABOUT]->(a) \
+                RETURN id(r) AS id";
+    let edge_of = |who: &'static str, text: &'static str| {
+        let (e, shared, who) = (&e, shared.clone(), member(who));
+        async move {
+            run_as(e, &who, link, &[("a", s(&shared)), ("t", s(text))], None)
+                .await
+                .unwrap()
+                .rows[0][0]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let alex_edge = edge_of("alex", "alex's note").await;
+    let bo_edge = edge_of("bo", "bo's private note").await;
+
+    run_as(
+        &e,
+        &member("alex"),
+        "MATCH (a) WHERE id(a) = $a DETACH DELETE a",
+        &[("a", s(&shared))],
+        None,
+    )
+    .await
+    .unwrap();
+    let all = entries(&e).await;
+    let (mine, swept) = (&all[all.len() - 2], &all[all.len() - 1]);
+    assert_eq!(
+        (mine.actor.as_str(), mine.action.as_str()),
+        ("alex", "statement")
+    );
+    let mut want = vec![shared.clone(), alex_edge];
+    want.sort();
+    let mut got = ids(&mine.deleted);
+    got.sort();
+    assert_eq!(got, want, "only what alex can see");
+    assert_eq!(
+        (
+            swept.actor.as_str(),
+            swept.action.as_str(),
+            swept.maintenance
+        ),
+        ("system", "housekeeping", true)
+    );
+    assert_eq!(ids(&swept.deleted), vec![bo_edge]);
 }
 
 /// A statement that fails leaves neither its change nor an entry; one
@@ -439,7 +515,7 @@ async fn expired_suggestion(e: &Engine, owner: &str) -> ObjectId {
     let Begin::Fresh(mut txn) = w.begin(None).await.unwrap() else {
         panic!("fresh write expected")
     };
-    txn.tx.put(
+    txn.tx.put_new(
         Key::Suggestion(old.id).encode().unwrap(),
         encode_record(&old).unwrap(),
     );

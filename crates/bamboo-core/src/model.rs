@@ -482,9 +482,11 @@ pub struct SuggestionRecord {
     pub expires_at: Micros,
 }
 
-/// What one committed write changed (`AU/{uuid}`). Written by the partition
+/// What one committed write changed (`AU/t/{!seq}{uuid}`, listed for its
+/// principal under `AU/a/{len}{actor}{!seq}{uuid}`). Written by the partition
 /// writer in the same atomic batch as the change, so a write that fails
-/// leaves no entry and a retried write (same idempotency key) leaves one.
+/// leaves no entry and a write retried with the same idempotency key within
+/// the idempotency window (`tx_ttl_secs`) leaves one.
 /// Never edited or deleted by any API.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuditRecord {
@@ -494,8 +496,9 @@ pub struct AuditRecord {
     pub at: Micros,
     /// Principal that made the change, or `system` for maintenance.
     pub actor: String,
-    /// `statement`, `admin`, `consolidate`, `vector-index`, `reembed` or
-    /// `housekeeping`.
+    /// `statement`, `admin`, `consolidate`, `vector-index`, `reembed`,
+    /// `housekeeping`, or `internal` for any other write the server makes on
+    /// its own.
     pub action: String,
     /// Written by the server itself rather than for a principal. Only
     /// administrators read these, whatever a principal is called.

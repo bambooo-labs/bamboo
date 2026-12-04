@@ -1059,6 +1059,19 @@ impl GraphTx {
     /// Delete a vertex and all of its index entries. Without `detach`, fails
     /// if the vertex still has relationships.
     pub async fn delete_vertex(&mut self, id: &ObjectId, detach: bool) -> Result<bool> {
+        self.delete_vertex_for(id, detach, None).await
+    }
+
+    /// [`Self::delete_vertex`] on behalf of `scope`: relationships a detach
+    /// removes whose other end `scope` cannot read are recorded as
+    /// housekeeping, so the caller's audit entry names only objects the
+    /// caller can see.
+    pub async fn delete_vertex_for(
+        &mut self,
+        id: &ObjectId,
+        detach: bool,
+        scope: Option<&ScopeSet>,
+    ) -> Result<bool> {
         let Some(v) = get_vertex(self, id).await? else {
             return Ok(false);
         };
@@ -1074,7 +1087,18 @@ impl GraphTx {
             edges.insert(h.edge);
         }
         for e in edges {
-            self.delete_edge(&e).await?;
+            let hidden = match (scope, get_edge(self, &e).await?) {
+                (Some(scope), Some(rec)) if !scope.admin => {
+                    let other = if rec.src == *id { rec.dst } else { rec.src };
+                    !get_vertex(self, &other)
+                        .await?
+                        .is_some_and(|o| scope.can_read(&o.visibility, &o.owner))
+                }
+                _ => false,
+            };
+            if self.delete_edge(&e).await? && hidden {
+                self.objects.housekeeping.insert(enc(Key::Edge(e))?);
+            }
         }
         for k in label_keys(&v)? {
             self.delete(k);

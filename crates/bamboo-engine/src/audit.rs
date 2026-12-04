@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! Audit trail (`AU/{uuid}`).
+//! Audit trail (`AU/t/{!seq}{uuid}`, indexed by principal under `AU/a/`).
 //!
 //! The partition writer adds one [`AuditRecord`] to every batch it commits,
 //! in the same atomic `WriteBatch` as the change itself
 //! ([`crate::writer::PartitionWriter::commit`]). So:
 //!
 //! * a write that fails (or is never committed) leaves no entry,
-//! * a write retried with the same idempotency key is answered from `TX/`
-//!   without a new batch, so it leaves exactly one entry,
+//! * a write retried with the same idempotency key within the idempotency
+//!   window (`tx_ttl_secs`) is answered from `TX/` without a new batch, so
+//!   it leaves exactly one entry (a retry after the window runs again),
 //! * there is no way to edit or delete an entry: no statement, procedure or
 //!   maintenance job writes under `AU/` except the commit itself.
 //!
@@ -31,7 +32,7 @@ use bamboo_core::keys::{audit_actor_prefix, Key, P_AUDIT_TIME};
 use bamboo_core::model::{decode_record, encode_record, AuditRecord, Micros, AUDIT_MAX_IDS};
 use bamboo_core::{ObjectId, ScopeSet};
 use bytes::Bytes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Actor recorded for writes the server makes on its own (consolidation
 /// runs, vector-index builds, re-embedding).
@@ -141,11 +142,20 @@ pub fn entries(
     counts: AuditCounts,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let (mut mine, mut swept) = (Touched::default(), Touched::default());
+    // Vertices whose vectors alone changed (re-embedding): listed as updated
+    // unless the batch also writes the vertex itself.
+    let mut listed: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut vectors_only: BTreeSet<ObjectId> = BTreeSet::new();
     for (k, v) in pending {
         let id = match Key::decode(k) {
             Ok(Key::Vertex(id) | Key::Edge(id) | Key::Suggestion(id)) => id,
+            Ok(Key::Vector(id) | Key::VectorPiece { id, .. }) => {
+                vectors_only.insert(id);
+                continue;
+            }
             _ => continue,
         };
+        listed.insert(id);
         let existed = !objects.created.contains(k);
         if !existed && v.is_none() {
             // Created and deleted within the same statement: no trace left.
@@ -156,6 +166,9 @@ pub fn entries(
         } else {
             mine.add(id, existed, v.is_some());
         }
+    }
+    for id in vectors_only.difference(&listed) {
+        mine.add(*id, true, true);
     }
     let record =
         |ctx: &AuditContext, t: Touched, idem: Option<String>, counts: AuditCounts| AuditRecord {
@@ -275,20 +288,30 @@ pub async fn list(kv: &dyn KvRead, scope: &ScopeSet, f: &AuditFilter) -> Result<
     let mut size = f.limit.clamp(1, FIRST_PAGE);
     while out.len() < f.limit {
         let page = kv.scan_range(&prefix, after.as_deref(), size).await?;
-        for (k, v) in &page {
-            let rec = match by_actor {
-                None => decode(k, v)?,
-                Some(_) => {
-                    let key = match Key::decode(k)? {
-                        Key::AuditByActor { seq, id, .. } => Key::Audit { seq, id }.encode()?,
-                        _ => continue,
-                    };
-                    match kv.get(&key).await? {
-                        Some(v) => decode(&key, &v)?,
-                        None => continue,
+        let records = match by_actor {
+            None => page
+                .iter()
+                .map(|(k, v)| decode(k, v))
+                .collect::<Result<Vec<_>>>()?,
+            // Index keys name entries: read a page's entries concurrently.
+            Some(_) => {
+                let mut keys = Vec::with_capacity(page.len());
+                for (k, _) in &page {
+                    if let Key::AuditByActor { seq, id, .. } = Key::decode(k)? {
+                        keys.push(Key::Audit { seq, id }.encode()?);
                     }
                 }
-            };
+                let values = futures::future::try_join_all(keys.iter().map(|k| kv.get(k))).await?;
+                let mut recs = Vec::with_capacity(keys.len());
+                for (k, v) in keys.iter().zip(values) {
+                    if let Some(v) = v {
+                        recs.push(decode(k, &v)?);
+                    }
+                }
+                recs
+            }
+        };
+        for rec in records {
             if f.since.is_some_and(|t| rec.at < t) {
                 return Ok(out);
             }
