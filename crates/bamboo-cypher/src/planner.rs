@@ -85,6 +85,7 @@ pub enum Procedure {
     Approve,
     Dismiss,
     Consolidate,
+    Audit,
 }
 
 impl Procedure {
@@ -99,6 +100,7 @@ impl Procedure {
             "memory.approve" => Some(Procedure::Approve),
             "memory.dismiss" => Some(Procedure::Dismiss),
             "memory.consolidate" => Some(Procedure::Consolidate),
+            "memory.audit" => Some(Procedure::Audit),
             _ => None,
         }
     }
@@ -114,6 +116,7 @@ impl Procedure {
             Procedure::Approve => "memory.approve",
             Procedure::Dismiss => "memory.dismiss",
             Procedure::Consolidate => "memory.consolidate",
+            Procedure::Audit => "memory.audit",
         }
     }
 
@@ -139,6 +142,7 @@ impl Procedure {
             Procedure::Approve => "memory.approve(suggestion_id :: STRING, fact :: NODE)",
             Procedure::Dismiss => "memory.dismiss(suggestion_id :: STRING)",
             Procedure::Consolidate => "memory.consolidate(options = {} :: MAP)",
+            Procedure::Audit => "memory.audit(options = {} :: MAP)",
         }
     }
 
@@ -172,6 +176,20 @@ impl Procedure {
             Procedure::Approve => &["node", "id", "suggestion"],
             Procedure::Dismiss => &["id", "dismissed"],
             Procedure::Consolidate => &["action", "kept", "other", "similarity", "reason"],
+            Procedure::Audit => &[
+                "id",
+                "at",
+                "seq",
+                "actor",
+                "action",
+                "maintenance",
+                "statement_sha256",
+                "idempotency_key",
+                "created",
+                "updated",
+                "deleted",
+                "ids_omitted",
+            ],
         }
     }
 
@@ -185,10 +203,11 @@ impl Procedure {
             Procedure::Approve => (2, 2),
             Procedure::Dismiss => (1, 1),
             Procedure::Consolidate => (0, 1),
+            Procedure::Audit => (0, 1),
         }
     }
 
-    pub fn all() -> [Procedure; 9] {
+    pub fn all() -> [Procedure; 10] {
         [
             Procedure::Recall,
             Procedure::Keyword,
@@ -199,6 +218,7 @@ impl Procedure {
             Procedure::Approve,
             Procedure::Dismiss,
             Procedure::Consolidate,
+            Procedure::Audit,
         ]
     }
 }

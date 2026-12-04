@@ -330,7 +330,7 @@ pub async fn suggest(
     let mut pending = 0usize;
     for s in all(&*tx).await? {
         if s.expires_at <= now {
-            tx.delete(Key::Suggestion(s.id).encode()?);
+            tx.delete_housekeeping(Key::Suggestion(s.id).encode()?);
             continue;
         }
         if s.owner == scope.principal {
@@ -365,7 +365,7 @@ pub async fn suggest(
         created_at: now,
         expires_at: now.saturating_add(i64::from(cfg.ttl_days.max(1)) * MICROS_PER_DAY),
     };
-    tx.put(Key::Suggestion(rec.id).encode()?, encode_record(&rec)?);
+    tx.put_new(Key::Suggestion(rec.id).encode()?, encode_record(&rec)?);
     Ok(Suggested {
         id: Some(rec.id),
         status: "held",
