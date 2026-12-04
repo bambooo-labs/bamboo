@@ -8,6 +8,8 @@ same prepared corpus, scored with LongMemEval's own `eval_utils.py`.
 RANKINGS is any JSONL with `question_id` and `ranked_ids` per line: the
 `*.ranks.jsonl` that `bamboo-bench` writes, or the per-question `*.jsonl` that
 `score.py` and `baseline_bm25.py` write (their top 100 is enough for k <= 100).
+A ranking shorter than both K_MAX and its corpus is rejected, since recall
+past its end would come from corpus order.
 Each question goes through `lme_common.score`, the function `score.py` uses,
 with the cut-offs 1..K_MAX instead of LongMemEval's 1, 3, 5, 10, 30, 50, so
 the values at 1, 3, 5, 10 and 30 equal `score.py`'s summaries. Abstention and
@@ -74,7 +76,14 @@ def main():
             if q["question_id"] not in ranked:
                 raise SystemExit(f"{label}: missing ranking for {q['question_id']}")
             ids = [d["id"] for d in q["docs"]]
-            ranking = lc.complete_ranking(ranked[q["question_id"]], ids)
+            given = ranked[q["question_id"]]
+            if len(given) < min(a.k_max, len(ids)):
+                raise SystemExit(
+                    f"{label}: {q['question_id']} has {len(given)} ranked ids, fewer than "
+                    f"--k-max {a.k_max} and the {len(ids)} documents; recall past "
+                    f"{len(given)} would come from corpus order"
+                )
+            ranking = lc.complete_ranking(given, ids)
             metrics = lc.score(eu, ranking, ids, "session", ks=ks)["session"]
             for k in ks:
                 sums[k] += metrics[f"recall_all@{k}"]

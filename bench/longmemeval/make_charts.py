@@ -6,10 +6,14 @@
 RESULTS_JSON (written by the commands in README.md) holds:
   "recall_at_k": [{"k": int, "bamboo": float, "bm25": float}, ...]  recall_all@k, 0-1
   "recall_source": str
-  "combined_at_k": [{"k": int, "bamboo": float, "bm25": float}, ...]  recall_all@k, 0-1,
-                   Bamboo combined search (from results/recall_by_k.json)
-  "combined_source": str, "combined_label": str
+  "combined_from": {"file": str, "bamboo": LABEL, "bm25": LABEL, "ks": [int, ...]}
+                   the README chart's points, read from that recall_by_k.py output
+                   (path relative to RESULTS_JSON); its split and question count
+                   become the chart's source line
+  "combined_label": str
   "cards": [{"value": str, "label": str, "bench": str}, ...]
+           a card with "recall_by_k": {"system": LABEL, "k": int} instead of
+           "value" takes its value from the same file
   "curve": [{"tokens": int, "bamboo": float, "bm25": float}, ...]   recall@5, 0-1
   "curve_source": str
 
@@ -302,9 +306,40 @@ def cards_svg(cards, t):
     return "\n".join(o)
 
 
+SPLIT_NAMES = {"all": "scored", "heldout": "held-out", "tuning": "tuning"}
+
+
+def load_combined(results_file, r):
+    """Fill combined_at_k, combined_source and recall_by_k card values from the
+    recall_by_k.py output named in combined_from, so nothing is copied by hand."""
+    spec = r["combined_from"]
+    path = os.path.join(os.path.dirname(os.path.abspath(results_file)), spec["file"])
+    rk = json.load(open(path))
+    systems = rk["systems"]
+
+    def pct(label, k):
+        if label not in systems or str(k) not in systems[label]:
+            raise SystemExit(f"{spec['file']}: no recall_all@{k} for {label!r}")
+        return systems[label][str(k)]
+
+    r["combined_at_k"] = [
+        {"k": k, "bamboo": pct(spec["bamboo"], k) / 100, "bm25": pct(spec["bm25"], k) / 100}
+        for k in spec["ks"]
+    ]
+    split = SPLIT_NAMES.get(rk.get("split"))
+    if split is None:
+        raise SystemExit(f"{spec['file']}: unknown or missing split {rk.get('split')!r}")
+    r["combined_source"] = f"LongMemEval_S, {rk['scored_questions']} {split} questions"
+    for c in r["cards"]:
+        ref = c.pop("recall_by_k", None)
+        if ref is not None:
+            c["value"] = f"{pct(ref['system'], ref['k']):.1f}%"
+
+
 def main():
     results_file, out_dir = sys.argv[1:3]
     r = json.load(open(results_file))
+    load_combined(results_file, r)
     os.makedirs(out_dir, exist_ok=True)
     for mode, t in THEMES.items():
         with open(os.path.join(out_dir, f"bench-length-{mode}.svg"), "w") as f:

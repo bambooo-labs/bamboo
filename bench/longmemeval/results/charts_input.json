@@ -54,9 +54,12 @@
       "bench": "LongMemEval-S \u00b7 same model"
     },
     {
-      "value": "95.5%",
       "label": "Evidence in top 10, local semantic",
-      "bench": "LongMemEval-S \u00b7 local EmbeddingGemma"
+      "bench": "LongMemEval-S \u00b7 local EmbeddingGemma",
+      "recall_by_k": {
+        "system": "bamboo_memory_recall_hybrid_embeddinggemma",
+        "k": 10
+      }
     },
     {
       "value": "70.9%",
@@ -107,33 +110,17 @@
       "bm25": 1.0
     }
   ],
-  "combined_source": "LongMemEval_S, 419 questions",
   "combined_label": "Bamboo combined search, words and meaning (local EmbeddingGemma, the default), vs BM25",
-  "combined_at_k": [
-    {
-      "k": 3,
-      "bamboo": 0.823,
-      "bm25": 0.654
-    },
-    {
-      "k": 6,
-      "bamboo": 0.921,
-      "bm25": 0.773
-    },
-    {
-      "k": 9,
-      "bamboo": 0.947,
-      "bm25": 0.807
-    },
-    {
-      "k": 12,
-      "bamboo": 0.976,
-      "bm25": 0.842
-    },
-    {
-      "k": 15,
-      "bamboo": 0.988,
-      "bm25": 0.852
-    }
-  ]
+  "combined_from": {
+    "file": "recall_by_k.json",
+    "bamboo": "bamboo_memory_recall_hybrid_embeddinggemma",
+    "bm25": "bm25_longmemeval",
+    "ks": [
+      3,
+      6,
+      9,
+      12,
+      15
+    ]
+  }
 }

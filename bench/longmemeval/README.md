@@ -272,14 +272,14 @@ ollama pull nomic-embed-text            # with `ollama serve` running
 python embed_endpoint.py out/emb_nomic_session.bin out/corpus_session.jsonl --model nomic-embed-text
 ```
 
-Then run `baseline_dense.py` with `--embeddings out/emb_nomic_session.bin`, and give the nomic runs their own output names so the bge-base and OpenAI steps do not overwrite them:
+Then rank with plain vectors, Bamboo's vector mode and the hybrid, under nomic-specific output names so the bge-base and OpenAI steps do not overwrite them, and score all three:
 
 ```bash
+venv-embed/bin/python baseline_dense.py out/corpus_session.jsonl out/emb_nomic_session.bin out/dense_nomic_session.ranks.jsonl
 ../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/bamboo_vector_nomic_session.ranks.jsonl --mode vector --embeddings out/emb_nomic_session.bin --k 1000
 ../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/bamboo_hybrid_nomic_session.ranks.jsonl --mode recall --embeddings out/emb_nomic_session.bin --k 1000
+for s in dense bamboo_vector bamboo_hybrid; do venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/${s}_nomic_session.ranks.jsonl session out/${s}_nomic_session; done
 ```
-
-Score both as above.
 
 With OpenAI embeddings instead (needs an OpenAI key with credits):
 
