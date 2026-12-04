@@ -202,6 +202,7 @@ async fn cypher(
             idempotency_key: idem,
             temporal,
             min_seq: body.min_seq,
+            server_vectors: false,
         };
         st.svc.execute(&caller, call).await
     }

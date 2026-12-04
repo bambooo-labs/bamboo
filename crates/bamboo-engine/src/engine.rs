@@ -34,6 +34,9 @@ pub struct QueryRequest {
     pub temporal: TemporalFilter,
     /// Read-your-writes barrier for reads served by stateless readers.
     pub min_seq: u64,
+    /// The vectors in `params` were made by this engine's embedder: tag
+    /// them with its model. Otherwise written vectors are untagged.
+    pub server_vectors: bool,
 }
 
 /// Result of a Cypher request.
@@ -398,6 +401,7 @@ impl Engine {
             ivf: None,
             vector_index: self.cfg.vector_index.clone(),
             consolidation: self.cfg.consolidation.clone(),
+            server_vectors: req.server_vectors,
         };
         let timeout = Duration::from_millis(self.cfg.limits.timeout_ms.max(1));
         if let Statement::Admin(cmd) = &stmt {

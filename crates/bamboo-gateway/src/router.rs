@@ -140,6 +140,7 @@ impl Router {
             idempotency_key: call.idempotency_key.clone().unwrap_or_default(),
             temporal: format_temporal(call.temporal),
             min_seq: call.min_seq,
+            server_vectors: call.server_vectors,
             principal: Some(pb::Principal {
                 name: caller.scope.principal.clone(),
                 teams: caller.scope.teams.iter().cloned().collect(),

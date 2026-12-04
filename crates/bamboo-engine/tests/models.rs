@@ -105,11 +105,20 @@ fn vecv(v: &[f32]) -> Value {
     Value::List(v.iter().map(|x| Value::Float(f64::from(*x))).collect())
 }
 
+/// Store a fact with a vector the server's embedder made (as `remember`
+/// does), so it is tagged with the current model.
 async fn store(e: &Engine, text: &str, v: [f32; 4]) {
-    exec(
-        e,
-        "CREATE (f:Fact {text: $t, embedding: $v})",
-        &[("t", Value::String(text.into())), ("v", vecv(&v))],
+    let mut params = BTreeMap::new();
+    params.insert("t".to_string(), Value::String(text.into()));
+    params.insert("v".to_string(), vecv(&v));
+    e.execute(
+        &ScopeSet::new("me"),
+        QueryRequest {
+            query: "CREATE (f:Fact {text: $t, embedding: $v})".into(),
+            params,
+            server_vectors: true,
+            ..QueryRequest::default()
+        },
     )
     .await
     .unwrap();
@@ -463,4 +472,23 @@ async fn pieces_are_replaced_and_deleted_with_the_memory() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("dimensions"), "{err}");
+}
+
+#[tokio::test]
+async fn client_vectors_are_not_tagged_as_the_servers_model() {
+    let mut e = engine().await;
+    e.set_embedder(Model::new(66, "ask: ", "doc: "));
+    // A vector the client computed, maybe with another model: untagged, so
+    // a model with prefixes does not compare it.
+    exec(
+        &e,
+        "CREATE (f:Fact {text: 'client side', embedding: $v})",
+        &[("v", vecv(&[1.0, 0.0, 0.0, 0.0]))],
+    )
+    .await
+    .unwrap();
+    assert!(vector_only(&e).await.unwrap().rows.is_empty());
+    // One the server embedded is tagged and found.
+    store(&e, "server side", [1.0, 0.0, 0.0, 0.0]).await;
+    assert_eq!(vector_only(&e).await.unwrap().rows.len(), 1);
 }

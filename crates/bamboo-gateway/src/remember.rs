@@ -220,6 +220,7 @@ pub async fn remember(
                 idempotency_key: call.idempotency_key,
                 temporal: TemporalFilter::All,
                 min_seq: 0,
+                server_vectors: embedded,
             },
         )
         .await?;

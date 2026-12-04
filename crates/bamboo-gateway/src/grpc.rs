@@ -182,6 +182,8 @@ impl Bamboo for GrpcService {
             .map(str::to_string);
         let peer = request.remote_addr().map(|a| a.ip());
         let req = request.into_inner();
+        // Only a forwarding Gateway (engine token) may vouch for vectors.
+        let server_vectors = req.server_vectors && req.principal.is_some();
         let write = bamboo_engine::classify(&req.query).unwrap_or(false);
         let result: Result<crate::service::GatewayResponse> = async {
             let caller = self
@@ -199,6 +201,7 @@ impl Bamboo for GrpcService {
                 idempotency_key: (!req.idempotency_key.is_empty()).then_some(req.idempotency_key),
                 temporal: parse_temporal(&req.temporal)?,
                 min_seq: req.min_seq,
+                server_vectors,
             };
             self.svc.execute(&caller, call).await
         }

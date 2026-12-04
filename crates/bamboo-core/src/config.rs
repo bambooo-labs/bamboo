@@ -69,6 +69,14 @@ pub fn known_prefixes(model: &str) -> (&'static str, &'static str) {
         ("task: search result | query: ", "title: none | text: ")
     } else if m.contains("nomic-embed-text") {
         ("search_query: ", "search_document: ")
+    } else if m.contains("snowflake-arctic-embed2")
+        || (m.contains("snowflake-arctic-embed") && m.contains("v2"))
+    {
+        // Version 2 was trained with `query: `, not the BGE instruction.
+        ("query: ", "")
+    } else if m.contains("e5-") && m.contains("instruct") {
+        // Instruction-style E5 needs a task sentence; no safe default.
+        ("", "")
     } else if m.contains("e5-") {
         ("query: ", "passage: ")
     } else if (m.contains("bge-") && m.contains("-en"))
@@ -111,8 +119,10 @@ pub struct EmbeddingEndpoint {
 }
 
 impl EmbeddingEndpoint {
-    /// A non-zero tag naming the model, vector size and prefixes. Vectors
-    /// carry it, so vectors from different models are never compared.
+    /// A non-zero tag naming the model, vector size and document prefix.
+    /// Vectors carry it, so vectors from different models are never
+    /// compared. The query prefix is left out: stored vectors never see it,
+    /// so changing it alone needs no re-embedding.
     pub fn model_tag(&self, dims: usize) -> u64 {
         // FNV-1a 64: stable across builds and platforms.
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -120,7 +130,6 @@ impl EmbeddingEndpoint {
             "bamboo-vector-v1",
             self.model.as_str(),
             &dims.to_string(),
-            self.query_prefix.as_str(),
             self.document_prefix.as_str(),
         ] {
             for b in part.bytes().chain(std::iter::once(0)) {
@@ -1419,6 +1428,16 @@ grpc_listen       = "127.0.0.1:9090"
             ("query: ", "passage: ")
         );
         assert_eq!(known_prefixes("text-embedding-3-small"), ("", ""));
+        for v2 in [
+            "snowflake-arctic-embed2",
+            "Snowflake/snowflake-arctic-embed-l-v2.0",
+        ] {
+            assert_eq!(known_prefixes(v2), ("query: ", ""), "{v2}");
+        }
+        assert!(known_prefixes("snowflake-arctic-embed:m")
+            .0
+            .starts_with("Represent"));
+        assert_eq!(known_prefixes("intfloat/e5-mistral-7b-instruct"), ("", ""));
 
         let mut c = parse("[embedding]\nurl = 'ollama'\n").unwrap();
         let e = c.embedding.resolve().unwrap().unwrap();
@@ -1429,11 +1448,16 @@ grpc_listen       = "127.0.0.1:9090"
         assert_eq!(tag, e.model_tag(768), "stable");
         assert_ne!(tag, e.model_tag(512), "vector size is part of the tag");
 
-        // An explicit empty prefix turns it off and changes the tag.
+        // An explicit empty prefix turns it off. Only the document prefix
+        // changes the tag: stored vectors never see the query prefix.
         c.embedding.query_prefix = Some(String::new());
         let off = c.embedding.resolve().unwrap().unwrap();
         assert_eq!(off.query_prefix, "");
-        assert_ne!(off.model_tag(768), tag);
+        assert_eq!(off.model_tag(768), tag);
+        c.embedding.document_prefix = Some(String::new());
+        let doc_off = c.embedding.resolve().unwrap().unwrap();
+        assert_ne!(doc_off.model_tag(768), tag);
+        c.embedding.document_prefix = None;
 
         let applied = c
             .apply_env(&env(&[

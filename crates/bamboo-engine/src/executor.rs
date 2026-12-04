@@ -56,6 +56,9 @@ pub struct ExecEnv {
     pub vector_index: bamboo_core::config::VectorIndexConfig,
     /// Merging near-duplicates (`memory.consolidate`).
     pub consolidation: bamboo_core::config::ConsolidationConfig,
+    /// Tag written vectors with `vector_model` (they came from the server's
+    /// embedder); otherwise they are stored untagged.
+    pub server_vectors: bool,
 }
 
 impl ExecEnv {
@@ -96,7 +99,11 @@ fn type_err(m: impl Into<String>) -> BambooError {
 impl<'a> Executor<'a> {
     pub fn new(mut store: Store<'a>, env: &'a ExecEnv) -> Self {
         if let Store::Write(tx) = &mut store {
-            tx.vector_tag = env.vector_model.tag;
+            tx.vector_tag = if env.server_vectors {
+                env.vector_model.tag
+            } else {
+                0
+            };
         }
         Executor {
             store,

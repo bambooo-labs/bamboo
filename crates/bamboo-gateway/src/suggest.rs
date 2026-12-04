@@ -63,6 +63,7 @@ fn call(query: &str, params: BTreeMap<String, Value>) -> CypherCall {
         idempotency_key: None,
         temporal: TemporalFilter::All,
         min_seq: 0,
+        server_vectors: false,
     }
 }
 

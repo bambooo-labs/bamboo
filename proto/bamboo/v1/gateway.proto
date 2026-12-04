@@ -32,6 +32,11 @@ message CypherRequest {
   // Set only by a Gateway forwarding to an engine role (requires the
   // engine token); ignored on SDK-facing endpoints.
   Principal principal = 7;
+  // Set only by a Gateway forwarding a statement whose vectors its own
+  // embedder made (`remember`); they are then tagged with the server's
+  // model. Ignored without a forwarded principal: vectors a client
+  // supplies are stored untagged.
+  bool server_vectors = 8;
 }
 
 message Principal {

@@ -153,11 +153,12 @@ New entities and episodes get the memory's visibility. Retries with the same `id
 |---|---|---|
 | `embeddinggemma` | `task: search result \| query: ` | `title: none \| text: ` |
 | `nomic-embed-text` | `search_query: ` | `search_document: ` |
-| `e5-` | `query: ` | `passage: ` |
-| `bge-…-en`, `mxbai-embed-large`, `snowflake-arctic-embed` | `Represent this sentence for searching relevant passages: ` | none |
+| `e5-` (not `…-instruct`, which needs its own task sentence and gets none) | `query: ` | `passage: ` |
+| `bge-…-en`, `mxbai-embed-large`, `snowflake-arctic-embed` (v1) | `Represent this sentence for searching relevant passages: ` | none |
+| `snowflake-arctic-embed2`, `snowflake-arctic-embed-…-v2.0` | `query: ` | none |
 | anything else | none | none |
 
-Every vector is stored with an 8-byte tag naming the model, the vector size and both prefixes. Recall compares only vectors with the current tag: if the store holds vectors from another model or prefix setting, `memory.recall` and `memory.vector` fail with a configuration error instead of returning meaningless scores. Vectors stored before tags existed (or with embeddings off) carry no tag; they are accepted by models without prefixes, as before.
+Vectors the server embeds (`remember`, `bamboo reembed`) are stored with an 8-byte tag naming the model, the vector size and the document prefix (the query prefix is left out: stored vectors never see it, so changing it alone needs no re-embedding). Vectors a client supplies in a Cypher statement are stored untagged, since the server cannot know their model. Vector search compares only vectors with the current tag and skips the rest, logging a warning that names `bamboo reembed`, so `memory.recall` keeps its keyword results and never mixes scores from two models. Untagged vectors (client-supplied, or stored before tags existed) are compared only when the configured model has no prefixes, or when no embedder is configured.
 
 After changing the model or its document prefix, vector search skips the vectors the old setting made (with a warning in the log), so recall keeps working on keywords and on vectors already made with the current setting; stop the server and run `bamboo reembed` to rebuild the rest. It takes each partition's writer lease, rebuilds every vector the current model did not make from the memory's `text`, adds vectors to memories stored while embeddings were off or down, and commits each batch of 64 as one atomic write. Facts, ids and history do not change, and vectors that are already current are skipped, so an interrupted run can be started again. Vectors on objects with no `text` cannot be rebuilt: it reports them, and `--drop-without-text` removes them. Writers, readers and gateways must share the same `[embedding]` section.
 
