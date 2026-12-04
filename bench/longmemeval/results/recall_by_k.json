@@ -1,5 +1,5 @@
 {
-  "description": "LongMemEval_S (cleaned), session corpus, user turns only, 419 scored questions. bm25_longmemeval = LongMemEval flat-bm25 rankings (baseline_bm25.py); bamboo_memory_keyword = memory.keyword via bamboo-bench; bamboo_memory_recall_hybrid_nomic = memory.recall (keyword + vector) via bamboo-bench with nomic-embed-text embeddings from Ollama 0.40.19 (embed_endpoint.py), the same rankings as results/nomic_results.json.",
+  "description": "LongMemEval_S (cleaned), session corpus, user turns only, 419 scored questions. bm25_longmemeval = LongMemEval flat-bm25 rankings (baseline_bm25.py); bamboo_memory_keyword = memory.keyword via bamboo-bench; bamboo_memory_recall_hybrid_nomic = memory.recall (keyword + vector) via bamboo-bench with nomic-embed-text embeddings from Ollama 0.40.19 (embed_endpoint.py), the same rankings as results/nomic_results.json. bamboo_memory_recall_hybrid_embeddinggemma = memory.recall (keyword + vector) via bamboo-bench with EmbeddingGemma (google/embeddinggemma-300m, the default local model) embeddings from embed_local.py with its task prefixes and documents cut to 2,048 bytes, the same rankings as results/p2a-embeddinggemma.json (run recall).",
   "metric": "recall_all@k (all evidence sessions in the top k), percent",
   "scoring": "LongMemEval eval_utils.py evaluate_retrieval",
   "scored_questions": 419,
@@ -99,6 +99,38 @@
       "28": 99.0,
       "29": 99.0,
       "30": 99.3
+    },
+    "bamboo_memory_recall_hybrid_embeddinggemma": {
+      "1": 24.6,
+      "2": 73.5,
+      "3": 82.3,
+      "4": 87.1,
+      "5": 90.2,
+      "6": 92.1,
+      "7": 92.8,
+      "8": 93.8,
+      "9": 94.7,
+      "10": 95.5,
+      "11": 96.7,
+      "12": 97.6,
+      "13": 97.9,
+      "14": 98.6,
+      "15": 98.8,
+      "16": 99.0,
+      "17": 99.3,
+      "18": 99.5,
+      "19": 99.5,
+      "20": 100.0,
+      "21": 100.0,
+      "22": 100.0,
+      "23": 100.0,
+      "24": 100.0,
+      "25": 100.0,
+      "26": 100.0,
+      "27": 100.0,
+      "28": 100.0,
+      "29": 100.0,
+      "30": 100.0
     }
   }
 }

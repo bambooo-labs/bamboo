@@ -121,9 +121,10 @@ Recall_all at every cut-off (the README chart uses 3, 6, 9, 12 and 15):
 |---|---|---|---|---|---|---|---|---|---|
 | LongMemEval `flat-bm25` | 65.4% | 77.3% | 80.7% | 82.3% | 84.2% | 85.2% | 90.0% | 92.1% | 95.7% |
 | Bamboo `memory.keyword` | 76.4% | 84.0% | 87.8% | 89.3% | 90.9% | 91.6% | 93.1% | 95.0% | 97.4% |
-| **Bamboo `memory.recall` (hybrid, nomic)** | **77.8%** | **88.1%** | **92.1%** | **93.6%** | **95.0%** | **96.4%** | **97.9%** | **98.6%** | **99.3%** |
+| Bamboo `memory.recall` (hybrid, nomic) | 77.8% | 88.1% | 92.1% | 93.6% | 95.0% | 96.4% | 97.9% | 98.6% | 99.3% |
+| **Bamboo `memory.recall` (hybrid, EmbeddingGemma, the default)** | **82.3%** | **92.1%** | **94.7%** | **95.5%** | **97.6%** | **98.8%** | **100.0%** | **100.0%** | **100.0%** |
 
-The hybrid leads `flat-bm25` by 9.8 to 13.1 points at every cut-off from 2 to 15 sessions, then the gap narrows as both approach 100% (at 50 sessions every session is returned). `results/recall_by_k.json` has every cut-off from 1 to 30, computed by `recall_by_k.py` from the same rankings.
+The README chart plots the EmbeddingGemma hybrid. It leads `flat-bm25` by 13.2 to 17.4 points at every cut-off from 2 to 15 sessions and finds every question's evidence from 20 sessions on; the gap then narrows as BM25 approaches 100% (at 50 sessions every session is returned). The EmbeddingGemma rankings are the `run recall` rankings behind `results/p2a-embeddinggemma.json`. `results/recall_by_k.json` has every cut-off from 1 to 30, computed by `recall_by_k.py` from the same rankings.
 
 ## Choosing the default local embedding model
 
@@ -279,7 +280,8 @@ Recall_all at every cut-off from 1 to 30, for any set of rankings of the same co
 venv/bin/python recall_by_k.py /path/to/longmemeval out/corpus_session.jsonl results/recall_by_k.json \
   bm25_longmemeval=out/baseline_bm25_session.jsonl \
   bamboo_memory_keyword=out/bamboo_keyword_session.ranks.jsonl \
-  bamboo_memory_recall_hybrid_nomic=out/bamboo_hybrid_session.ranks.jsonl
+  bamboo_memory_recall_hybrid_nomic=out/bamboo_hybrid_session.ranks.jsonl \
+  bamboo_memory_recall_hybrid_embeddinggemma=out/gemma_recall.ranks.jsonl
 ```
 
 With OpenAI embeddings instead (needs an OpenAI key with credits):

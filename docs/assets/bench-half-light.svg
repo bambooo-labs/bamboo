@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="790" height="580" viewBox="0 0 790 580" role="img" aria-label="Smooth line chart of Recall at k on LongMemEval-S. top 3: Bamboo 77.8%, BM25 65.4%; top 6: Bamboo 88.1%, BM25 77.3%; top 9: Bamboo 92.1%, BM25 80.7%; top 12: Bamboo 95.0%, BM25 84.2%; top 15: Bamboo 96.4%, BM25 85.2%. At top 15, Bamboo is 11.2 percentage points ahead">
+<svg xmlns="http://www.w3.org/2000/svg" width="790" height="580" viewBox="0 0 790 580" role="img" aria-label="Smooth line chart of Recall at k on LongMemEval-S. top 3: Bamboo 82.3%, BM25 65.4%; top 6: Bamboo 92.1%, BM25 77.3%; top 9: Bamboo 94.7%, BM25 80.7%; top 12: Bamboo 97.6%, BM25 84.2%; top 15: Bamboo 98.8%, BM25 85.2%. At top 15, Bamboo is 13.6 percentage points ahead">
 <defs><linearGradient id="bamboo-light" gradientUnits="userSpaceOnUse" x1="70" y1="0" x2="630" y2="0"><stop offset="0" stop-color="#0ea5c6"/><stop offset="0.45" stop-color="#2f6fe0"/><stop offset="1" stop-color="#7c4ddb"/></linearGradient></defs>
 <rect x="0.5" y="0.5" width="789" height="579" rx="12" fill="#ffffff" stroke="rgba(11,11,11,0.10)"/>
 <g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
 <text x="32" y="56" font-size="30" font-weight="500" fill="#191919">Bamboo retrieval</text>
 <text x="32" y="82" font-size="13" fill="#666666">Questions with all evidence in the top k sessions · LongMemEval_S, 419 questions</text>
-<text x="32" y="102" font-size="13" fill="#666666">Bamboo combined search, words and meaning (local nomic-embed-text), vs BM25</text>
+<text x="32" y="102" font-size="13" fill="#666666">Bamboo combined search, words and meaning (local EmbeddingGemma, the default), vs BM25</text>
 <line x1="70" y1="110" x2="70" y2="500" stroke="#c2c2c2" stroke-width="1.5"/><line x1="70" y1="500" x2="650" y2="500" stroke="#c2c2c2" stroke-width="1.5"/>
 <text x="60" y="504.0" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">50%</text>
 <text x="60" y="428.0" font-size="11" fill="#666666" text-anchor="end" style="font-variant-numeric: tabular-nums">60%</text>
@@ -21,19 +21,19 @@
 <text x="350" y="544" font-size="12" fill="#666666" text-anchor="middle">Sessions returned per question</text>
 <text transform="translate(24 310) rotate(-90)" font-size="12" fill="#666666" text-anchor="middle">Evidence found</text>
 <path d="M182.0,383.0 C219.3,352.8 256.7,311.9 294.0,292.5 C331.3,273.1 368.7,275.4 406.0,266.7 C443.3,257.9 480.7,245.8 518.0,240.1 C555.3,234.4 592.7,235.0 630.0,232.5" fill="none" stroke="#8a8a8a" stroke-width="4" stroke-linecap="round"/>
-<path d="M182.0,288.7 C219.3,262.6 256.7,228.6 294.0,210.4 C331.3,192.3 368.7,188.8 406.0,180.0 C443.3,171.3 480.7,163.4 518.0,158.0 C555.3,152.6 592.7,150.9 630.0,147.4" fill="none" stroke="url(#bamboo-light)" stroke-width="4" stroke-linecap="round"/>
+<path d="M182.0,254.5 C219.3,229.7 256.7,195.7 294.0,180.0 C331.3,164.3 368.7,167.2 406.0,160.3 C443.3,153.3 480.7,143.4 518.0,138.2 C555.3,133.0 592.7,132.2 630.0,129.1" fill="none" stroke="url(#bamboo-light)" stroke-width="4" stroke-linecap="round"/>
 <circle cx="182.0" cy="383.0" r="2.5" fill="#ffffff" stroke="#8a8a8a" stroke-width="1.5"/>
 <circle cx="294.0" cy="292.5" r="2.5" fill="#ffffff" stroke="#8a8a8a" stroke-width="1.5"/>
 <circle cx="406.0" cy="266.7" r="2.5" fill="#ffffff" stroke="#8a8a8a" stroke-width="1.5"/>
 <circle cx="518.0" cy="240.1" r="2.5" fill="#ffffff" stroke="#8a8a8a" stroke-width="1.5"/>
 <circle cx="630.0" cy="232.5" r="2.5" fill="#ffffff" stroke="#8a8a8a" stroke-width="1.5"/>
-<circle cx="182.0" cy="288.7" r="2.5" fill="#ffffff" stroke="#0ea5c6" stroke-width="1.5"/>
-<circle cx="294.0" cy="210.4" r="2.5" fill="#ffffff" stroke="#2f6fe0" stroke-width="1.5"/>
-<circle cx="406.0" cy="180.0" r="2.5" fill="#ffffff" stroke="#2f6fe0" stroke-width="1.5"/>
-<circle cx="518.0" cy="158.0" r="2.5" fill="#ffffff" stroke="#2f6fe0" stroke-width="1.5"/>
-<circle cx="630.0" cy="147.4" r="2.5" fill="#ffffff" stroke="#7c4ddb" stroke-width="1.5"/>
-<line x1="630.0" y1="155.4" x2="630.0" y2="224.5" stroke="#191919" stroke-width="2" stroke-dasharray="0.1 5" stroke-linecap="round"/>
-<text x="618.0" y="195.9" font-size="17" font-weight="600" fill="#191919" text-anchor="end">+11.2 pts</text>
-<text x="644.0" y="153.4" font-size="16" font-weight="600" fill="#191919">Bamboo 96.4%</text>
+<circle cx="182.0" cy="254.5" r="2.5" fill="#ffffff" stroke="#0ea5c6" stroke-width="1.5"/>
+<circle cx="294.0" cy="180.0" r="2.5" fill="#ffffff" stroke="#2f6fe0" stroke-width="1.5"/>
+<circle cx="406.0" cy="160.3" r="2.5" fill="#ffffff" stroke="#2f6fe0" stroke-width="1.5"/>
+<circle cx="518.0" cy="138.2" r="2.5" fill="#ffffff" stroke="#2f6fe0" stroke-width="1.5"/>
+<circle cx="630.0" cy="129.1" r="2.5" fill="#ffffff" stroke="#7c4ddb" stroke-width="1.5"/>
+<line x1="630.0" y1="137.1" x2="630.0" y2="224.5" stroke="#191919" stroke-width="2" stroke-dasharray="0.1 5" stroke-linecap="round"/>
+<text x="618.0" y="186.8" font-size="17" font-weight="600" fill="#191919" text-anchor="end">+13.6 pts</text>
+<text x="644.0" y="135.1" font-size="16" font-weight="600" fill="#191919">Bamboo 98.8%</text>
 <text x="644.0" y="238.5" font-size="16" font-weight="600" fill="#666666">BM25 85.2%</text>
 </g></svg>
