@@ -471,5 +471,11 @@
     }
    }
   }
+ },
+ "multi_session_evidence_outside_window": {
+  "description": "Scored multi-session questions (all 500 positions) whose time phrase parses to a date window (timephrase::parse with as_of = the question date; event bounds and 'latest' alone excluded). For each, its evidence sessions (LongMemEval answer_session_ids) are checked against that window by the session's timestamp in the prepared file: outside means ts < from or ts >= to.",
+  "questions": 29,
+  "evidence_sessions": 80,
+  "outside_window": 18
  }
 }
