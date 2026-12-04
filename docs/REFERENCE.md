@@ -209,10 +209,11 @@ Bamboo is an MCP server with these tools:
 | `last Saturday`, `this past Friday`, `on Monday`, `the past weekend` | the most recent such day or weekend |
 | `last week` / `last month` / `last year` | the previous calendar week (Monday to Sunday), month or year |
 | `this week` / `this month` / `this year`, `the start of the year` | from its start until now |
-| `the past two weeks`, `in the last 3 months`, `the past few months` | that long until now |
-| `in March`, `March 15th`, `the 3rd of March`, `May 2021`, `in March and April`, `in 2022` | that month, day or year (the most recent one when no year is given) |
+| `the past two weeks`, `in the last 3 months`, `the past few months` | that long until now (not `the last week of March` or `the last day of my trip`, which name part of something else) |
+| `in March`, `March 15th`, `the 3rd of March`, `May 2021`, `in March and April`, `in 2022` | that month, day or year (the most recent one when no year is given). "May" is the month only after `in`, `during`, `since`, `until`, `early`, `late` or `mid`, or with a day or year |
 | `on Valentine's day`, `Christmas (eve)`, `Halloween`, `New Year's eve`, `Thanksgiving`, `the fourth of July` | the most recent one |
-| `before March`, `since January`, `after 2022`, `until 2022` | everything before or after that date |
+| `before March`, `since January`, `after 2022`, `until 2022` | everything before or after that date (nothing when that would end in the future, such as `after April` in April) |
+| `two days before Christmas`, `a week after March 3rd` | that date moved by the offset |
 | `before the migration`, `after I moved to Berlin`, `since I started the course` | before or after the event: the `valid_from` of the best BM25 match for the event's words among the facts you can see (no match, no window) |
 | `latest`, `most recent(ly)`, `newest`, `current(ly)`, `now`, `these days`, `the last time`, `recently` | prefer the newest facts |
 
@@ -220,9 +221,12 @@ When the query names a window:
 
 * facts whose valid interval overlaps it are admitted even if superseded since, so "where did I live last year?" finds the address that was true then. Open facts count at `valid_from`. Nothing after `as_of` is admitted;
 * the recency term measures closeness to the window instead of to now;
-* `w_time · proximity` is added to the score: 1 inside the window, `exp(−gap / scale)` outside, with `scale` half the window's width (one day to 30 days).
+* `w_time · proximity` is added to the score: 1 inside the window, `exp(−gap / scale)` outside, with `scale` half the window's width (one day to 30 days);
+* a fact linked `SUPERSEDES` to one already returned with the same text is skipped, like a `SAME_AS` twin (consolidation closes the older of two identical facts that way).
 
-"Latest" adds `w_latest` times the fact's newness among the candidates (0 for the oldest, 1 for the newest). Questions that ask for a duration ("how many days ago …", "how long …") name no window. A query with no time phrase ranks exactly as with `time_phrases: false`. Options: `time_phrases` (default `true`), `w_time` (0.3), `w_latest` (0.05).
+Placing an event bound runs a second BM25 lookup. If it might not fit in what is left of the query's `max_scanned_keys` budget, the event is dropped and the recall runs without a window rather than failing; its postings count in `postings_scanned`.
+
+"Latest" adds `w_latest` times the fact's newness among the candidates (0 for the oldest, 1 for the newest). Questions that ask for a duration ("how many days ago …", "how long …", "how many days before Christmas …") name no window. A query with no time phrase ranks exactly as with `time_phrases: false`. Options: `time_phrases` (default `true`), `w_time` (0.3), `w_latest` (0.05).
 
 ### Suggested memories
 

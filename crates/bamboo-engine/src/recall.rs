@@ -405,15 +405,28 @@ async fn bm25_candidates(
     max_postings: usize,
     budget: &ScanBudget,
 ) -> Result<(Vec<(ObjectId, f64)>, usize)> {
+    let (cands, scanned, _) = bm25_scan(kv, text, max_postings, budget).await?;
+    Ok((cands, scanned))
+}
+
+/// [`bm25_candidates`], also returning each query term's document frequency.
+async fn bm25_scan(
+    kv: &dyn KvRead,
+    text: &str,
+    max_postings: usize,
+    budget: &ScanBudget,
+) -> Result<(Vec<(ObjectId, f64)>, usize, HashMap<String, u32>)> {
     let terms = query_terms(text);
+    let mut dfs = HashMap::new();
     if terms.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, dfs));
     }
     let stats = fts_stats(kv).await?;
     let mut acc = Bm25Accumulator::new(stats, Bm25Params::default());
     let mut scanned = 0;
     for t in terms {
         let df = doc_freq(kv, &t).await?;
+        dfs.insert(t.clone(), df);
         if df == 0 {
             continue;
         }
@@ -422,7 +435,7 @@ async fn bm25_candidates(
         budget.charge(p.len() as u64 + 1)?;
         acc.add_term(df, p);
     }
-    Ok((acc.top_k(usize::MAX), scanned))
+    Ok((acc.top_k(usize::MAX), scanned, dfs))
 }
 
 /// A query vector, the model that made it, and the index to search.
@@ -607,7 +620,7 @@ pub async fn recall(
     };
 
     // 1. Seeds, concurrently.
-    let bm25_branch = bm25_candidates(kv, query_text, opts.max_postings_per_term, budget);
+    let bm25_branch = bm25_scan(kv, query_text, opts.max_postings_per_term, budget);
     let vec_branch = async {
         match &qv {
             Some(q) => vector_candidates(kv, q, budget).await,
@@ -615,7 +628,7 @@ pub async fn recall(
         }
     };
     let (bm, vc) = tokio::join!(bm25_branch, vec_branch);
-    let (bm_all, postings_scanned) = bm?;
+    let (bm_all, mut postings_scanned, dfs) = bm?;
     let (vec_all, vectors_scanned) = vc?;
 
     // Time phrases: a window (resolving "before / after <event>" through
@@ -626,7 +639,18 @@ pub async fn recall(
         false => None,
     };
     if let Some(t) = &intent {
-        admit.window = time_window(kv, scope, admit, t, opts.max_postings_per_term, budget).await?;
+        let (window, scanned) = time_window(
+            kv,
+            scope,
+            admit,
+            t,
+            &dfs,
+            opts.max_postings_per_term,
+            budget,
+        )
+        .await?;
+        admit.window = window;
+        postings_scanned += scanned;
     }
     let mut vis = Visible::new(kv, scope, admit);
     let bm_top = vis.top_visible(bm_all, opts.k_kw).await?;
@@ -710,21 +734,33 @@ pub async fn recall(
     let candidates = ranked.len();
 
     // 5. Context + provenance, then greedy token packing. A memory linked
-    //    `SAME_AS` to one already returned says the same thing: skip it.
+    //    `SAME_AS` to one already returned says the same thing: skip it. With
+    //    a time window, superseded facts come back too, so a fact linked
+    //    `SUPERSEDES` to a returned one with the same text is skipped as well
+    //    (consolidation closes the older of two identical facts that way).
     let mut hits = Vec::new();
     let mut used = 0usize;
-    let mut returned: HashSet<ObjectId> = HashSet::new();
-    let same_as = [crate::consolidate::SAME_AS.to_string()];
+    let mut returned: HashMap<ObjectId, Option<String>> = HashMap::new();
+    let twin_types = match admit.window {
+        Some(_) => vec![
+            crate::consolidate::SAME_AS.to_string(),
+            crate::procedures::SUPERSEDES.to_string(),
+        ],
+        None => vec![crate::consolidate::SAME_AS.to_string()],
+    };
     for (v, f, s) in ranked {
         if hits.len() >= opts.limit {
             break;
         }
-        let twin = hops(kv, &v.id, Direction::Both, &same_as, MAX_HOPS_PER_VERTEX)
+        let twin = hops(kv, &v.id, Direction::Both, &twin_types, MAX_HOPS_PER_VERTEX)
             .await?
             .iter()
-            .any(|h| {
-                admit.admits(h.header.valid_from, h.header.valid_to)
-                    && returned.contains(&h.neighbor)
+            .any(|h| match returned.get(&h.neighbor) {
+                None => false,
+                Some(text) if h.rel_type == crate::procedures::SUPERSEDES => {
+                    text.is_some() && text.as_deref() == v.text()
+                }
+                Some(_) => admit.admits(h.header.valid_from, h.header.valid_to),
             });
         if twin {
             continue;
@@ -737,7 +773,7 @@ pub async fn recall(
             continue;
         }
         used += tokens;
-        returned.insert(v.id);
+        returned.insert(v.id, v.text().map(str::to_string));
         hits.push(RecallHit {
             bm25_rank: bm_rank.get(&v.id).copied(),
             vec_rank: vec_rank.get(&v.id).copied(),
@@ -759,33 +795,57 @@ pub async fn recall(
     })
 }
 
-/// The window a time phrase names. An event bound ("before the migration")
-/// is placed at the `valid_from` of the best BM25 match for the event's words
-/// among the facts the caller can see; no match, no window.
+/// The window a time phrase names, and the postings scanned to place it. An
+/// event bound ("before the migration") is placed at the `valid_from` of the
+/// best BM25 match for the event's words among the facts the caller can
+/// see; no match, no window. The lookup is optional: when its postings might
+/// not fit in what is left of the scan budget, the event is dropped instead
+/// of failing the recall.
 async fn time_window(
     kv: &dyn KvRead,
     scope: &ScopeSet,
     admit: Admit,
     t: &TimeIntent,
+    dfs: &HashMap<String, u32>,
     max_postings: usize,
     budget: &ScanBudget,
-) -> Result<Option<TimeWindow>> {
+) -> Result<(Option<TimeWindow>, usize)> {
     if let Some(w) = t.window {
-        return Ok(Some(w));
+        return Ok((Some(w), 0));
     }
     let Some(e) = &t.event else {
-        return Ok(None);
+        return Ok((None, 0));
     };
-    let (cands, _) = bm25_candidates(kv, &e.words, max_postings, budget).await?;
+    if bm25_cost(&e.words, dfs, max_postings) > budget.remaining() as u64 {
+        return Ok((None, 0));
+    }
+    let (cands, scanned) = bm25_candidates(kv, &e.words, max_postings, budget).await?;
     let mut vis = Visible::new(kv, scope, admit);
     for (id, _) in cands.into_iter().take(EVENT_LOOKUP) {
         if let Some(v) = vis.get(&id).await? {
             if v.has_label(FACT_LABEL) {
-                return Ok(e.window(v.valid_from, admit.reference));
+                return Ok((e.window(v.valid_from, admit.reference), scanned));
             }
         }
     }
-    Ok(None)
+    Ok((None, scanned))
+}
+
+/// An upper bound on what [`bm25_candidates`] charges for `text`, from the
+/// document frequencies `dfs` the query's own BM25 pass read (the event's
+/// words come from the query, so no reads are needed; a term not among them
+/// counts as `max_postings`): per term, its postings and two more keys,
+/// counted twice because `kv` may charge the same keys as it reads them;
+/// plus the term statistics and the facts examined afterwards.
+fn bm25_cost(text: &str, dfs: &HashMap<String, u32>, max_postings: usize) -> u64 {
+    let mut cost = 2 + EVENT_LOOKUP as u64;
+    for t in query_terms(text) {
+        let df = dfs.get(&t).map_or(max_postings as u64, |d| u64::from(*d));
+        if df > 0 {
+            cost += 2 * (df.min(max_postings as u64) + 2);
+        }
+    }
+    cost
 }
 
 /// BM25 matches examined when placing an event bound.

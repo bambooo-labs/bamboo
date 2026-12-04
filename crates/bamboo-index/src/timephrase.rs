@@ -9,6 +9,8 @@
 //!   Saturday", "the past weekend", "last month", "in the past three months",
 //!   "in March", "March 15th", "in 2022", "on Valentine's day", "since
 //!   January", "before March", ...;
+//! * a **shifted date** for "two days before Christmas", "a week after
+//!   March 3rd";
 //! * an **event bound** for "before the migration" / "after I moved": the
 //!   caller finds the event and uses its time as the edge of the window;
 //! * **prefer latest** for "latest", "most recent(ly)", "current(ly)",
@@ -233,6 +235,12 @@ const MONTH_CUES: [&str; 15] = [
     "on", "by", "last", "this",
 ];
 
+/// The only words after which "may" is the month rather than the verb
+/// ("in May", but not "this may help").
+const MAY_CUES: [&str; 8] = [
+    "in", "during", "since", "until", "till", "early", "late", "mid",
+];
+
 /// Words that mean "this is about how long, not when".
 const DURATION_CUES: [&str; 2] = ["long", "many"];
 
@@ -354,6 +362,15 @@ fn shift_back(t: NaiveDateTime, n: u32, u: Unit) -> Option<NaiveDateTime> {
     }
 }
 
+fn shift_forward(t: NaiveDateTime, n: u32, u: Unit) -> Option<NaiveDateTime> {
+    match u {
+        Unit::Day => t.checked_add_days(Days::new(u64::from(n))),
+        Unit::Week => t.checked_add_days(Days::new(7 * u64::from(n))),
+        Unit::Month => t.checked_add_months(Months::new(n)),
+        Unit::Year => t.checked_add_months(Months::new(n.checked_mul(12)?)),
+    }
+}
+
 struct Parser<'a> {
     w: &'a [String],
     now: NaiveDateTime,
@@ -433,6 +450,11 @@ impl Parser<'_> {
             _ => (1, 0),
         };
         let (u, mult) = unit(self.at(i + 1 + len)?)?;
+        // "the last day of my trip", "the last week of March": a part of
+        // something else, not a period ending now.
+        if self.at(i + 2 + len) == Some("of") {
+            return None;
+        }
         let n = n.checked_mul(mult)?;
         let took = 2 + len;
         if rolling || n > 1 {
@@ -557,7 +579,8 @@ impl Parser<'_> {
         let explicit_year = next
             .and_then(year)
             .or_else(|| day.and_then(|_| self.at(i + 2)).and_then(year));
-        let cued = matches!(self.before(i), Some(p) if MONTH_CUES.contains(&p));
+        let cues: &[&str] = if m == 5 { &MAY_CUES } else { &MONTH_CUES };
+        let cued = matches!(self.before(i), Some(p) if cues.contains(&p));
         if !cued && day.is_none() && explicit_year.is_none() {
             return None;
         }
@@ -625,27 +648,39 @@ impl Parser<'_> {
             ("until" | "till", _) => ("until", 1),
             _ => return None,
         };
-        if self.before(i).and_then(unit).is_some() || self.is_duration_question() {
-            return None;
-        }
         let j = i + skip;
-        if matches!(self.at(j), Some("today" | "now" | "then")) {
-            return Some((Bound::Nothing, skip + 1));
-        }
         let dated = self.date_at(j).or_else(|| {
             (self.at(j) == Some("the"))
                 .then(|| self.date_at(j + 1))
                 .flatten()
                 .map(|(d, n)| (d, n + 1))
         });
+        // "how many days before Christmas": a duration, not a window; skip
+        // the date too, so it is not read as a window of its own.
+        if self.is_duration_question() {
+            let n = dated.map_or(0, |(_, n)| n);
+            return Some((Bound::Nothing, skip + n));
+        }
+        if let Some((count, u)) = self.offset_before(i) {
+            // "two days before Christmas": the date moved by the offset.
+            // No date after it ("two days before the migration"): nothing.
+            let (d, n) = dated?;
+            let w = self.offset(d, count, u, kind);
+            return Some((w.map_or(Bound::Nothing, Bound::Window), skip + n));
+        }
+        if matches!(self.at(j), Some("today" | "now" | "then")) {
+            return Some((Bound::Nothing, skip + 1));
+        }
         if let Some((d, n)) = dated {
             let w = match kind {
-                "before" => TimeWindow::new(Micros::MIN, d.from)?,
-                "until" => TimeWindow::new(Micros::MIN, d.to)?,
-                "after" => self.until_now(d.to)?,
-                _ => self.until_now(d.from)?,
+                "before" => TimeWindow::new(Micros::MIN, d.from),
+                "until" => TimeWindow::new(Micros::MIN, d.to),
+                "after" => self.until_now(d.to),
+                _ => self.until_now(d.from),
             };
-            return Some((Bound::Window(w), skip + n));
+            // An empty window ("after April" in April) names no time; the
+            // date is not read on its own either.
+            return Some((w.map_or(Bound::Nothing, Bound::Window), skip + n));
         }
         let mut k = j;
         while matches!(
@@ -680,6 +715,37 @@ impl Parser<'_> {
             }),
             k - i,
         ))
+    }
+
+    /// The "two days" / "a week" right before word `i`: how many of which
+    /// unit. A unit with no number before it counts as one.
+    fn offset_before(&self, i: usize) -> Option<(u32, Unit)> {
+        let (u, mult) = unit(self.before(i)?)?;
+        let unit_at = i - 1;
+        let count = (1..=3)
+            .filter_map(|len| unit_at.checked_sub(len))
+            .find_map(|start| match number(self.w, start) {
+                Some((n, len)) if start + len == unit_at => Some(n),
+                _ => None,
+            })
+            .unwrap_or(1);
+        Some((count.checked_mul(mult)?, u))
+    }
+
+    /// The window `d` moved `count` units earlier ("before") or later
+    /// ("after"), keeping its width; never past the reference time.
+    fn offset(&self, d: TimeWindow, count: u32, u: Unit, kind: &str) -> Option<TimeWindow> {
+        let from = DateTime::from_timestamp_micros(d.from)?.naive_utc();
+        let shifted = match kind {
+            "before" | "until" => shift_back(from, count, u)?,
+            _ => shift_forward(from, count, u)?,
+        }
+        .and_utc()
+        .timestamp_micros();
+        let to = shifted
+            .saturating_add(d.width())
+            .min(self.reference.saturating_add(1));
+        TimeWindow::new(shifted, to)
     }
 
     /// "how long ...", "how many days/weeks/months/years ...".
@@ -744,6 +810,11 @@ mod tests {
             "What time do I wake up on Saturday mornings?",
             "what was the move you made after 27. Kg2 Bd5+?",
             "Did Jan march in the parade?",
+            "Do you think this may help my sleep?",
+            "this may be the one",
+            "What did I buy on the last day of my trip?",
+            "How many days before Christmas did I buy the tree?",
+            "How many weeks after Valentine's day did we meet?",
             "",
         ] {
             assert_eq!(parse(q, reference()), None, "{q}");
@@ -879,6 +950,37 @@ mod tests {
             "before?",
         ] {
             assert_eq!(parse(q, reference()).and_then(|t| t.event), None, "{q}");
+            assert_eq!(parse(q, reference()).and_then(|t| t.window), None, "{q}");
+        }
+    }
+
+    #[test]
+    fn the_last_unit_of_something_is_not_rolling() {
+        let w = window("What did I do in the last week of March?");
+        assert_eq!((w.from, w.to), (d(2023, 3, 1), d(2023, 4, 1)));
+        assert_eq!(window("the last month of 2022").from, d(2022, 1, 1));
+    }
+
+    #[test]
+    fn offsets_shift_the_date() {
+        // Christmas 2022 was the 25th: two days before is the 23rd.
+        let w = window("What did I do two days before Christmas?");
+        assert_eq!((w.from, w.to), (d(2022, 12, 23), d(2022, 12, 24)));
+        let w = window("a week after March 3rd");
+        assert_eq!((w.from, w.to), (d(2023, 3, 10), d(2023, 3, 11)));
+        let w = window("three months before last year");
+        assert_eq!(w.from, d(2021, 10, 1));
+        // No date after the offset: neither a window nor an event.
+        let t = parse("two days before the migration", reference());
+        assert!(t
+            .as_ref()
+            .is_none_or(|t| t.window.is_none() && t.event.is_none()));
+    }
+
+    #[test]
+    fn empty_bounded_windows_name_no_time() {
+        // In April 2023, "after April" and "after this week" end in the future.
+        for q in ["after April", "after this week", "since tomorrow"] {
             assert_eq!(parse(q, reference()).and_then(|t| t.window), None, "{q}");
         }
     }

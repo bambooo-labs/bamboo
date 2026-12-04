@@ -18,7 +18,12 @@ use std::time::Duration;
 const NOW: &str = "2023-04-18T12:00:00Z";
 
 async fn engine() -> Engine {
-    let cfg = BambooConfig::in_memory();
+    engine_with(|_| {}).await
+}
+
+async fn engine_with(tune: impl FnOnce(&mut BambooConfig)) -> Engine {
+    let mut cfg = BambooConfig::in_memory();
+    tune(&mut cfg);
     Engine::open_writers(
         Arc::new(slatedb::object_store::memory::InMemory::new()),
         &cfg,
@@ -95,7 +100,11 @@ fn texts(r: &[(String, f64)]) -> Vec<&str> {
 }
 
 async fn hiking() -> Engine {
-    let e = engine().await;
+    hiking_with(|_| {}).await
+}
+
+async fn hiking_with(tune: impl FnOnce(&mut BambooConfig)) -> Engine {
+    let e = engine_with(tune).await;
     fact(&e, "I went hiking at Yosemite", "2023-03-01T10:00:00Z").await;
     fact(&e, "I went hiking at Big Sur", "2023-04-03T10:00:00Z").await;
     fact(&e, "I went hiking at Mount Tam", "2023-04-15T10:00:00Z").await;
@@ -289,4 +298,57 @@ async fn time_options_are_checked() {
             .await
             .is_ok()
     );
+}
+
+/// Consolidation closes the older of two identical facts with
+/// `SUPERSEDES`; a window that admits the old one must not return the same
+/// text twice.
+#[tokio::test]
+async fn a_window_does_not_return_a_superseded_twin() {
+    let e = engine().await;
+    let old = fact(&e, "I live in Paris", "2022-03-01T00:00:00Z").await;
+    let new = fact(&e, "I live in Paris", "2023-02-01T00:00:00Z").await;
+    run(
+        &e,
+        "CALL memory.invalidate($o, $n, '2023-02-01T00:00:00Z') YIELD edge RETURN edge",
+        &[("o", old), ("n", new)],
+    )
+    .await
+    .unwrap();
+    let r = recall(&e, "Where did I live last year?", &[])
+        .await
+        .unwrap();
+    assert_eq!(texts(&r), ["I live in Paris"]);
+}
+
+/// Placing an event bound costs a second posting scan. When it might not
+/// fit in the scan budget, the event is dropped: a recall that fits without
+/// time phrases never fails because of one.
+#[tokio::test]
+async fn an_event_lookup_never_exceeds_the_scan_budget() {
+    let q = "What did I cook before the migration?";
+    let fits = |limit: u64| async move {
+        let e = hiking_with(|c| c.engine.limits.max_scanned_keys = limit).await;
+        recall(&e, q, &[off()]).await.is_ok()
+    };
+    // Smallest budget the plain recall fits in.
+    let (mut lo, mut hi) = (1u64, 4_096u64);
+    assert!(fits(hi).await);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if fits(mid).await {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let e = hiking_with(|c| c.engine.limits.max_scanned_keys = lo).await;
+    let with = recall(&e, q, &[]).await.unwrap();
+    let without = recall(&e, q, &[off()]).await.unwrap();
+    assert_eq!(with, without, "no room for the lookup: no window");
+    // With room to spare, the event places the window as usual.
+    let e = hiking_with(|c| c.engine.limits.max_scanned_keys = 100_000).await;
+    let r = recall(&e, q, &[]).await.unwrap();
+    let pos = |t: &str| texts(&r).iter().position(|x| *x == t).unwrap();
+    assert!(pos("I cooked lasagna for the team") < pos("I cooked ramen for the team"));
 }
