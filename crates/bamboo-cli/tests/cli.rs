@@ -564,7 +564,8 @@ fn text_only_memory_with_server_side_embeddings() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("in use by a running Bamboo"), "{err}");
 
-    // Change the query prefix: the old vectors no longer match the model.
+    // Change the document prefix: the old vectors no longer match the model
+    // (the query prefix alone would not: stored vectors never see it).
     #[cfg(unix)]
     {
         let stopped = Command::new("kill")
@@ -576,7 +577,7 @@ fn text_only_memory_with_server_side_embeddings() {
         serve.child.wait().unwrap();
         let prefixed = |args: &[&str]| {
             let mut c = with_env(clean_cmd(args));
-            c.env("BAMBOO_EMBEDDING_QUERY_PREFIX", "ask:");
+            c.env("BAMBOO_EMBEDDING_DOCUMENT_PREFIX", "doc:");
             c
         };
         let out = prefixed(&["reembed"]).output().unwrap();
