@@ -79,6 +79,17 @@ struct Args {
     /// `memory.recall` recency half-life in days (engine default 30).
     #[arg(long)]
     half_life_days: Option<f64>,
+    /// `memory.recall` weight of the time-window term for queries that name
+    /// a time ("two weeks ago", "last month").
+    #[arg(long)]
+    w_time: Option<f64>,
+    /// `memory.recall` weight of the newest-first term for "latest" /
+    /// "current" queries.
+    #[arg(long)]
+    w_latest: Option<f64>,
+    /// Turn off `memory.recall`'s time phrases (`time_phrases: false`).
+    #[arg(long)]
+    no_time_phrases: bool,
     /// Only the first N questions.
     #[arg(long)]
     limit: Option<usize>,
@@ -307,10 +318,15 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
             for (name, v) in [
                 ("w_recency", args.w_recency),
                 ("half_life_days", args.half_life_days),
+                ("w_time", args.w_time),
+                ("w_latest", args.w_latest),
             ] {
                 if let Some(v) = v {
                     o.insert(name.to_string(), Value::Float(v));
                 }
+            }
+            if args.no_time_phrases {
+                o.insert("time_phrases".to_string(), Value::Bool(false));
             }
             if args.as_of_query_time {
                 if let Some(t) = &q.query_time {
@@ -382,6 +398,9 @@ mod tests {
             as_of_query_time: true,
             w_recency: None,
             half_life_days: None,
+            w_time: None,
+            w_latest: None,
+            no_time_phrases: false,
             limit: None,
             concurrency: 1,
             batch: 2,

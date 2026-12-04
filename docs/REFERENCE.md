@@ -198,6 +198,32 @@ Bamboo is an MCP server with these tools:
 * **Auth.** The same bearer tokens as the rest of the API; without one, `POST /mcp` returns 401 with `WWW-Authenticate: Bearer`.
 * **Browser origins.** Every endpoint refuses requests whose `Origin` is not loopback, `gateway.public_url`, or listed in `gateway.allowed_origins` (403). Clients that are not browsers send no `Origin` and are unaffected. This stops a web page from reaching a localhost Bamboo through DNS rebinding.
 
+### Time phrases in recall
+
+`memory.recall` (and `POST /v1/recall`, MCP `recall`) reads the time phrases in its query, relative to `as_of` or, without one, now. Calendar days are UTC.
+
+| The query says | Window |
+|---|---|
+| `yesterday`, `the day before yesterday`, `today`, `last night` | that day |
+| `two weeks ago`, `a couple of days ago`, `10 days ago`, `a month ago` | that time, ± a quarter of the distance (at least a day) |
+| `last Saturday`, `this past Friday`, `on Monday`, `the past weekend` | the most recent such day or weekend |
+| `last week` / `last month` / `last year` | the previous calendar week (Monday to Sunday), month or year |
+| `this week` / `this month` / `this year`, `the start of the year` | from its start until now |
+| `the past two weeks`, `in the last 3 months`, `the past few months` | that long until now |
+| `in March`, `March 15th`, `the 3rd of March`, `May 2021`, `in March and April`, `in 2022` | that month, day or year (the most recent one when no year is given) |
+| `on Valentine's day`, `Christmas (eve)`, `Halloween`, `New Year's eve`, `Thanksgiving`, `the fourth of July` | the most recent one |
+| `before March`, `since January`, `after 2022`, `until 2022` | everything before or after that date |
+| `before the migration`, `after I moved to Berlin`, `since I started the course` | before or after the event: the `valid_from` of the best BM25 match for the event's words among the facts you can see (no match, no window) |
+| `latest`, `most recent(ly)`, `newest`, `current(ly)`, `now`, `these days`, `the last time`, `recently` | prefer the newest facts |
+
+When the query names a window:
+
+* facts whose valid interval overlaps it are admitted even if superseded since, so "where did I live last year?" finds the address that was true then. Open facts count at `valid_from`. Nothing after `as_of` is admitted;
+* the recency term measures closeness to the window instead of to now;
+* `w_time · proximity` is added to the score: 1 inside the window, `exp(−gap / scale)` outside, with `scale` half the window's width (one day to 30 days).
+
+"Latest" adds `w_latest` times the fact's newness among the candidates (0 for the oldest, 1 for the newest). Questions that ask for a duration ("how many days ago …", "how long …") name no window. A query with no time phrase ranks exactly as with `time_phrases: false`. Options: `time_phrases` (default `true`), `w_time` (0.3), `w_latest` (0.1).
+
 ### Suggested memories
 
 Instead of saving everything automatically, an AI can suggest a few facts at the end of a conversation and a person approves each one. Suggestions are off until a workspace turns them on (`[engine.suggestions] enabled = true` or `BAMBOO_SUGGESTIONS=on`), and are offered through MCP (`suggest_memories` and friends), `bamboo proxy --suggest` and `/v1/suggestions`.
@@ -352,7 +378,7 @@ The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Re
 | `memory.dismiss(suggestion_id)` | `id, dismissed` |
 | `memory.consolidate(options?)` | `action, kept, other, similarity, reason` (administrators; options: `dry_run`, `similarity`, `neighbours`, `batch`, `since`) |
 
-  `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `w_rrf`, `w_recency`, `w_confidence`, `half_life_days`.
+  `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `w_rrf`, `w_recency`, `w_confidence`, `half_life_days`, `time_phrases`, `w_time`, `w_latest` (see [Time phrases in recall](#time-phrases-in-recall)).
 
 **Guardrails:**
 * `id` cannot be set or removed.
@@ -499,7 +525,7 @@ The physical layout is identical on `file://` and `s3://`:
 * **Vector quantization:** embeddings are L2-normalised, then `scale = max|v_i| / 127` and `q_i = clamp(round(v_i / scale), -127, 127)`. The dot product accumulates in `i32` and is multiplied by `scale_q · scale_d` once (AVX2, NEON and 32-lane portable kernels), so it approximates cosine similarity.
 * **BM25:** `k1 = 1.2`, `b = 0.75`, `idf = ln(1 + (N − n_t + 0.5) / (n_t + 0.5))`.
 * **Reciprocal rank fusion:** `rrf(u) = Σ 1 / (60 + rank)`, with 1-based ranks.
-* **Final `memory.recall` score:** `0.65 · rrf̂ + 0.20 · exp(−λ · Δt_days) + 0.15 · confidence`, with `λ = ln 2 / 30`.
+* **Final `memory.recall` score:** `0.65 · rrf̂ + 0.20 · exp(−λ · Δt_days) + 0.15 · confidence`, with `λ = ln 2 / 30`. When the query names a time, `Δt` is the distance to that window and `w_time · proximity` is added; "latest" adds `w_latest · newness` (see [Time phrases in recall](#time-phrases-in-recall)).
 * **Token budget:** a fact costs `⌈bytes / 4⌉` tokens; results are packed greedily (default budget 2,000).
 
 ## Dependency notes

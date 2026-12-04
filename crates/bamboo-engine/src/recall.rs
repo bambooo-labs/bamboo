@@ -13,11 +13,17 @@
 //!    seeds, skipping edges whose 17-byte hop header fails the temporal filter.
 //! 4. **Rank**: `0.65·rrf̂ + 0.20·recency + 0.15·confidence` over `:Fact`
 //!    candidates, attaching entity context and `(:Episode)` provenance.
+//!    When the query names a time ([`bamboo_index::timephrase`]: "last
+//!    month", "two weeks ago", "before the migration"), facts whose valid
+//!    interval overlaps that window are admitted even if superseded since, and
+//!    `w_time · proximity` is added; "latest" / "current" adds `w_latest` times
+//!    the fact's newness among the candidates. A query with no time phrase
+//!    ranks exactly as without this step.
 //! 5. **Pack** greedily into `token_budget` (`⌈bytes/4⌉`), skipping a fact
 //!    linked `SAME_AS` to one already packed.
 
 use crate::embed::VectorModel;
-use crate::graph::{doc_freq, fts_stats, get_vertex, hops, postings, vertex_visible, Direction};
+use crate::graph::{doc_freq, fts_stats, get_vertex, hops, postings, Direction};
 use crate::ivf::IvfSearch;
 use crate::kv::{KvRead, ScanBudget};
 use crate::procedures::FROM;
@@ -27,6 +33,7 @@ use bamboo_core::model::{format_micros, Micros, TemporalFilter, Value, VertexRec
 use bamboo_core::{ObjectId, ScopeSet};
 use bamboo_index::bm25::{query_terms, Bm25Accumulator, Bm25Params};
 use bamboo_index::fusion::{final_score, rrf, RankWeights, RRF_K};
+use bamboo_index::timephrase::{self, TimeIntent, TimeWindow};
 use bamboo_index::vector::{encoded_model, QuantizedVec};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -64,7 +71,18 @@ pub struct RecallOptions {
     /// Search the `VI/` index instead of scanning every vector. Set by the
     /// engine, never by callers.
     pub ivf: Option<IvfSearch>,
+    /// Read time phrases in the query ("last month", "latest").
+    pub time_phrases: bool,
+    /// Weight of the time-window term when the query names a time.
+    pub w_time: f64,
+    /// Weight of the newest-first term when the query asks for the latest.
+    pub w_latest: f64,
 }
+
+/// Default `w_time`.
+pub const DEFAULT_W_TIME: f64 = 0.3;
+/// Default `w_latest`.
+pub const DEFAULT_W_LATEST: f64 = 0.1;
 
 impl Default for RecallOptions {
     fn default() -> Self {
@@ -80,6 +98,9 @@ impl Default for RecallOptions {
             weights: RankWeights::default(),
             vector_model: VectorModel::UNCHECKED,
             ivf: None,
+            time_phrases: true,
+            w_time: DEFAULT_W_TIME,
+            w_latest: DEFAULT_W_LATEST,
         }
     }
 }
@@ -129,7 +150,7 @@ impl RecallOptions {
                 )))
             }
         };
-        const KNOWN: [&str; 13] = [
+        const KNOWN: [&str; 16] = [
             "k_kw",
             "k_vec",
             "n_seed",
@@ -143,6 +164,9 @@ impl RecallOptions {
             "w_confidence",
             "half_life_days",
             "k",
+            "time_phrases",
+            "w_time",
+            "w_latest",
         ];
         if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
             return Err(BambooError::InvalidArgument(format!(
@@ -160,6 +184,16 @@ impl RecallOptions {
             Some(v) => Some(crate::graph::value_to_micros(v, "as_of")?),
         };
         let k = opt_usize(m, "k", 0)?;
+        let time_phrases = match m.get("time_phrases") {
+            None | Some(Value::Null) => d.time_phrases,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return Err(BambooError::InvalidArgument(format!(
+                    "option `time_phrases` must be a boolean, got {}",
+                    other.type_name()
+                )))
+            }
+        };
         Ok(RecallOptions {
             k_kw: opt_usize(m, "k_kw", if k > 0 { k } else { d.k_kw })?,
             k_vec: opt_usize(m, "k_vec", if k > 0 { k } else { d.k_vec })?,
@@ -177,6 +211,9 @@ impl RecallOptions {
             },
             vector_model: d.vector_model,
             ivf: None,
+            time_phrases,
+            w_time: opt_f64(m, "w_time", d.w_time)?,
+            w_latest: opt_f64(m, "w_latest", d.w_latest)?,
         })
     }
 
@@ -279,22 +316,53 @@ pub fn estimate_tokens(bytes: usize) -> usize {
     bytes.div_ceil(4)
 }
 
+/// Which versions recall admits: the call's temporal filter, widened by a
+/// time window from the query to facts that were valid during it.
+#[derive(Clone, Copy, Debug)]
+struct Admit {
+    temporal: TemporalFilter,
+    now: Micros,
+    /// `as_of`, or now.
+    reference: Micros,
+    window: Option<TimeWindow>,
+}
+
+impl Admit {
+    fn new(temporal: TemporalFilter, now: Micros, reference: Micros) -> Self {
+        Admit {
+            temporal,
+            now,
+            reference,
+            window: None,
+        }
+    }
+
+    fn admits(&self, valid_from: Micros, valid_to: Option<Micros>) -> bool {
+        self.temporal.admits(valid_from, valid_to, self.now)
+            || self.window.is_some_and(|w| {
+                // Superseded facts that were true during the window; never
+                // facts from after the reference time.
+                valid_to.is_some()
+                    && valid_from <= self.reference
+                    && w.overlaps(valid_from, valid_to)
+            })
+    }
+}
+
 /// Per-call vertex cache with visibility/temporal checks.
 struct Visible<'a> {
     kv: &'a dyn KvRead,
     scope: &'a ScopeSet,
-    temporal: TemporalFilter,
-    now: Micros,
+    admit: Admit,
     cache: HashMap<ObjectId, Option<VertexRecord>>,
 }
 
 impl<'a> Visible<'a> {
-    fn new(kv: &'a dyn KvRead, scope: &'a ScopeSet, temporal: TemporalFilter, now: Micros) -> Self {
+    fn new(kv: &'a dyn KvRead, scope: &'a ScopeSet, admit: Admit) -> Self {
         Visible {
             kv,
             scope,
-            temporal,
-            now,
+            admit,
             cache: HashMap::new(),
         }
     }
@@ -303,9 +371,10 @@ impl<'a> Visible<'a> {
         if let Some(v) = self.cache.get(id) {
             return Ok(v.clone());
         }
-        let v = get_vertex(self.kv, id)
-            .await?
-            .filter(|v| vertex_visible(v, self.scope, self.temporal, self.now));
+        let v = get_vertex(self.kv, id).await?.filter(|v| {
+            self.scope.can_read(&v.visibility, &v.owner)
+                && self.admit.admits(v.valid_from, v.valid_to)
+        });
         self.cache.insert(*id, v.clone());
         Ok(v)
     }
@@ -485,7 +554,7 @@ pub async fn keyword(
 ) -> Result<Vec<(VertexRecord, f64)>> {
     let now = bamboo_core::model::now_micros();
     let (cands, _) = bm25_candidates(kv, text, max_postings, budget).await?;
-    let mut vis = Visible::new(kv, scope, temporal, now);
+    let mut vis = Visible::new(kv, scope, Admit::new(temporal, now, now));
     let top = vis.top_visible(cands, k).await?;
     collect_records(&mut vis, top).await
 }
@@ -501,7 +570,7 @@ pub async fn vector(
 ) -> Result<Vec<(VertexRecord, f64)>> {
     let now = bamboo_core::model::now_micros();
     let (cands, _) = vector_candidates(kv, query, budget).await?;
-    let mut vis = Visible::new(kv, scope, temporal, now);
+    let mut vis = Visible::new(kv, scope, Admit::new(temporal, now, now));
     let top = vis.top_visible(cands, k).await?;
     collect_records(&mut vis, top).await
 }
@@ -549,7 +618,17 @@ pub async fn recall(
     let (bm_all, postings_scanned) = bm?;
     let (vec_all, vectors_scanned) = vc?;
 
-    let mut vis = Visible::new(kv, scope, temporal, now);
+    // Time phrases: a window (resolving "before / after <event>" through
+    // BM25) that widens admission and adds a ranking term.
+    let mut admit = Admit::new(temporal, now, reference);
+    let intent = match opts.time_phrases {
+        true => timephrase::parse(query_text, reference),
+        false => None,
+    };
+    if let Some(t) = &intent {
+        admit.window = time_window(kv, scope, admit, t, opts.max_postings_per_term, budget).await?;
+    }
+    let mut vis = Visible::new(kv, scope, admit);
     let bm_top = vis.top_visible(bm_all, opts.k_kw).await?;
     let vec_top = vis.top_visible(vec_all, opts.k_vec).await?;
     let bm_ids: Vec<ObjectId> = bm_top.iter().map(|x| x.0).collect();
@@ -582,7 +661,7 @@ pub async fn recall(
             let adj = hops(kv, id, Direction::Both, &[], MAX_HOPS_PER_VERTEX).await?;
             budget.charge(adj.len() as u64)?;
             for h in adj {
-                if !temporal.admits(h.header.valid_from, h.header.valid_to, now) {
+                if !admit.admits(h.header.valid_from, h.header.valid_to) {
                     continue;
                 }
                 if vis.get(&h.neighbor).await?.is_none() {
@@ -611,9 +690,21 @@ pub async fn recall(
             continue;
         }
         let rrf_norm = if max_rrf > 0.0 { s / max_rrf } else { 0.0 };
-        let age_days = (reference - v.valid_from) as f64 / 86_400_000_000.0;
-        let f = final_score(rrf_norm, age_days, v.confidence, &opts.weights);
+        // Recency is closeness to the time asked about: the query's window
+        // when it names one, the reference time otherwise.
+        let age = match admit.window {
+            Some(w) => w.gap(v.valid_from, v.valid_to),
+            None => reference - v.valid_from,
+        };
+        let age_days = age as f64 / timephrase::DAY as f64;
+        let mut f = final_score(rrf_norm, age_days, v.confidence, &opts.weights);
+        if let Some(w) = admit.window {
+            f += opts.w_time * w.proximity(v.valid_from, v.valid_to);
+        }
         ranked.push((v, f, *s));
+    }
+    if intent.as_ref().is_some_and(|t| t.prefer_latest) {
+        prefer_latest(&mut ranked, opts.w_latest);
     }
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
     let candidates = ranked.len();
@@ -632,13 +723,13 @@ pub async fn recall(
             .await?
             .iter()
             .any(|h| {
-                temporal.admits(h.header.valid_from, h.header.valid_to, now)
+                admit.admits(h.header.valid_from, h.header.valid_to)
                     && returned.contains(&h.neighbor)
             });
         if twin {
             continue;
         }
-        let (entities, sources) = context(kv, &mut vis, &v, temporal, now).await?;
+        let (entities, sources) = context(kv, &mut vis, &v).await?;
         let bytes =
             v.text().map(str::len).unwrap_or(0) + sources.iter().map(String::len).sum::<usize>();
         let tokens = estimate_tokens(bytes);
@@ -668,20 +759,68 @@ pub async fn recall(
     })
 }
 
+/// The window a time phrase names. An event bound ("before the migration")
+/// is placed at the `valid_from` of the best BM25 match for the event's words
+/// among the facts the caller can see; no match, no window.
+async fn time_window(
+    kv: &dyn KvRead,
+    scope: &ScopeSet,
+    admit: Admit,
+    t: &TimeIntent,
+    max_postings: usize,
+    budget: &ScanBudget,
+) -> Result<Option<TimeWindow>> {
+    if let Some(w) = t.window {
+        return Ok(Some(w));
+    }
+    let Some(e) = &t.event else {
+        return Ok(None);
+    };
+    let (cands, _) = bm25_candidates(kv, &e.words, max_postings, budget).await?;
+    let mut vis = Visible::new(kv, scope, admit);
+    for (id, _) in cands.into_iter().take(EVENT_LOOKUP) {
+        if let Some(v) = vis.get(&id).await? {
+            if v.has_label(FACT_LABEL) {
+                return Ok(e.window(v.valid_from, admit.reference));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// BM25 matches examined when placing an event bound.
+const EVENT_LOOKUP: usize = 64;
+
+/// "latest" / "current": add `w · newness`, where newness runs from 0 for
+/// the oldest candidate to 1 for the newest (by `valid_from`).
+fn prefer_latest(ranked: &mut [(VertexRecord, f64, f64)], w: f64) {
+    let lo = ranked.iter().map(|r| r.0.valid_from).min();
+    let hi = ranked.iter().map(|r| r.0.valid_from).max();
+    let (Some(lo), Some(hi)) = (lo, hi) else {
+        return;
+    };
+    if hi <= lo {
+        return;
+    }
+    let span = (hi - lo) as f64;
+    for r in ranked.iter_mut() {
+        r.1 += w * (r.0.valid_from - lo) as f64 / span;
+    }
+}
+
 /// Names of 1-hop `:Entity` neighbours and `source_uri`s of `[:FROM]->(:Episode)`.
 async fn context(
     kv: &dyn KvRead,
     vis: &mut Visible<'_>,
     v: &VertexRecord,
-    temporal: TemporalFilter,
-    now: Micros,
 ) -> Result<(Vec<String>, Vec<String>)> {
+    let admit = vis.admit;
     let mut entities = Vec::new();
     let mut sources = Vec::new();
     for h in hops(kv, &v.id, Direction::Both, &[], MAX_HOPS_PER_VERTEX).await? {
         // Provenance is historical: keep it even if the FROM edge was closed.
         let is_from = h.outgoing && h.rel_type == FROM;
-        if !is_from && !temporal.admits(h.header.valid_from, h.header.valid_to, now) {
+        if !is_from && !admit.admits(h.header.valid_from, h.header.valid_to) {
             continue;
         }
         if is_from {

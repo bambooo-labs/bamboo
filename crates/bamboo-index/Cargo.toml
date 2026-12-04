@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 bamboo-core.workspace = true
+chrono.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
