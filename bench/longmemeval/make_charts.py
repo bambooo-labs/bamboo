@@ -232,13 +232,14 @@ def half_chart(points, source, label, mode, t):
     bam = [(X(p["k"]), Y(p["bamboo"])) for p in pts]
     bm = [(X(p["k"]), Y(p["bm25"])) for p in pts]
     last = pts[-1]
-    # The gap in percentage points, from the rounded values shown so the
-    # labels agree: 96.4 - 85.2 = +11.2 pts.
-    gain = round(last["bamboo"] * 100, 1) - round(last["bm25"] * 100, 1)
+    # The gap in percentage points, from the rounded end values shown, so the
+    # gap label is exactly the difference of the two end labels.
+    gain = round(round(last["bamboo"] * 100, 1) - round(last["bm25"] * 100, 1), 1)
+    lead = f"{abs(gain):.1f} percentage points " + ("behind" if gain < 0 else "ahead")
     o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" '
          f'aria-label="Smooth line chart of Recall at k on LongMemEval-S. '
          + escape("; ".join(f"top {p['k']}: Bamboo {p['bamboo']*100:.1f}%, BM25 {p['bm25']*100:.1f}%" for p in pts))
-         + f". At top {last['k']}, Bamboo is {gain:.1f} percentage points ahead" + '">',
+         + f". At top {last['k']}, Bamboo is {lead}" + '">',
          f'<defs><linearGradient id="bamboo-{mode}" gradientUnits="userSpaceOnUse" x1="{left}" y1="0" x2="{right}" y2="0">'
          f'<stop offset="0" stop-color="{g[0]}"/><stop offset="0.45" stop-color="{g[1]}"/><stop offset="1" stop-color="{g[2]}"/>'
          f'</linearGradient></defs>',
@@ -264,10 +265,12 @@ def half_chart(points, source, label, mode, t):
         o.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.5" fill="{t["surface"]}" stroke="{t["muted"]}" stroke-width="1.5"/>')
     for i, (x, y) in enumerate(bam):
         o.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.5" fill="{t["surface"]}" stroke="{g[0] if i == 0 else g[1] if i < len(bam) - 1 else g[2]}" stroke-width="1.5"/>')
-    # the gap at the end of the lines: dotted connector + relative gain
+    # the gap at the end of the lines: dotted connector (top end to bottom end,
+    # whichever line is higher) + signed gain
     (xb, yb), (xm, ym) = bam[-1], bm[-1]
-    o.append(f'<line x1="{xb:.1f}" y1="{yb+8:.1f}" x2="{xm:.1f}" y2="{ym-8:.1f}" stroke="{t["ink"]}" stroke-width="2" stroke-dasharray="0.1 5" stroke-linecap="round"/>')
-    o.append(f'<text x="{xb-12:.1f}" y="{(yb + ym) / 2 + 6:.1f}" font-size="17" font-weight="600" fill="{t["ink"]}" text-anchor="end">+{gain:.1f} pts</text>')
+    (xh, yh), (xl, yl) = sorted([(xb, yb), (xm, ym)], key=lambda p: p[1])
+    o.append(f'<line x1="{xh:.1f}" y1="{yh+8:.1f}" x2="{xl:.1f}" y2="{yl-8:.1f}" stroke="{t["ink"]}" stroke-width="2" stroke-dasharray="0.1 5" stroke-linecap="round"/>')
+    o.append(f'<text x="{xb-12:.1f}" y="{(yb + ym) / 2 + 6:.1f}" font-size="17" font-weight="600" fill="{t["ink"]}" text-anchor="end">{gain:+.1f} pts</text>')
     # series names and end values
     o.append(f'<text x="{xb+14:.1f}" y="{yb+6:.1f}" font-size="16" font-weight="600" fill="{t["ink"]}">Bamboo {last["bamboo"]*100:.1f}%</text>')
     o.append(f'<text x="{xm+14:.1f}" y="{ym+6:.1f}" font-size="16" font-weight="600" fill="{t["ink2"]}">BM25 {last["bm25"]*100:.1f}%</text>')

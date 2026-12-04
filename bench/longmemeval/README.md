@@ -272,17 +272,14 @@ ollama pull nomic-embed-text            # with `ollama serve` running
 python embed_endpoint.py out/emb_nomic_session.bin out/corpus_session.jsonl --model nomic-embed-text
 ```
 
-Then run `baseline_dense.py`, `bamboo-bench --mode vector` and `--mode recall` with `--embeddings out/emb_nomic_session.bin`, and score as above.
-
-Recall_all at every cut-off from 1 to 30, for any set of rankings of the same corpus:
+Then run `baseline_dense.py` with `--embeddings out/emb_nomic_session.bin`, and give the nomic runs their own output names so the bge-base and OpenAI steps do not overwrite them:
 
 ```bash
-venv/bin/python recall_by_k.py /path/to/longmemeval out/corpus_session.jsonl results/recall_by_k.json \
-  bm25_longmemeval=out/baseline_bm25_session.jsonl \
-  bamboo_memory_keyword=out/bamboo_keyword_session.ranks.jsonl \
-  bamboo_memory_recall_hybrid_nomic=out/bamboo_hybrid_session.ranks.jsonl \
-  bamboo_memory_recall_hybrid_embeddinggemma=out/gemma_recall.ranks.jsonl
+../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/bamboo_vector_nomic_session.ranks.jsonl --mode vector --embeddings out/emb_nomic_session.bin --k 1000
+../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/bamboo_hybrid_nomic_session.ranks.jsonl --mode recall --embeddings out/emb_nomic_session.bin --k 1000
 ```
+
+Score both as above.
 
 With OpenAI embeddings instead (needs an OpenAI key with credits):
 
@@ -338,11 +335,25 @@ python embed_local.py out/emb_gemma.bin out/corpus_session.jsonl --model google/
     --max-bytes 2048 --threads 4 --batch 8 --stats out/stats_gemma.json
 ```
 
-Then `bamboo-bench --mode vector` and `--mode recall` with `--embeddings out/emb_gemma.bin --k 1000`, score each with `score.py`, and collect the runs with:
+Then rank and score both modes, and collect the runs:
 
 ```bash
+for m in vector recall; do
+  ../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/gemma_$m.ranks.jsonl --mode $m --embeddings out/emb_gemma.bin --k 1000
+  venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/gemma_$m.ranks.jsonl session out/gemma_$m
+done
 python bakeoff.py out/corpus_session.jsonl results/p2a-embeddinggemma.json --name embeddinggemma \
     --stats out/stats_gemma.json --run vector=out/gemma_vector --run recall=out/gemma_recall
+```
+
+Recall_all at every cut-off from 1 to 30 on the held-out questions (the README chart and the top-10 card), for any set of rankings of the same corpus:
+
+```bash
+venv/bin/python recall_by_k.py /path/to/longmemeval out/corpus_session.jsonl results/recall_by_k.json --split heldout \
+  bm25_longmemeval=out/baseline_bm25_session.jsonl \
+  bamboo_memory_keyword=out/bamboo_keyword_session.ranks.jsonl \
+  bamboo_memory_recall_hybrid_nomic=out/bamboo_hybrid_nomic_session.ranks.jsonl \
+  bamboo_memory_recall_hybrid_embeddinggemma=out/gemma_recall.ranks.jsonl
 ```
 
 The other models: `BAAI/bge-base-en-v1.5`, `nomic-ai/nomic-embed-text-v1.5`, `onnx-community/embeddinggemma-2-ONNX`. `embed_local.py` saves progress every 2,000 texts and resumes if it is run again.
@@ -358,7 +369,7 @@ The other models: `BAAI/bge-base-en-v1.5`, `nomic-ai/nomic-embed-text-v1.5`, `on
 | `embed_openai.py` | Embedding cache builder with the OpenAI API (de-duplicates texts, resumable, standard library only). |
 | `embed_local.py` | The same cache from a local ONNX embedding model (fastembed; default `BAAI/bge-base-en-v1.5`), no API key. |
 | `embed_endpoint.py` | The same cache from any OpenAI-compatible embeddings endpoint (Ollama, LM Studio, vLLM), called exactly as Bamboo's server-side embedder calls it. |
-| `recall_by_k.py` | Recall_all at every cut-off from 1 to 30 for several rankings, scored with `eval_utils.py` exactly as `score.py` does. |
+| `recall_by_k.py` | Recall_all at every cut-off from 1 to 30 for several rankings, on all, tuning or held-out questions, scored through `score.py`'s own `lme_common.score`. |
 | `baseline_dense.py` | Plain vector search: exact float32 cosine top-k, written as rankings for `score.py`. |
 | `lme_common.py` | Shared corpus construction and scoring helpers. |
 | `length_sweep.py` | Rebuilds each history at nested token budgets, always keeping the evidence sessions. |
