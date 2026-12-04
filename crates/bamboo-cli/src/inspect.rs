@@ -3,8 +3,8 @@
 
 use bamboo_core::keys::{render_key, Key};
 use bamboo_core::model::{
-    decode_doc_freq, decode_record, decode_seq, EdgeHopHeader, EdgeRecord, FtPosting, FtsStats,
-    IvfMeta, PartitionMeta, SchemaEntry, SuggestionRecord, TxOutcomeRecord, VertexRecord,
+    decode_doc_freq, decode_record, decode_seq, AuditRecord, EdgeHopHeader, EdgeRecord, FtPosting,
+    FtsStats, IvfMeta, PartitionMeta, SchemaEntry, SuggestionRecord, TxOutcomeRecord, VertexRecord,
 };
 
 fn json<T: serde::Serialize>(v: &T) -> String {
@@ -42,6 +42,7 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::CatalogMeta) => decode_record::<PartitionMeta>(value).map(|r| json(&r)),
         Ok(Key::CatalogSeq) => decode_seq(value).map(|s| format!("seq = {s}")),
         Ok(Key::Suggestion(_)) => decode_record::<SuggestionRecord>(value).map(|r| json(&r)),
+        Ok(Key::Audit(_)) => decode_record::<AuditRecord>(value).map(|r| json(&r)),
         Ok(Key::IvfMeta) => decode_record::<IvfMeta>(value).map(|r| json(&r)),
         Ok(Key::IvfCentroid { .. }) => Ok(format!("centre ({} dims)", value.len() / 4)),
         Ok(Key::IvfEntry { .. }) => Ok(format!("listed vector ({} bytes)", value.len())),
@@ -189,6 +190,29 @@ mod tests {
                 })
                 .unwrap(),
                 "\"text\":\"deploys go out on Tuesdays\"",
+            ),
+            (
+                key(Key::Audit(id)),
+                encode_record(&bamboo_core::model::AuditRecord {
+                    id,
+                    seq: 4,
+                    at: 0,
+                    actor: "alice".into(),
+                    action: "statement".into(),
+                    statement_sha256: None,
+                    idempotency_key: None,
+                    created: vec![],
+                    updated: vec![],
+                    deleted: vec![],
+                    ids_omitted: 0,
+                    nodes_created: 1,
+                    nodes_deleted: 0,
+                    relationships_created: 0,
+                    relationships_deleted: 0,
+                    properties_set: 0,
+                })
+                .unwrap(),
+                "\"actor\":\"alice\"",
             ),
             (
                 key(Key::IvfMeta),

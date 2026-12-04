@@ -244,6 +244,29 @@ Measured on a labelled set of 28 pairs with a bag-of-words test embedder, using 
 
 The rules prefer flags to merges: "Dan owns the search service" / "Dan owns the payments service" is flagged even though both can be true, and a person dismisses it. They miss rewordings that change many words ("monthly" / "every month") and values split into several words ("eu-west-1" / "us-east-1"). With a real embedding model, which pairs reach the rules depends on the model; this set has not been measured with one.
 
+### Audit trail
+
+Every committed write leaves one entry under `AU/`: who made it, when, what kind of write it was, and which objects it created, updated or deleted. The partition writer adds the entry to the same atomic batch as the change, so:
+
+* a write that fails, or is never committed, leaves no entry;
+* a write retried with the same idempotency key is answered from `TX/` and leaves exactly one entry;
+* entries cannot be edited or deleted: no statement, procedure or maintenance job writes under `AU/`, only the commit itself.
+
+| Field | Meaning |
+|---|---|
+| `actor` | The principal that ran the statement, or `system` for consolidation runs, vector-index builds and re-embedding |
+| `action` | `statement` (Cypher, including memory procedures), `admin` (index commands), `consolidate`, `vector-index` or `reembed` |
+| `statement_sha256` | SHA-256 of the Cypher text. The text itself is not kept, so the trail holds no memory content and deleting a memory leaves none of it behind |
+| `created`, `updated`, `deleted` | Ids of the vertices, relationships and suggestions the write touched (up to 10,000; the rest are counted in `ids_omitted`) |
+| `seq`, `at`, `idempotency_key` | The commit sequence, commit time and idempotency key |
+
+```cypher
+CALL memory.audit({object: $id}) YIELD at, actor, action, created, updated, deleted
+RETURN at, actor, action, created, updated, deleted
+```
+
+Options: `since`, `until` (times), `actor`, `object` (an id) and `limit` (100). Entries come newest first. Visibility is checked inside the scan: administrators see every entry, anyone else only entries for writes they made. Reads (`MATCH`, `memory.recall`, ...) are not recorded. The trail grows by one entry per write and is never compacted away; `memory.audit` scans it within the query's `max_scanned_keys` budget.
+
 ### HTTPS and sign-in
 
 **HTTPS.** With `--tls-cert` and `--tls-key` (PEM; or `BAMBOO_TLS_CERT` / `BAMBOO_TLS_KEY`, or `gateway.tls_cert` / `tls_key`), `serve` and `gateway` serve the HTTP API over TLS (rustls, aws-lc-rs) with HTTP/2 and HTTP/1.1 by ALPN, on the same `--http` address. The certificate file holds the full chain; `bamboo doctor` loads both files and warns when a non-loopback address serves plain HTTP. gRPC stays plaintext: keep it on a private network, or put a TLS proxy in front.
@@ -351,6 +374,7 @@ The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Re
 | `memory.approve(suggestion_id, fact)` | `node, id, suggestion` |
 | `memory.dismiss(suggestion_id)` | `id, dismissed` |
 | `memory.consolidate(options?)` | `action, kept, other, similarity, reason` (administrators; options: `dry_run`, `similarity`, `neighbours`, `batch`, `since`) |
+| `memory.audit(options?)` | `id, at, seq, actor, action, statement_sha256, idempotency_key, created, updated, deleted, ids_omitted` (options: `since`, `until`, `actor`, `object`, `limit`; see [Audit trail](#audit-trail)) |
 
   `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `w_rrf`, `w_recency`, `w_confidence`, `half_life_days`.
 
@@ -473,6 +497,7 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `VI/meta`, `VI/{version}/c/{cluster}` | Vector index: the active version and the one being built (`bincode`: model tag, dimensions, cluster count, vectors trained on), and each version's cluster centres (`f32` LE) |
 | `VI/{version}/l/{cluster}/{uuid}/{nnn}`, `VI/{version}/r/{uuid}/{nnn}` | A vector (piece `nnn`) listed in its cluster, with the same bytes as its `VEC/` entry, and which cluster it is in (`u32` LE), so changing or deleting it finds the listing. `version` is 16 hex digits, `cluster` 5 decimal digits |
 | `SG/{uuid}` | A suggested memory waiting for approval (`bincode`: owner, text, about, source, created and expiry times). Never searched or recalled. |
+| `AU/{uuid}` | Audit entry for one committed write, in the same batch as the write (`bincode`: seq, time, actor, action, statement SHA-256, idempotency key, ids created / updated / deleted, counts). Never edited. See [Audit trail](#audit-trail) |
 
 Key encoding rules:
 

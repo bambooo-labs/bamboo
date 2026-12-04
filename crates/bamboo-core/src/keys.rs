@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! Slash-delimited SlateDB key encoders/decoders for all 15 key prefixes.
+//! Slash-delimited SlateDB key encoders/decoders for all 16 key prefixes.
 //!
 //! | Prefix  | Format                                            |
 //! |---------|---------------------------------------------------|
@@ -16,6 +16,9 @@
 //! | `TX/`   | `TX/{idempotency_key}`                            |
 //! | `SC/`   | `SC/{kind}/{name}`                                |
 //! | `CAT/`  | `CAT/meta`, `CAT/seq`                             |
+//! | `SG/`   | `SG/{uuid}`                                       |
+//! | `VI/`   | `VI/meta`, `VI/{version}/…` (see [`Key`])          |
+//! | `AU/`   | `AU/{uuid}`                                       |
 //!
 //! Every UUID segment is the fixed 36-byte canonical encoding, so segments that
 //! may contain arbitrary bytes (sortable property values, idempotency keys) are
@@ -43,9 +46,11 @@ pub const P_CATALOG: &[u8] = b"CAT/";
 pub const P_SUGGESTION: &[u8] = b"SG/";
 /// IVF vector index: cluster centres and per-cluster vector lists.
 pub const P_VECTOR_INDEX: &[u8] = b"VI/";
+/// Audit trail: one entry per committed write batch, never edited.
+pub const P_AUDIT: &[u8] = b"AU/";
 
-/// All 15 prefixes, in declaration order.
-pub const ALL_PREFIXES: [&[u8]; 15] = [
+/// All 16 prefixes, in declaration order.
+pub const ALL_PREFIXES: [&[u8]; 16] = [
     P_VERTEX,
     P_EDGE,
     P_ADJ_OUT,
@@ -61,6 +66,7 @@ pub const ALL_PREFIXES: [&[u8]; 15] = [
     P_CATALOG,
     P_SUGGESTION,
     P_VECTOR_INDEX,
+    P_AUDIT,
 ];
 
 /// Maximum byte length of a label, relationship type, index name or term.
@@ -287,6 +293,8 @@ pub enum Key {
     CatalogMeta,
     /// A suggested memory waiting for approval: `SG/{uuid}`.
     Suggestion(ObjectId),
+    /// One committed write: `AU/{uuid}` (UUIDv7, so keys sort by time).
+    Audit(ObjectId),
     /// Which IVF index versions are active or being built: `VI/meta`.
     IvfMeta,
     /// A cluster centre: `VI/{version}/c/{cluster}`.
@@ -423,6 +431,10 @@ impl Key {
                 out.extend_from_slice(P_SUGGESTION);
                 push_id(&mut out, id);
             }
+            Key::Audit(id) => {
+                out.extend_from_slice(P_AUDIT);
+                push_id(&mut out, id);
+            }
             Key::IvfMeta => out.extend_from_slice(b"VI/meta"),
             Key::IvfCentroid { version, cluster } => {
                 check_cluster(*cluster)?;
@@ -554,6 +566,12 @@ impl Key {
                 return Err(bad("SG/ key has the wrong length"));
             }
             return Ok(Key::Suggestion(ObjectId::parse_bytes(r)?));
+        }
+        if let Some(r) = b.strip_prefix(P_AUDIT) {
+            if r.len() != OBJECT_ID_LEN {
+                return Err(bad("AU/ key has the wrong length"));
+            }
+            return Ok(Key::Audit(ObjectId::parse_bytes(r)?));
         }
         Err(bad(&format!("unrecognised key {}", render_key(b))))
     }
@@ -896,6 +914,7 @@ mod tests {
             Just(Key::CatalogMeta),
             Just(Key::CatalogSeq),
             arb_id().prop_map(Key::Suggestion),
+            arb_id().prop_map(Key::Audit),
             Just(Key::IvfMeta),
             (any::<u64>(), 0..MAX_IVF_CLUSTERS)
                 .prop_map(|(version, cluster)| Key::IvfCentroid { version, cluster }),

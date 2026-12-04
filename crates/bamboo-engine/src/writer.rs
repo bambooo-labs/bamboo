@@ -9,10 +9,14 @@
 //! * A commit is acknowledged only after SlateDB reports the batch durable in
 //!   the object store; timeouts surface as [`BambooError::OutcomeUnknown`] so
 //!   clients retry with the same idempotency key.
+//! * Every committed batch also carries its `AU/` audit entry
+//!   ([`crate::audit`]), so the trail and the change land together or not at
+//!   all.
 //! * Each commit carries an explicit, strictly increasing sequence number, so
 //!   the `TX/` record stores the exact `seq` of its own batch and readers can
 //!   use it as a read-your-writes barrier.
 
+use crate::audit::{AuditContext, AuditCounts};
 use crate::graph::{default_schema, load_schema, GraphTx, Schema, WriteStats};
 use crate::kv::KvRead;
 use bamboo_core::config::EngineConfig;
@@ -76,6 +80,8 @@ pub struct WriteTxn {
     _guard: OwnedMutexGuard<WriterState>,
     pub tx: GraphTx,
     idem: Option<IdempotencyKey>,
+    /// Who is writing and why, recorded in the batch's `AU/` entry.
+    pub audit: AuditContext,
 }
 
 impl std::fmt::Debug for WriteTxn {
@@ -316,6 +322,7 @@ impl PartitionWriter {
             _guard: guard,
             tx,
             idem,
+            audit: AuditContext::default(),
         })))
     }
 
@@ -328,6 +335,7 @@ impl PartitionWriter {
             _guard: mut guard,
             tx,
             idem,
+            audit,
         } = *txn;
         self.check_lease()?;
         let stats = tx.stats;
@@ -348,7 +356,25 @@ impl PartitionWriter {
         let mut batch = WriteBatch::new();
         // Visible-commit marker for readers' `min_seq` barrier (same batch, same seq).
         batch.put(Key::CatalogSeq.encode()?, encode_seq(seq));
-        for (k, v) in tx.into_pending() {
+        let pending = tx.into_pending();
+        let (audit_key, audit_value) = crate::audit::entry(
+            self.db.as_ref(),
+            &pending,
+            &audit,
+            seq,
+            committed_at,
+            idem.as_ref().map(|k| k.as_str().to_string()),
+            AuditCounts {
+                nodes_created: stats.nodes_created,
+                nodes_deleted: stats.nodes_deleted,
+                relationships_created: stats.relationships_created,
+                relationships_deleted: stats.relationships_deleted,
+                properties_set: stats.properties_set,
+            },
+        )
+        .await?;
+        batch.put(&audit_key, &audit_value);
+        for (k, v) in pending {
             match v {
                 Some(v) => batch.put(&k, &v),
                 None => batch.delete(&k),

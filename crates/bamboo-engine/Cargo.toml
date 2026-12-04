@@ -24,6 +24,7 @@ tracing.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

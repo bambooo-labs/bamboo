@@ -335,6 +335,7 @@ dependencies = [
  "futures",
  "proptest",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "slatedb",
