@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! Slash-delimited SlateDB key encoders/decoders for all 15 key prefixes.
+//! Slash-delimited SlateDB key encoders/decoders for all 16 key prefixes.
 //!
 //! | Prefix  | Format                                            |
 //! |---------|---------------------------------------------------|
@@ -11,11 +11,14 @@
 //! | `PI/`   | `PI/{index_name}/{sortable_val}/{uuid}`           |
 //! | `FT/`   | `FT/{term}/{uuid}`                                |
 //! | `FT$/`  | `FT$/{term}`                                      |
-//! | `FTS/`  | `FTS/stats`                                       |
+//! | `FTS/`  | `FTS/stats`, `FTS/version`                        |
 //! | `VEC/`  | `VEC/{uuid}`                                      |
 //! | `TX/`   | `TX/{idempotency_key}`                            |
 //! | `SC/`   | `SC/{kind}/{name}`                                |
 //! | `CAT/`  | `CAT/meta`, `CAT/seq`                             |
+//! | `SG/`   | `SG/{uuid}`                                       |
+//! | `VI/`   | `VI/meta`, `VI/{version}/…` (see [`Key`])          |
+//! | `AU/`   | `AU/t/{!seq}{uuid}`, `AU/a/{len}{actor}{!seq}{uuid}` |
 //!
 //! Every UUID segment is the fixed 36-byte canonical encoding, so segments that
 //! may contain arbitrary bytes (sortable property values, idempotency keys) are
@@ -43,9 +46,29 @@ pub const P_CATALOG: &[u8] = b"CAT/";
 pub const P_SUGGESTION: &[u8] = b"SG/";
 /// IVF vector index: cluster centres and per-cluster vector lists.
 pub const P_VECTOR_INDEX: &[u8] = b"VI/";
+/// Audit trail: one entry per committed write batch, never edited.
+pub const P_AUDIT: &[u8] = b"AU/";
+/// Audit entries, newest first: `AU/t/{!seq}{uuid}`.
+pub const P_AUDIT_TIME: &[u8] = b"AU/t/";
+/// Per-principal index of audit entries: `AU/a/{len}{actor}{!seq}{uuid}`.
+pub const P_AUDIT_ACTOR: &[u8] = b"AU/a/";
 
-/// All 15 prefixes, in declaration order.
-pub const ALL_PREFIXES: [&[u8]; 15] = [
+/// Longest principal name kept in an `AU/a/` key.
+pub const MAX_AUDIT_ACTOR_LEN: usize = u16::MAX as usize;
+
+/// Prefix of one principal's `AU/a/` entries.
+pub fn audit_actor_prefix(actor: &str) -> Result<Vec<u8>> {
+    let len = u16::try_from(actor.len())
+        .map_err(|_| BambooError::InvalidKey("audit actor is too long".into()))?;
+    let mut out = Vec::with_capacity(P_AUDIT_ACTOR.len() + 2 + actor.len());
+    out.extend_from_slice(P_AUDIT_ACTOR);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(actor.as_bytes());
+    Ok(out)
+}
+
+/// All 16 prefixes, in declaration order.
+pub const ALL_PREFIXES: [&[u8]; 16] = [
     P_VERTEX,
     P_EDGE,
     P_ADJ_OUT,
@@ -61,6 +84,7 @@ pub const ALL_PREFIXES: [&[u8]; 15] = [
     P_CATALOG,
     P_SUGGESTION,
     P_VECTOR_INDEX,
+    P_AUDIT,
 ];
 
 /// Maximum byte length of a label, relationship type, index name or term.
@@ -271,6 +295,11 @@ pub enum Key {
         term: String,
     },
     FtsStats,
+    /// Version of the text analysis the `FT/` entries were built with.
+    FtsVersion,
+    /// Present while entries of an older analysis are still being removed
+    /// after a keyword index rebuild; holds that older version.
+    FtsCleanup,
     /// The vector of a memory, or of its first piece.
     Vector(ObjectId),
     /// The vector of a later piece of a long memory (`piece >= 1`):
@@ -287,6 +316,21 @@ pub enum Key {
     CatalogMeta,
     /// A suggested memory waiting for approval: `SG/{uuid}`.
     Suggestion(ObjectId),
+    /// One audit entry: `AU/t/{!seq}{uuid}`, where `!seq` is the bitwise
+    /// complement of the commit sequence (8 bytes, big-endian), so a forward
+    /// scan reads the newest entries first.
+    Audit {
+        seq: u64,
+        id: ObjectId,
+    },
+    /// Index entry (empty value) pointing at the [`Key::Audit`] with the same
+    /// `seq` and `id`: `AU/a/{len}{actor}{!seq}{uuid}`, `len` the actor's
+    /// byte length (2 bytes, big-endian).
+    AuditByActor {
+        actor: String,
+        seq: u64,
+        id: ObjectId,
+    },
     /// Which IVF index versions are active or being built: `VI/meta`.
     IvfMeta,
     /// A cluster centre: `VI/{version}/c/{cluster}`.
@@ -392,6 +436,8 @@ impl Key {
                 out.extend_from_slice(term.as_bytes());
             }
             Key::FtsStats => out.extend_from_slice(b"FTS/stats"),
+            Key::FtsVersion => out.extend_from_slice(b"FTS/version"),
+            Key::FtsCleanup => out.extend_from_slice(b"FTS/cleanup"),
             Key::Vector(id) => {
                 out.extend_from_slice(P_VECTOR);
                 push_id(&mut out, id);
@@ -421,6 +467,16 @@ impl Key {
             Key::CatalogSeq => out.extend_from_slice(b"CAT/seq"),
             Key::Suggestion(id) => {
                 out.extend_from_slice(P_SUGGESTION);
+                push_id(&mut out, id);
+            }
+            Key::Audit { seq, id } => {
+                out.extend_from_slice(P_AUDIT_TIME);
+                out.extend_from_slice(&(!seq).to_be_bytes());
+                push_id(&mut out, id);
+            }
+            Key::AuditByActor { actor, seq, id } => {
+                out = audit_actor_prefix(actor)?;
+                out.extend_from_slice(&(!seq).to_be_bytes());
                 push_id(&mut out, id);
             }
             Key::IvfMeta => out.extend_from_slice(b"VI/meta"),
@@ -506,6 +562,12 @@ impl Key {
         if b == b"FTS/stats" {
             return Ok(Key::FtsStats);
         }
+        if b == b"FTS/version" {
+            return Ok(Key::FtsVersion);
+        }
+        if b == b"FTS/cleanup" {
+            return Ok(Key::FtsCleanup);
+        }
         if let Some(r) = b.strip_prefix(P_VECTOR) {
             if r.len() == OBJECT_ID_LEN {
                 return Ok(Key::Vector(ObjectId::parse_bytes(r)?));
@@ -555,8 +617,35 @@ impl Key {
             }
             return Ok(Key::Suggestion(ObjectId::parse_bytes(r)?));
         }
+        if let Some(r) = b.strip_prefix(P_AUDIT_TIME) {
+            let (seq, id) = audit_tail(r)?;
+            return Ok(Key::Audit { seq, id });
+        }
+        if let Some(r) = b.strip_prefix(P_AUDIT_ACTOR) {
+            let (len, rest) = r
+                .split_first_chunk::<2>()
+                .ok_or_else(|| bad("AU/a/ key too short"))?;
+            let len = usize::from(u16::from_be_bytes(*len));
+            let actor = rest.get(..len).ok_or_else(|| bad("AU/a/ key too short"))?;
+            let actor = std::str::from_utf8(actor)
+                .map_err(|_| bad("AU/a/ actor not UTF-8"))?
+                .to_string();
+            let (seq, id) = audit_tail(&rest[len..])?;
+            return Ok(Key::AuditByActor { actor, seq, id });
+        }
         Err(bad(&format!("unrecognised key {}", render_key(b))))
     }
+}
+
+/// `{!seq}{uuid}`, the end of both kinds of `AU/` key.
+fn audit_tail(r: &[u8]) -> Result<(u64, ObjectId)> {
+    let (seq, id) = r
+        .split_first_chunk::<8>()
+        .ok_or_else(|| bad("AU/ key has the wrong length"))?;
+    if id.len() != OBJECT_ID_LEN {
+        return Err(bad("AU/ key has the wrong length"));
+    }
+    Ok((!u64::from_be_bytes(*seq), ObjectId::parse_bytes(id)?))
 }
 
 fn bad(msg: &str) -> BambooError {
@@ -881,6 +970,8 @@ mod tests {
             (arb_token(), arb_id()).prop_map(|(term, id)| Key::Posting { term, id }),
             arb_token().prop_map(|term| Key::DocFreq { term }),
             Just(Key::FtsStats),
+            Just(Key::FtsVersion),
+            Just(Key::FtsCleanup),
             arb_id().prop_map(Key::Vector),
             (arb_id(), 1..=MAX_VECTOR_PIECE).prop_map(|(id, piece)| Key::VectorPiece { id, piece }),
             "[ -~]{1,64}".prop_map(|s| Key::Tx(IdempotencyKey::new(s).unwrap())),
@@ -896,6 +987,9 @@ mod tests {
             Just(Key::CatalogMeta),
             Just(Key::CatalogSeq),
             arb_id().prop_map(Key::Suggestion),
+            (any::<u64>(), arb_id()).prop_map(|(seq, id)| Key::Audit { seq, id }),
+            ("[ -~/\\u{e9}]{0,40}", any::<u64>(), arb_id())
+                .prop_map(|(actor, seq, id)| Key::AuditByActor { actor, seq, id }),
             Just(Key::IvfMeta),
             (any::<u64>(), 0..MAX_IVF_CLUSTERS)
                 .prop_map(|(version, cluster)| Key::IvfCentroid { version, cluster }),
@@ -1041,6 +1135,8 @@ mod tests {
             "FT$/err_504"
         );
         assert_eq!(Key::FtsStats.to_string(), "FTS/stats");
+        assert_eq!(Key::FtsVersion.to_string(), "FTS/version");
+        assert_eq!(Key::FtsCleanup.to_string(), "FTS/cleanup");
         assert_eq!(Key::CatalogMeta.to_string(), "CAT/meta");
         // FT/, FT$/ and FTS/ namespaces never overlap.
         assert!(!b"FT$/x".starts_with(P_POSTING));

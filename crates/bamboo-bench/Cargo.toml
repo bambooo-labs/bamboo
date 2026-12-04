@@ -12,9 +12,14 @@ description = "Retrieval benchmark harness for Bamboo (LongMemEval and similar c
 name = "bamboo-bench"
 path = "src/main.rs"
 
+[[bin]]
+name = "bm25-grid"
+path = "src/bin/bm25_grid.rs"
+
 [dependencies]
 bamboo-core.workspace = true
 bamboo-engine.workspace = true
+bamboo-index.workspace = true
 slatedb.workspace = true
 tokio.workspace = true
 futures.workspace = true

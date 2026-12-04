@@ -60,6 +60,7 @@ hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "s
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2", "stream"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+rust-stemmers = "1.2"
 clap = { version = "4.5", features = ["derive", "env"] }
 proptest = "1.5"
 tempfile = "3.14"

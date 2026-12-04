@@ -795,7 +795,8 @@ async fn admin_commands_and_index_seeks() {
     let r = q(&e, &alice(), "SHOW DATABASES", json!({})).await;
     assert_eq!(col(&r, "name"), vec![json!("part-01")]);
     let r = q(&e, &alice(), "SHOW PROCEDURES", json!({})).await;
-    assert_eq!(r.rows.len(), 9);
+    assert_eq!(r.rows.len(), 10);
+    assert!(col(&r, "name").contains(&json!("memory.audit")));
     let err = try_q(
         &e,
         &alice(),

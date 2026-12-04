@@ -23,7 +23,7 @@
 //!    linked `SAME_AS` to one already packed.
 
 use crate::embed::VectorModel;
-use crate::graph::{doc_freq, fts_stats, get_vertex, hops, postings, Direction};
+use crate::graph::{doc_freq, fts_header, get_vertex, hops, postings, Direction};
 use crate::ivf::IvfSearch;
 use crate::kv::{KvRead, ScanBudget};
 use crate::procedures::FROM;
@@ -31,7 +31,7 @@ use bamboo_core::error::{BambooError, Result};
 use bamboo_core::keys::{ivf_list_prefix, Key, P_VECTOR};
 use bamboo_core::model::{format_micros, Micros, TemporalFilter, Value, VertexRecord};
 use bamboo_core::{ObjectId, ScopeSet};
-use bamboo_index::bm25::{query_terms, Bm25Accumulator, Bm25Params};
+use bamboo_index::bm25::{query_terms, query_terms_version, Bm25Accumulator, Bm25Params};
 use bamboo_index::fusion::{final_score, rrf, RankWeights, RRF_K};
 use bamboo_index::timephrase::{self, TimeIntent, TimeWindow};
 use bamboo_index::vector::{encoded_model, QuantizedVec};
@@ -416,12 +416,14 @@ async fn bm25_scan(
     max_postings: usize,
     budget: &ScanBudget,
 ) -> Result<(Vec<(ObjectId, f64)>, usize, HashMap<String, u32>)> {
-    let terms = query_terms(text);
+    // Analyze the query as the index was built: a store a writer has not yet
+    // upgraded still holds unstemmed terms.
+    let (version, stats) = fts_header(kv).await?;
+    let terms = query_terms_version(text, version);
     let mut dfs = HashMap::new();
     if terms.is_empty() {
         return Ok((Vec::new(), 0, dfs));
     }
-    let stats = fts_stats(kv).await?;
     let mut acc = Bm25Accumulator::new(stats, Bm25Params::default());
     let mut scanned = 0;
     for t in terms {
