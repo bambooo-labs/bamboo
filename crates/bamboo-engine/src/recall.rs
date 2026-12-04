@@ -17,9 +17,7 @@
 //!    linked `SAME_AS` to one already packed.
 
 use crate::embed::VectorModel;
-use crate::graph::{
-    doc_freq, fts_stats, fts_version, get_vertex, hops, postings, vertex_visible, Direction,
-};
+use crate::graph::{doc_freq, fts_header, get_vertex, hops, postings, vertex_visible, Direction};
 use crate::ivf::IvfSearch;
 use crate::kv::{KvRead, ScanBudget};
 use crate::procedures::FROM;
@@ -340,11 +338,11 @@ async fn bm25_candidates(
 ) -> Result<(Vec<(ObjectId, f64)>, usize)> {
     // Analyze the query as the index was built: a store a writer has not yet
     // upgraded still holds unstemmed terms.
-    let terms = query_terms_version(text, fts_version(kv).await?);
+    let (version, stats) = fts_header(kv).await?;
+    let terms = query_terms_version(text, version);
     if terms.is_empty() {
         return Ok((Vec::new(), 0));
     }
-    let stats = fts_stats(kv).await?;
     let mut acc = Bm25Accumulator::new(stats, Bm25Params::default());
     let mut scanned = 0;
     for t in terms {

@@ -33,16 +33,31 @@ def in_split(position, split):
 
 
 def parse_args(argv):
-    split = "all"
-    if "--split" in argv:
-        i = argv.index("--split")
-        if i + 1 >= len(argv) or argv[i + 1] not in SPLITS:
-            raise SystemExit(f"--split takes one of {', '.join(SPLITS)}")
-        split = argv[i + 1]
-        argv = argv[:i] + argv[i + 2 :]
-    if len(argv) < 5:
+    """Positional arguments and the split; `--split X` and `--split=X` are
+    accepted, and any other `--` option is refused rather than taken as a
+    positional argument."""
+    split, rest, i = None, [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--split" or a.startswith("--split="):
+            if split is not None:
+                raise SystemExit("--split is given twice")
+            if a == "--split":
+                i += 1
+                value = argv[i] if i < len(argv) else None
+            else:
+                value = a.partition("=")[2]
+            if value not in SPLITS:
+                raise SystemExit(f"--split takes one of {', '.join(SPLITS)}")
+            split = value
+        elif a.startswith("--"):
+            raise SystemExit(f"unknown option {a}\n{__doc__}")
+        else:
+            rest.append(a)
+        i += 1
+    if len(rest) < 5:
         raise SystemExit(__doc__)
-    return argv, split
+    return rest, split or "all"
 
 
 def main():

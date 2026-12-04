@@ -14,6 +14,7 @@
 //! ([`tokenize_version`]).
 
 use rust_stemmers::{Algorithm, Stemmer};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 /// Version of the analysis below, stored at `FTS/version`. Stores written with
@@ -51,17 +52,22 @@ fn stemmer() -> &'static Stemmer {
 }
 
 /// Snowball English stem of a lowercase token made only of ASCII letters;
-/// any other token is returned unchanged.
-pub fn stem(token: &str) -> String {
+/// any other token, or one the stemmer leaves alone, is returned as is
+/// without a new allocation.
+pub fn stem(mut token: String) -> String {
     if token.is_empty() || !token.bytes().all(|b| b.is_ascii_lowercase()) {
-        return token.to_string();
+        return token;
     }
-    let s = stemmer().stem(token);
-    if s.is_empty() {
-        token.to_string()
-    } else {
-        s.into_owned()
-    }
+    // A stem that only drops a suffix comes back borrowed from the token:
+    // shorten the token in place instead of copying it.
+    let keep = match stemmer().stem(&token) {
+        Cow::Owned(s) if !s.is_empty() => return s,
+        Cow::Borrowed(s) if !s.is_empty() && s.as_ptr() == token.as_ptr() => s.len(),
+        Cow::Borrowed(s) if !s.is_empty() => return s.to_string(),
+        _ => token.len(),
+    };
+    token.truncate(keep);
+    token
 }
 
 /// Tokenize `text` into lowercase, stemmed terms, dropping stopwords.
@@ -82,7 +88,7 @@ pub fn tokenize_version(text: &str, version: u32) -> Vec<String> {
         if lower.len() > MAX_TERM_LEN || is_stopword(&lower) {
             continue;
         }
-        out.push(if version >= 2 { stem(&lower) } else { lower });
+        out.push(if version >= 2 { stem(lower) } else { lower });
     }
     out
 }
@@ -149,8 +155,11 @@ mod tests {
             tokenize("payments-api err_504 v1.2 2024 größe"),
             vec!["payments-api", "err_504", "v1.2", "2024", "größe"]
         );
-        assert_eq!(stem(""), "");
-        assert_eq!(stem("caf\u{e9}s"), "caf\u{e9}s");
+        assert_eq!(stem(String::new()), "");
+        assert_eq!(stem("caf\u{e9}s".into()), "caf\u{e9}s");
+        assert_eq!(stem("deployments".into()), "deploy");
+        assert_eq!(stem("running".into()), "run");
+        assert_eq!(stem("news".into()), "news");
     }
 
     #[test]

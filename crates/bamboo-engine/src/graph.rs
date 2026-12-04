@@ -12,8 +12,8 @@ use bamboo_core::error::{BambooError, Result};
 use bamboo_core::keys::{
     adj_in_prefix, adj_in_type_prefix, adj_out_prefix, adj_out_type_prefix, ivf_owner_prefix,
     label_prefix, posting_prefix, prop_index_prefix, prop_index_value_prefix, schema_prefix,
-    validate_token, vector_pieces_prefix, Key, SortableValue, P_DOC_FREQ, P_POSTING, P_SCHEMA,
-    P_VERTEX,
+    validate_token, vector_pieces_prefix, Key, SortableValue, P_DOC_FREQ, P_FTS, P_POSTING,
+    P_SCHEMA, P_VERTEX,
 };
 use bamboo_core::model::{
     decode_doc_freq, decode_record, decode_token_version, encode_doc_freq, encode_record,
@@ -166,8 +166,39 @@ pub async fn fts_version(kv: &dyn KvRead) -> Result<u32> {
     }
 }
 
+/// The text-analysis version and corpus statistics of the keyword index,
+/// read together in one scan of `FTS/`. Fails when the index was built by a
+/// newer analysis than this binary knows: querying or extending it with an
+/// older analysis would silently mix the two.
+pub async fn fts_header(kv: &dyn KvRead) -> Result<(u32, FtsStats)> {
+    let mut version = 1;
+    let mut stats = FtsStats::default();
+    for (k, v) in kv.scan_prefix(P_FTS, 8).await? {
+        match Key::decode(&k) {
+            Ok(Key::FtsVersion) => version = decode_token_version(&v)?,
+            Ok(Key::FtsStats) => stats = FtsStats::decode(&v)?,
+            _ => {}
+        }
+    }
+    check_token_version(version)?;
+    Ok((version, stats))
+}
+
+/// Refuse a keyword index built with a newer analysis than [`TOKEN_VERSION`].
+pub fn check_token_version(version: u32) -> Result<()> {
+    if version > TOKEN_VERSION {
+        return Err(BambooError::Config(format!(
+            "the keyword index was built with text analysis version {version}; this binary supports {TOKEN_VERSION}: upgrade it"
+        )));
+    }
+    Ok(())
+}
+
 /// Vertices (or index keys) per batch when [`fulltext_rebuild`] runs.
 pub const REBUILD_CHUNK: usize = 2_048;
+
+/// A progress line is logged every this many rebuild batches.
+const REBUILD_PROGRESS_EVERY: u64 = 256;
 
 /// What [`fulltext_rebuild`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -203,6 +234,7 @@ pub struct FulltextRebuild {
 pub async fn fulltext_rebuild(db: &slatedb::Db, chunk: usize) -> Result<Option<FulltextRebuild>> {
     let kv: &dyn KvRead = db;
     let from_version = fts_version(kv).await?;
+    check_token_version(from_version)?;
     let chunk = chunk.max(1);
     let mut report = FulltextRebuild {
         from_version,
@@ -213,6 +245,11 @@ pub async fn fulltext_rebuild(db: &slatedb::Db, chunk: usize) -> Result<Option<F
             .await?
             .then_some(report));
     }
+    tracing::info!(
+        from_version,
+        to_version = TOKEN_VERSION,
+        "rebuilding the keyword index for the current text analysis"
+    );
     let mut doc_freq: BTreeMap<String, u32> = BTreeMap::new();
     let mut stats = FtsStats::default();
 
@@ -281,10 +318,12 @@ pub async fn fulltext_rebuild(db: &slatedb::Db, chunk: usize) -> Result<Option<F
 }
 
 /// Step 4 of [`fulltext_rebuild`]: while `FTS/cleanup` names an older
-/// analysis, delete each vertex's postings that only that analysis produced,
-/// then document frequencies and postings of terms the current analysis
-/// never produces, and finally the marker. Every step is idempotent. `false`
-/// when there is no marker.
+/// analysis, delete each vertex's postings that the current analysis does not
+/// produce but that analysis or any later one before the current did (an
+/// earlier rebuild to an intermediate version may have been interrupted
+/// after writing some of its postings), then document frequencies and
+/// postings of terms the current analysis never produces, and finally the
+/// marker. Every step is idempotent. `false` when there is no marker.
 async fn fulltext_cleanup(
     db: &slatedb::Db,
     chunk: usize,
@@ -307,16 +346,19 @@ async fn fulltext_cleanup(
                 continue;
             };
             let new = DocTerms::analyze(text);
-            if let Some(old) = DocTerms::analyze_version(text, old_version) {
-                for term in old.terms.keys() {
-                    if !new.as_ref().is_some_and(|n| n.terms.contains_key(term)) {
-                        batch.delete(enc(Key::Posting {
-                            term: term.clone(),
-                            id: rec.id,
-                        })?);
-                        batch.flush_if_full(db, chunk, report).await?;
-                    }
+            let mut gone = BTreeSet::new();
+            for version in old_version..TOKEN_VERSION {
+                if let Some(old) = DocTerms::analyze_version(text, version) {
+                    gone.extend(
+                        old.terms
+                            .into_keys()
+                            .filter(|t| !new.as_ref().is_some_and(|n| n.terms.contains_key(t))),
+                    );
                 }
+            }
+            for term in gone {
+                batch.delete(enc(Key::Posting { term, id: rec.id })?);
+                batch.flush_if_full(db, chunk, report).await?;
             }
             if let Some(new) = new {
                 vocabulary.extend(new.terms.into_keys());
@@ -389,6 +431,12 @@ impl RebuildBatch {
         let handle = db.write(self.batch).await.map_err(map_slate_err)?;
         handle.await_durable().await.map_err(map_slate_err)?;
         report.batches += 1;
+        if report.batches.is_multiple_of(REBUILD_PROGRESS_EVERY) {
+            tracing::info!(
+                batches = report.batches,
+                "keyword index rebuild in progress"
+            );
+        }
         Ok(())
     }
 }

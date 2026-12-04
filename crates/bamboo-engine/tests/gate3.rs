@@ -994,6 +994,31 @@ async fn old_keyword_index_is_rebuilt_on_open() {
     assert!(db.get(&cleanup_key).await.unwrap().is_none());
     assert_eq!(keyword_index(db.as_ref()).await, expected);
     assert!(fulltext_rebuild(db.as_ref(), 1).await.unwrap().is_none());
+
+    // An index built by a newer analysis is refused, by queries and by the
+    // rebuild a writer runs on open, instead of being mixed with this one.
+    db.put(version_key.clone(), encode_token_version(TOKEN_VERSION + 1))
+        .await
+        .unwrap();
+    let err = keyword(
+        db.as_ref(),
+        &ScopeSet::new("agent"),
+        "Deployments",
+        10,
+        TemporalFilter::Current,
+        NO_LIMIT,
+        &ScanBudget::unlimited(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, BambooError::Config(m) if m.contains("text analysis version")),
+        "{err}"
+    );
+    assert!(fulltext_rebuild(db.as_ref(), 1).await.is_err());
+    db.put(version_key.clone(), encode_token_version(TOKEN_VERSION))
+        .await
+        .unwrap();
     drop(db);
     // A partition written by a newer format is refused, as an older binary
     // refuses this one now.
