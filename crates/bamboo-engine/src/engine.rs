@@ -321,22 +321,18 @@ impl Engine {
         let mut out = Vec::new();
         for (name, h) in &self.partitions {
             let Some(w) = &h.writer else { continue };
-            let mut txn = match w.begin(None).await? {
-                Begin::Fresh(t) => t,
-                Begin::Duplicate(_) => {
-                    return Err(BambooError::Internal(
-                        "a write without an idempotency key was reported as a duplicate".into(),
-                    ))
-                }
-            };
+            // Plan against committed data, without the write lock: planning
+            // scans every fact and searches its neighbours, which can take
+            // minutes on a large store. Writes carry on meanwhile.
+            let db = w.db();
             let ivf = crate::ivf::IvfSearch::choose(
-                txn.tx.ivf.as_deref(),
+                h.ivf.current(db.as_ref()).await?.as_deref(),
                 &self.cfg.vector_index,
                 self.cfg.default_vec_dims,
                 model.tag,
             );
-            let changes = crate::consolidate::plan(
-                &txn.tx,
+            let mut changes = crate::consolidate::plan(
+                db.as_ref(),
                 &scope,
                 &opts,
                 self.cfg.default_vec_dims,
@@ -345,6 +341,16 @@ impl Engine {
             )
             .await?;
             if !dry_run && !changes.is_empty() {
+                // A short transaction: re-check each pair, then apply.
+                let mut txn = match w.begin(None).await? {
+                    Begin::Fresh(t) => t,
+                    Begin::Duplicate(_) => {
+                        return Err(BambooError::Internal(
+                            "a write without an idempotency key was reported as a duplicate".into(),
+                        ))
+                    }
+                };
+                changes = crate::consolidate::still_valid(&txn.tx, &scope, changes).await?;
                 crate::consolidate::apply(&mut txn.tx, &scope, &changes).await?;
                 w.commit(txn, "{}".into()).await?;
             }

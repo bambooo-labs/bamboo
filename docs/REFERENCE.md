@@ -231,7 +231,7 @@ CALL memory.consolidate({dry_run: true}) YIELD action, kept, other, similarity, 
 RETURN action, kept, other, similarity, reason
 ```
 
-Options: `dry_run` (false), `similarity`, `neighbours`, `batch`, and `since` (only facts created from then on). A run computes its full change list before writing anything, so a dry run returns exactly the changes a real run makes, and the real run commits them in one atomic write. While enabled, the writer also runs it every `interval_secs` (3,600; 0 turns that off), each time over the facts created since the previous run.
+Options: `dry_run` (false), `similarity`, `neighbours`, `batch`, and `since` (only facts created from then on). A run computes its full change list before writing anything, so a dry run returns exactly the changes a real run makes, and the real run commits them in one atomic write. While enabled, the writer also runs it every `interval_secs` (3,600; 0 turns that off), each time over the facts created since the previous run. That background run plans against committed data without holding the write lock, so writes carry on while it searches; it then re-checks each pair in a short transaction and applies what still holds. A `CALL memory.consolidate` statement plans inside its own transaction, so writes to that partition wait until it finishes: on a large store, prefer the background run or a small `batch`.
 
 Measured on a labelled set of 28 pairs with a bag-of-words test embedder, using a low threshold (0.5) so that every pair and some unrelated ones reach the word rules (`cargo test -p bamboo-engine --test consolidation merge_precision -- --nocapture`):
 

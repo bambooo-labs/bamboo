@@ -197,6 +197,29 @@ pub async fn apply(tx: &mut GraphTx, scope: &ScopeSet, changes: &[Change]) -> Re
     Ok(())
 }
 
+/// The changes whose two memories are still current, in the same scope and
+/// not yet linked: a plan made outside the write transaction is re-checked
+/// inside it before anything is applied.
+pub async fn still_valid(
+    kv: &dyn KvRead,
+    scope: &ScopeSet,
+    changes: Vec<Change>,
+) -> Result<Vec<Change>> {
+    let mut out = Vec::with_capacity(changes.len());
+    for c in changes {
+        let (Some(a), Some(b)) = (
+            current_fact(kv, scope, &c.kept).await?,
+            current_fact(kv, scope, &c.other).await?,
+        ) else {
+            continue;
+        };
+        if same_scope(&a, &b) && !linked(kv, &c.kept, &c.other).await? {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
 async fn current_fact(
     kv: &dyn KvRead,
     scope: &ScopeSet,
