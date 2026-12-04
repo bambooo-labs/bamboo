@@ -115,7 +115,7 @@ An agent that cannot use tools can still get memory: put the result of `/v1/reca
 |---|---|
 | Use it from my own Python or TypeScript code | The [Python](sdk/python) and [TypeScript](sdk/typescript) libraries: `memory.remember(...)` and `memory.context(...)`. |
 | Add memory to an app that already uses OpenAI or Anthropic, without changing its code | Run `bamboo proxy` and point the app's API address at it. [How](docs/REFERENCE.md#memory-proxy) |
-| Search by meaning, not just matching words | Install [Ollama](https://ollama.com) (free, runs on your computer), run `ollama pull embeddinggemma`, then start with `BAMBOO_EMBEDDING_URL=ollama bamboo serve`. Or use `BAMBOO_EMBEDDING_URL=openai`. [How](docs/REFERENCE.md#text-only-memory-and-embeddings) |
+| Search by meaning, not just matching words | Install [Ollama](https://ollama.com) (free, runs on your computer), run `ollama pull embeddinggemma`, then start with `BAMBOO_EMBEDDING_URL=ollama bamboo serve`. [How](docs/REFERENCE.md#text-only-memory-and-embeddings) |
 | Keep memory in the cloud | `bamboo serve --storage r2://ACCOUNT_ID/my-bucket` (or `s3://my-bucket?region=us-east-1`), with your storage keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. [How](docs/REFERENCE.md#connection-strings) |
 | Share one memory with my team | Give each person or AI its own key with `bamboo token create <name>`, and start Bamboo with `--require-token`. [How](docs/REFERENCE.md#access-tokens) |
 | Connect ChatGPT or another online assistant | Run Bamboo on a public HTTPS address; the assistant signs in with your key. [How](docs/REFERENCE.md#https-and-sign-in) |
