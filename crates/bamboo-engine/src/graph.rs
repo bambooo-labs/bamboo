@@ -659,6 +659,18 @@ pub struct GraphTx {
     /// Vectors written (each piece counts), so the writer knows when the
     /// index may need retraining.
     pub vectors_written: u64,
+    /// Which object keys were created, and which removed as housekeeping,
+    /// so the audit entry needs no reads at commit.
+    objects: TxObjects,
+}
+
+/// Object keys (`V/`, `E/`, `SG/`) a [`GraphTx`] created with a fresh id, and
+/// those it deleted as housekeeping rather than on the caller's behalf (such
+/// as expired suggestions). Every other object key it writes existed before.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TxObjects {
+    pub created: BTreeSet<Vec<u8>>,
+    pub housekeeping: BTreeSet<Vec<u8>>,
 }
 
 impl std::fmt::Debug for GraphTx {
@@ -722,6 +734,7 @@ impl GraphTx {
             vector_tag: 0,
             ivf: None,
             vectors_written: 0,
+            objects: TxObjects::default(),
         }
     }
 
@@ -731,6 +744,19 @@ impl GraphTx {
 
     pub fn delete(&mut self, key: Vec<u8>) {
         self.overlay.insert(key, None);
+    }
+
+    /// Write the record of an object with a fresh id (it did not exist).
+    pub fn put_new(&mut self, key: Vec<u8>, value: impl Into<Bytes>) {
+        self.objects.created.insert(key.clone());
+        self.put(key, value);
+    }
+
+    /// Delete an object as housekeeping: the audit trail records it under
+    /// `system`, not under the caller.
+    pub fn delete_housekeeping(&mut self, key: Vec<u8>) {
+        self.objects.housekeeping.insert(key.clone());
+        self.delete(key);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -744,6 +770,12 @@ impl GraphTx {
 
     pub fn into_pending(self) -> BTreeMap<Vec<u8>, Option<Bytes>> {
         self.overlay
+    }
+
+    /// Pending mutations, with which object keys were created or removed as
+    /// housekeeping.
+    pub fn into_parts(self) -> (BTreeMap<Vec<u8>, Option<Bytes>>, TxObjects) {
+        (self.overlay, self.objects)
     }
 
     // ----- vertices --------------------------------------------------------
@@ -829,7 +861,12 @@ impl GraphTx {
         let old_text = old.and_then(|o| o.text());
         self.apply_text(&id, old_text, new.text()).await?;
         // Record
-        self.put(enc(Key::Vertex(id))?, encode_record(new)?);
+        let key = enc(Key::Vertex(id))?;
+        if old.is_none() {
+            self.put_new(key, encode_record(new)?);
+        } else {
+            self.put(key, encode_record(new)?);
+        }
         Ok(())
     }
 
@@ -1077,12 +1114,12 @@ impl GraphTx {
         for (k, v) in ne.properties {
             set_edge_property(&mut rec, &k, v)?;
         }
-        self.write_edge(&rec)?;
+        self.write_edge(&rec, true)?;
         self.stats.relationships_created += 1;
         Ok(rec)
     }
 
-    fn write_edge(&mut self, e: &EdgeRecord) -> Result<()> {
+    fn write_edge(&mut self, e: &EdgeRecord, fresh: bool) -> Result<()> {
         let h = e.hop_header().encode().to_vec();
         self.put(
             enc(Key::AdjOut {
@@ -1102,7 +1139,12 @@ impl GraphTx {
             })?,
             h,
         );
-        self.put(enc(Key::Edge(e.id))?, encode_record(e)?);
+        let key = enc(Key::Edge(e.id))?;
+        if fresh {
+            self.put_new(key, encode_record(e)?);
+        } else {
+            self.put(key, encode_record(e)?);
+        }
         Ok(())
     }
 
@@ -1118,7 +1160,7 @@ impl GraphTx {
                 "relationship endpoints and type are immutable".into(),
             ));
         }
-        self.write_edge(new)
+        self.write_edge(new, false)
     }
 
     pub async fn delete_edge(&mut self, id: &ObjectId) -> Result<bool> {

@@ -494,10 +494,16 @@ pub struct AuditRecord {
     pub at: Micros,
     /// Principal that made the change, or `system` for maintenance.
     pub actor: String,
-    /// `statement`, `admin`, `consolidate`, `vector-index` or `reembed`.
+    /// `statement`, `admin`, `consolidate`, `vector-index`, `reembed` or
+    /// `housekeeping`.
     pub action: String,
+    /// Written by the server itself rather than for a principal. Only
+    /// administrators read these, whatever a principal is called.
+    pub maintenance: bool,
     /// SHA-256 (hex) of the Cypher text, when the write came from one. The
-    /// text itself is not kept, so the log holds no memory content.
+    /// text is not stored, but the hash is unsalted and parameters are not
+    /// hashed, so a guessed statement with inline literals can be confirmed
+    /// against it.
     pub statement_sha256: Option<String>,
     pub idempotency_key: Option<String>,
     /// Vertices, relationships and suggestions created, updated and deleted

@@ -11,13 +11,23 @@
 //! * there is no way to edit or delete an entry: no statement, procedure or
 //!   maintenance job writes under `AU/` except the commit itself.
 //!
+//! Entries live at `AU/t/{!seq}{uuid}`, so a forward scan reads the newest
+//! first; entries made for a principal are also listed under
+//! `AU/a/{len}{actor}{!seq}{uuid}`. Objects a statement removes as
+//! housekeeping (expired suggestions) go into a second entry in the same
+//! batch, made by `system`, so the caller's entry names only what they
+//! changed.
+//!
 //! Entries are read with `CALL memory.audit(...)`. Visibility is checked
 //! inside the scan ([`list`]): administrators see every entry, anyone else
-//! only the entries for writes they made.
+//! only the entries for writes they made, read from their own `AU/a/` range.
+//! Reading pages through the keys and stops once `limit` entries match or
+//! an entry is older than `since`.
 
-use crate::kv::{KvRead, ScanBudget};
+use crate::graph::TxObjects;
+use crate::kv::KvRead;
 use bamboo_core::error::{BambooError, Result};
-use bamboo_core::keys::{Key, P_AUDIT};
+use bamboo_core::keys::{audit_actor_prefix, Key, P_AUDIT_TIME};
 use bamboo_core::model::{decode_record, encode_record, AuditRecord, Micros, AUDIT_MAX_IDS};
 use bamboo_core::{ObjectId, ScopeSet};
 use bytes::Bytes;
@@ -33,6 +43,8 @@ pub struct AuditContext {
     pub actor: String,
     pub action: String,
     pub statement_sha256: Option<String>,
+    /// The server's own maintenance (see [`AuditRecord::maintenance`]).
+    pub maintenance: bool,
 }
 
 impl Default for AuditContext {
@@ -49,6 +61,7 @@ impl AuditContext {
             actor: scope.principal.clone(),
             action: "statement".into(),
             statement_sha256: Some(sha256_hex(query)),
+            maintenance: false,
         }
     }
 
@@ -66,6 +79,7 @@ impl AuditContext {
             actor: SYSTEM_ACTOR.into(),
             action: action.into(),
             statement_sha256: None,
+            maintenance: true,
         }
     }
 }
@@ -89,66 +103,120 @@ pub struct AuditCounts {
     pub properties_set: u64,
 }
 
-/// Build the `AU/` entry for a batch about to commit: which vertices,
-/// relationships and suggestions `pending` creates, updates or deletes,
-/// compared with `base` (the committed state the batch applies to).
-#[allow(clippy::too_many_arguments)]
-pub async fn entry(
-    base: &dyn KvRead,
+/// Ids of the objects one entry lists.
+#[derive(Default)]
+struct Touched {
+    created: Vec<ObjectId>,
+    updated: Vec<ObjectId>,
+    deleted: Vec<ObjectId>,
+    omitted: u64,
+}
+
+impl Touched {
+    fn add(&mut self, id: ObjectId, existed: bool, kept: bool) {
+        if self.created.len() + self.updated.len() + self.deleted.len() >= AUDIT_MAX_IDS {
+            self.omitted += 1;
+            return;
+        }
+        match (existed, kept) {
+            (false, _) => self.created.push(id),
+            (true, true) => self.updated.push(id),
+            (true, false) => self.deleted.push(id),
+        }
+    }
+}
+
+/// Build the `AU/` keys for a batch about to commit: the entry for `ctx`
+/// listing which vertices, relationships and suggestions `pending` creates,
+/// updates or deletes (from `objects`, without reading the store), its
+/// `AU/a/` index key when it was made for a principal, and a `system`
+/// entry for objects removed as housekeeping, if any.
+pub fn entries(
     pending: &BTreeMap<Vec<u8>, Option<Bytes>>,
+    objects: &TxObjects,
     ctx: &AuditContext,
     seq: u64,
     at: Micros,
     idempotency_key: Option<String>,
     counts: AuditCounts,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    let (mut created, mut updated, mut deleted) = (Vec::new(), Vec::new(), Vec::new());
-    let mut omitted = 0u64;
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let (mut mine, mut swept) = (Touched::default(), Touched::default());
     for (k, v) in pending {
         let id = match Key::decode(k) {
             Ok(Key::Vertex(id) | Key::Edge(id) | Key::Suggestion(id)) => id,
             _ => continue,
         };
-        let existed = base.get(k).await?.is_some();
+        let existed = !objects.created.contains(k);
         if !existed && v.is_none() {
             // Created and deleted within the same statement: no trace left.
             continue;
         }
-        if created.len() + updated.len() + deleted.len() >= AUDIT_MAX_IDS {
-            omitted += 1;
-            continue;
-        }
-        match (existed, v.is_some()) {
-            (false, _) => created.push(id),
-            (true, true) => updated.push(id),
-            (true, false) => deleted.push(id),
+        if objects.housekeeping.contains(k) {
+            swept.add(id, existed, v.is_some());
+        } else {
+            mine.add(id, existed, v.is_some());
         }
     }
-    let rec = AuditRecord {
-        id: ObjectId::new(),
-        seq,
-        at,
-        actor: ctx.actor.clone(),
-        action: ctx.action.clone(),
-        statement_sha256: ctx.statement_sha256.clone(),
-        idempotency_key,
-        created,
-        updated,
-        deleted,
-        ids_omitted: omitted,
-        nodes_created: counts.nodes_created,
-        nodes_deleted: counts.nodes_deleted,
-        relationships_created: counts.relationships_created,
-        relationships_deleted: counts.relationships_deleted,
-        properties_set: counts.properties_set,
-    };
-    Ok((Key::Audit(rec.id).encode()?, encode_record(&rec)?))
+    let record =
+        |ctx: &AuditContext, t: Touched, idem: Option<String>, counts: AuditCounts| AuditRecord {
+            id: ObjectId::new(),
+            seq,
+            at,
+            actor: ctx.actor.clone(),
+            action: ctx.action.clone(),
+            maintenance: ctx.maintenance,
+            statement_sha256: ctx.statement_sha256.clone(),
+            idempotency_key: idem,
+            created: t.created,
+            updated: t.updated,
+            deleted: t.deleted,
+            ids_omitted: t.omitted,
+            nodes_created: counts.nodes_created,
+            nodes_deleted: counts.nodes_deleted,
+            relationships_created: counts.relationships_created,
+            relationships_deleted: counts.relationships_deleted,
+            properties_set: counts.properties_set,
+        };
+    let mut recs = Vec::with_capacity(2);
+    let has_swept = !(swept.created.is_empty()
+        && swept.updated.is_empty()
+        && swept.deleted.is_empty()
+        && swept.omitted == 0);
+    recs.push(record(ctx, mine, idempotency_key, counts));
+    if has_swept {
+        recs.push(record(
+            &AuditContext::system("housekeeping"),
+            swept,
+            None,
+            AuditCounts::default(),
+        ));
+    }
+    let mut out = Vec::with_capacity(3);
+    for rec in recs {
+        if !rec.maintenance {
+            out.push((
+                Key::AuditByActor {
+                    actor: rec.actor.clone(),
+                    seq,
+                    id: rec.id,
+                }
+                .encode()?,
+                Vec::new(),
+            ));
+        }
+        out.push((
+            Key::Audit { seq, id: rec.id }.encode()?,
+            encode_record(&rec)?,
+        ));
+    }
+    Ok(out)
 }
 
 /// Which entries `memory.audit` returns.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuditFilter {
-    /// Only entries at or after this time.
+    /// Only entries at or after this time. Entries are read newest first by
+    /// commit sequence, and reading stops at the first one older than this.
     pub since: Option<Micros>,
     /// Only entries before this time.
     pub until: Option<Micros>,
@@ -173,46 +241,89 @@ impl Default for AuditFilter {
 }
 
 /// Whether `scope` may see `rec`: administrators see every entry, anyone
-/// else only their own writes.
+/// else only writes made for them (never the server's maintenance, whatever
+/// the principal is called).
 pub fn can_read(scope: &ScopeSet, rec: &AuditRecord) -> bool {
-    scope.admin || rec.actor == scope.principal
+    scope.admin || (!rec.maintenance && rec.actor == scope.principal)
 }
 
+/// Keys read per page while listing: the first page holds `limit` keys, at
+/// most [`FIRST_PAGE`], and each later one twice as many, up to [`PAGE`].
+const FIRST_PAGE: usize = 16;
+const PAGE: usize = 256;
+
 /// Entries visible to `scope` that match `f`, newest first (by commit
-/// sequence). Every entry read is charged to `budget`.
-pub async fn list(
-    kv: &dyn KvRead,
-    scope: &ScopeSet,
-    f: &AuditFilter,
-    budget: &ScanBudget,
-) -> Result<Vec<AuditRecord>> {
-    let entries = kv
-        .scan_prefix(P_AUDIT, budget.remaining().saturating_add(1))
-        .await?;
-    budget.charge(entries.len() as u64)?;
+/// sequence). Non-administrators, and administrators filtering by a
+/// principal, read that principal's `AU/a/` range; otherwise `AU/t/` is
+/// read. Reading stops after `f.limit` matches or at the first entry older
+/// than `f.since`, so the cost depends on how far back the answer lies, not
+/// on the size of the trail. Scans are charged to `kv`'s budget, if any.
+pub async fn list(kv: &dyn KvRead, scope: &ScopeSet, f: &AuditFilter) -> Result<Vec<AuditRecord>> {
+    let by_actor = match (&f.actor, scope.admin) {
+        (Some(a), false) if *a != scope.principal => return Ok(Vec::new()),
+        (_, false) => Some(scope.principal.as_str()),
+        // `system` also names maintenance entries, which have no index.
+        (Some(a), true) if a != SYSTEM_ACTOR => Some(a.as_str()),
+        (_, true) => None,
+    };
+    let prefix = match by_actor {
+        Some(a) => audit_actor_prefix(a)?,
+        None => P_AUDIT_TIME.to_vec(),
+    };
     let mut out = Vec::new();
-    for (k, v) in entries {
-        let rec: AuditRecord = decode_record(&v).map_err(|e| {
-            BambooError::Codec(format!(
-                "audit entry {}: {e}",
-                bamboo_core::keys::render_key(&k)
-            ))
-        })?;
-        if !can_read(scope, &rec)
-            || f.since.is_some_and(|t| rec.at < t)
-            || f.until.is_some_and(|t| rec.at >= t)
-            || f.actor.as_ref().is_some_and(|a| *a != rec.actor)
-            || f.object.is_some_and(|o| {
-                !(rec.created.contains(&o) || rec.updated.contains(&o) || rec.deleted.contains(&o))
-            })
-        {
-            continue;
+    let mut after: Option<Bytes> = None;
+    let mut size = f.limit.clamp(1, FIRST_PAGE);
+    while out.len() < f.limit {
+        let page = kv.scan_range(&prefix, after.as_deref(), size).await?;
+        for (k, v) in &page {
+            let rec = match by_actor {
+                None => decode(k, v)?,
+                Some(_) => {
+                    let key = match Key::decode(k)? {
+                        Key::AuditByActor { seq, id, .. } => Key::Audit { seq, id }.encode()?,
+                        _ => continue,
+                    };
+                    match kv.get(&key).await? {
+                        Some(v) => decode(&key, &v)?,
+                        None => continue,
+                    }
+                }
+            };
+            if f.since.is_some_and(|t| rec.at < t) {
+                return Ok(out);
+            }
+            if !can_read(scope, &rec)
+                || f.until.is_some_and(|t| rec.at >= t)
+                || f.actor.as_ref().is_some_and(|a| *a != rec.actor)
+                || f.object.is_some_and(|o| {
+                    !(rec.created.contains(&o)
+                        || rec.updated.contains(&o)
+                        || rec.deleted.contains(&o))
+                })
+            {
+                continue;
+            }
+            out.push(rec);
+            if out.len() >= f.limit {
+                return Ok(out);
+            }
         }
-        out.push(rec);
+        match page.last() {
+            Some((k, _)) if page.len() == size => after = Some(k.clone()),
+            _ => break,
+        }
+        size = size.saturating_mul(2).min(PAGE);
     }
-    out.sort_by(|a, b| b.seq.cmp(&a.seq).then(b.id.cmp(&a.id)));
-    out.truncate(f.limit);
     Ok(out)
+}
+
+fn decode(k: &[u8], v: &[u8]) -> Result<AuditRecord> {
+    decode_record(v).map_err(|e| {
+        BambooError::Codec(format!(
+            "audit entry {}: {e}",
+            bamboo_core::keys::render_key(k)
+        ))
+    })
 }
 
 #[cfg(test)]

@@ -356,10 +356,10 @@ impl PartitionWriter {
         let mut batch = WriteBatch::new();
         // Visible-commit marker for readers' `min_seq` barrier (same batch, same seq).
         batch.put(Key::CatalogSeq.encode()?, encode_seq(seq));
-        let pending = tx.into_pending();
-        let (audit_key, audit_value) = crate::audit::entry(
-            self.db.as_ref(),
+        let (pending, objects) = tx.into_parts();
+        let audit_entries = crate::audit::entries(
             &pending,
+            &objects,
             &audit,
             seq,
             committed_at,
@@ -371,9 +371,10 @@ impl PartitionWriter {
                 relationships_deleted: stats.relationships_deleted,
                 properties_set: stats.properties_set,
             },
-        )
-        .await?;
-        batch.put(&audit_key, &audit_value);
+        )?;
+        for (k, v) in &audit_entries {
+            batch.put(k, v);
+        }
         for (k, v) in pending {
             match v {
                 Some(v) => batch.put(&k, &v),

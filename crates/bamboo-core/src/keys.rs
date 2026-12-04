@@ -18,7 +18,7 @@
 //! | `CAT/`  | `CAT/meta`, `CAT/seq`                             |
 //! | `SG/`   | `SG/{uuid}`                                       |
 //! | `VI/`   | `VI/meta`, `VI/{version}/…` (see [`Key`])          |
-//! | `AU/`   | `AU/{uuid}`                                       |
+//! | `AU/`   | `AU/t/{!seq}{uuid}`, `AU/a/{len}{actor}{!seq}{uuid}` |
 //!
 //! Every UUID segment is the fixed 36-byte canonical encoding, so segments that
 //! may contain arbitrary bytes (sortable property values, idempotency keys) are
@@ -48,6 +48,24 @@ pub const P_SUGGESTION: &[u8] = b"SG/";
 pub const P_VECTOR_INDEX: &[u8] = b"VI/";
 /// Audit trail: one entry per committed write batch, never edited.
 pub const P_AUDIT: &[u8] = b"AU/";
+/// Audit entries, newest first: `AU/t/{!seq}{uuid}`.
+pub const P_AUDIT_TIME: &[u8] = b"AU/t/";
+/// Per-principal index of audit entries: `AU/a/{len}{actor}{!seq}{uuid}`.
+pub const P_AUDIT_ACTOR: &[u8] = b"AU/a/";
+
+/// Longest principal name kept in an `AU/a/` key.
+pub const MAX_AUDIT_ACTOR_LEN: usize = u16::MAX as usize;
+
+/// Prefix of one principal's `AU/a/` entries.
+pub fn audit_actor_prefix(actor: &str) -> Result<Vec<u8>> {
+    let len = u16::try_from(actor.len())
+        .map_err(|_| BambooError::InvalidKey("audit actor is too long".into()))?;
+    let mut out = Vec::with_capacity(P_AUDIT_ACTOR.len() + 2 + actor.len());
+    out.extend_from_slice(P_AUDIT_ACTOR);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(actor.as_bytes());
+    Ok(out)
+}
 
 /// All 16 prefixes, in declaration order.
 pub const ALL_PREFIXES: [&[u8]; 16] = [
@@ -293,8 +311,21 @@ pub enum Key {
     CatalogMeta,
     /// A suggested memory waiting for approval: `SG/{uuid}`.
     Suggestion(ObjectId),
-    /// One committed write: `AU/{uuid}` (UUIDv7, so keys sort by time).
-    Audit(ObjectId),
+    /// One audit entry: `AU/t/{!seq}{uuid}`, where `!seq` is the bitwise
+    /// complement of the commit sequence (8 bytes, big-endian), so a forward
+    /// scan reads the newest entries first.
+    Audit {
+        seq: u64,
+        id: ObjectId,
+    },
+    /// Index entry (empty value) pointing at the [`Key::Audit`] with the same
+    /// `seq` and `id`: `AU/a/{len}{actor}{!seq}{uuid}`, `len` the actor's
+    /// byte length (2 bytes, big-endian).
+    AuditByActor {
+        actor: String,
+        seq: u64,
+        id: ObjectId,
+    },
     /// Which IVF index versions are active or being built: `VI/meta`.
     IvfMeta,
     /// A cluster centre: `VI/{version}/c/{cluster}`.
@@ -431,8 +462,14 @@ impl Key {
                 out.extend_from_slice(P_SUGGESTION);
                 push_id(&mut out, id);
             }
-            Key::Audit(id) => {
-                out.extend_from_slice(P_AUDIT);
+            Key::Audit { seq, id } => {
+                out.extend_from_slice(P_AUDIT_TIME);
+                out.extend_from_slice(&(!seq).to_be_bytes());
+                push_id(&mut out, id);
+            }
+            Key::AuditByActor { actor, seq, id } => {
+                out = audit_actor_prefix(actor)?;
+                out.extend_from_slice(&(!seq).to_be_bytes());
                 push_id(&mut out, id);
             }
             Key::IvfMeta => out.extend_from_slice(b"VI/meta"),
@@ -567,14 +604,35 @@ impl Key {
             }
             return Ok(Key::Suggestion(ObjectId::parse_bytes(r)?));
         }
-        if let Some(r) = b.strip_prefix(P_AUDIT) {
-            if r.len() != OBJECT_ID_LEN {
-                return Err(bad("AU/ key has the wrong length"));
-            }
-            return Ok(Key::Audit(ObjectId::parse_bytes(r)?));
+        if let Some(r) = b.strip_prefix(P_AUDIT_TIME) {
+            let (seq, id) = audit_tail(r)?;
+            return Ok(Key::Audit { seq, id });
+        }
+        if let Some(r) = b.strip_prefix(P_AUDIT_ACTOR) {
+            let (len, rest) = r
+                .split_first_chunk::<2>()
+                .ok_or_else(|| bad("AU/a/ key too short"))?;
+            let len = usize::from(u16::from_be_bytes(*len));
+            let actor = rest.get(..len).ok_or_else(|| bad("AU/a/ key too short"))?;
+            let actor = std::str::from_utf8(actor)
+                .map_err(|_| bad("AU/a/ actor not UTF-8"))?
+                .to_string();
+            let (seq, id) = audit_tail(&rest[len..])?;
+            return Ok(Key::AuditByActor { actor, seq, id });
         }
         Err(bad(&format!("unrecognised key {}", render_key(b))))
     }
+}
+
+/// `{!seq}{uuid}`, the end of both kinds of `AU/` key.
+fn audit_tail(r: &[u8]) -> Result<(u64, ObjectId)> {
+    let (seq, id) = r
+        .split_first_chunk::<8>()
+        .ok_or_else(|| bad("AU/ key has the wrong length"))?;
+    if id.len() != OBJECT_ID_LEN {
+        return Err(bad("AU/ key has the wrong length"));
+    }
+    Ok((!u64::from_be_bytes(*seq), ObjectId::parse_bytes(id)?))
 }
 
 fn bad(msg: &str) -> BambooError {
@@ -914,7 +972,9 @@ mod tests {
             Just(Key::CatalogMeta),
             Just(Key::CatalogSeq),
             arb_id().prop_map(Key::Suggestion),
-            arb_id().prop_map(Key::Audit),
+            (any::<u64>(), arb_id()).prop_map(|(seq, id)| Key::Audit { seq, id }),
+            ("[ -~/\\u{e9}]{0,40}", any::<u64>(), arb_id())
+                .prop_map(|(actor, seq, id)| Key::AuditByActor { actor, seq, id }),
             Just(Key::IvfMeta),
             (any::<u64>(), 0..MAX_IVF_CLUSTERS)
                 .prop_map(|(version, cluster)| Key::IvfCentroid { version, cluster }),

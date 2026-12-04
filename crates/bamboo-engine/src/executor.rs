@@ -1758,7 +1758,7 @@ impl<'a> Executor<'a> {
         let ids = |v: Vec<ObjectId>| {
             RtValue::List(v.iter().map(|i| RtValue::Str(i.as_string())).collect())
         };
-        Ok(list(&kv, &guard.scope, &f, &self.budget)
+        Ok(list(&kv, &guard.scope, &f)
             .await?
             .into_iter()
             .map(|r| {
@@ -1771,6 +1771,7 @@ impl<'a> Executor<'a> {
                 );
                 m.insert("actor", RtValue::Str(r.actor));
                 m.insert("action", RtValue::Str(r.action));
+                m.insert("maintenance", RtValue::Bool(r.maintenance));
                 m.insert(
                     "statement_sha256",
                     r.statement_sha256.map_or(RtValue::Null, RtValue::Str),

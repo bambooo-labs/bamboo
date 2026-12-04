@@ -182,6 +182,7 @@ impl Procedure {
                 "seq",
                 "actor",
                 "action",
+                "maintenance",
                 "statement_sha256",
                 "idempotency_key",
                 "created",
