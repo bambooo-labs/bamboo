@@ -1,0 +1,475 @@
+{
+ "description": "memory.recall on LongMemEval_S (cleaned), one document per session (user turns), with as_of set to each question's date (bamboo-bench --mode recall --k 1000 --as-of-query-time), against main as of the merge of pull request #8, before this change. 'keyword' runs without embeddings (BM25 seeds only); 'hybrid' adds local BAAI/bge-base-en-v1.5 embeddings (embed_local.py). The change reads time phrases in the question (w_time 0.3, w_latest 0.05). Scored with score.py, which uses LongMemEval's eval_utils.py. Fractions, as LongMemEval reports them.",
+ "split": "tune = questions at positions 0, 5, 10, ... of the prepared file (25 scored temporal-reasoning questions, 83 scored in all); heldout = the other 400 (102 scored temporal-reasoning, 336 in all). w_time and w_latest were chosen on tune only (weight_grid_tune below); heldout was not used to choose anything.",
+ "unchanged_without_a_time_phrase": "376 of the 500 questions contain no time phrase; for all 376 the rankings and scores are identical to main, in both keyword and hybrid runs. The other 124 contain one (windows, event bounds or 'latest' words), across all question types.",
+ "latency": "median memory.recall query time over all 500 questions, release build, 4 vCPUs, 4 questions in parallel, two runs each",
+ "systems": {
+  "main_keyword": {
+   "heldout": {
+    "temporal_reasoning": {
+     "scored_questions": 102,
+     "recall_any@1": 0.6471,
+     "recall_any@5": 0.7549,
+     "recall_all@5": 0.4706,
+     "recall_all@10": 0.598,
+     "ndcg_any@10": 0.6206
+    },
+    "all_types": {
+     "scored_questions": 336,
+     "recall_any@1": 0.6756,
+     "recall_any@5": 0.8899,
+     "recall_all@5": 0.6577,
+     "recall_all@10": 0.7768,
+     "ndcg_any@10": 0.7463
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.569,
+     "multi-session": 0.6875,
+     "single-session-assistant": 1.0,
+     "single-session-preference": 0.75,
+     "single-session-user": 1.0,
+     "temporal-reasoning": 0.4706
+    }
+   },
+   "tune": {
+    "temporal_reasoning": {
+     "scored_questions": 25,
+     "recall_any@1": 0.64,
+     "recall_any@5": 0.84,
+     "recall_all@5": 0.52,
+     "recall_all@10": 0.52,
+     "ndcg_any@10": 0.6547
+    },
+    "all_types": {
+     "scored_questions": 83,
+     "recall_any@1": 0.6024,
+     "recall_any@5": 0.9277,
+     "recall_all@5": 0.6747,
+     "recall_all@10": 0.759,
+     "ndcg_any@10": 0.7525
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.5714,
+     "multi-session": 0.72,
+     "single-session-preference": 0.6667,
+     "single-session-user": 1.0,
+     "temporal-reasoning": 0.52
+    }
+   },
+   "all": {
+    "temporal_reasoning": {
+     "scored_questions": 127,
+     "recall_any@1": 0.6457,
+     "recall_any@5": 0.7717,
+     "recall_all@5": 0.4803,
+     "recall_all@10": 0.5827,
+     "ndcg_any@10": 0.6273
+    },
+    "all_types": {
+     "scored_questions": 419,
+     "recall_any@1": 0.6611,
+     "recall_any@5": 0.8974,
+     "recall_all@5": 0.6611,
+     "recall_all@10": 0.7733,
+     "ndcg_any@10": 0.7475
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.5694,
+     "multi-session": 0.6942,
+     "single-session-assistant": 1.0,
+     "single-session-preference": 0.7333,
+     "single-session-user": 1.0,
+     "temporal-reasoning": 0.4803
+    }
+   },
+   "median_query_ms": [
+    3.26,
+    3.63
+   ]
+  },
+  "time_phrases_keyword": {
+   "heldout": {
+    "temporal_reasoning": {
+     "scored_questions": 102,
+     "recall_any@1": 0.6667,
+     "recall_any@5": 0.7745,
+     "recall_all@5": 0.4804,
+     "recall_all@10": 0.6176,
+     "ndcg_any@10": 0.6417
+    },
+    "all_types": {
+     "scored_questions": 336,
+     "recall_any@1": 0.6815,
+     "recall_any@5": 0.8899,
+     "recall_all@5": 0.6399,
+     "recall_all@10": 0.7679,
+     "ndcg_any@10": 0.7392
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.5345,
+     "multi-session": 0.6458,
+     "single-session-assistant": 1.0,
+     "single-session-preference": 0.75,
+     "single-session-user": 0.9804,
+     "temporal-reasoning": 0.4804
+    }
+   },
+   "tune": {
+    "temporal_reasoning": {
+     "scored_questions": 25,
+     "recall_any@1": 0.64,
+     "recall_any@5": 0.88,
+     "recall_all@5": 0.56,
+     "recall_all@10": 0.6,
+     "ndcg_any@10": 0.7021
+    },
+    "all_types": {
+     "scored_questions": 83,
+     "recall_any@1": 0.6265,
+     "recall_any@5": 0.9398,
+     "recall_all@5": 0.6988,
+     "recall_all@10": 0.7831,
+     "ndcg_any@10": 0.7688
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.5714,
+     "multi-session": 0.76,
+     "single-session-preference": 0.6667,
+     "single-session-user": 1.0,
+     "temporal-reasoning": 0.56
+    }
+   },
+   "all": {
+    "temporal_reasoning": {
+     "scored_questions": 127,
+     "recall_any@1": 0.6614,
+     "recall_any@5": 0.7953,
+     "recall_all@5": 0.4961,
+     "recall_all@10": 0.6142,
+     "ndcg_any@10": 0.6536
+    },
+    "all_types": {
+     "scored_questions": 419,
+     "recall_any@1": 0.6706,
+     "recall_any@5": 0.8998,
+     "recall_all@5": 0.6516,
+     "recall_all@10": 0.7709,
+     "ndcg_any@10": 0.745
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.5417,
+     "multi-session": 0.6694,
+     "single-session-assistant": 1.0,
+     "single-session-preference": 0.7333,
+     "single-session-user": 0.9844,
+     "temporal-reasoning": 0.4961
+    }
+   },
+   "median_query_ms": [
+    3.76,
+    2.9
+   ]
+  },
+  "main_hybrid": {
+   "heldout": {
+    "temporal_reasoning": {
+     "scored_questions": 102,
+     "recall_any@1": 0.6765,
+     "recall_any@5": 0.7941,
+     "recall_all@5": 0.5588,
+     "recall_all@10": 0.6471,
+     "ndcg_any@10": 0.6702
+    },
+    "all_types": {
+     "scored_questions": 336,
+     "recall_any@1": 0.7976,
+     "recall_any@5": 0.9196,
+     "recall_all@5": 0.7411,
+     "recall_all@10": 0.8363,
+     "ndcg_any@10": 0.8215
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.6897,
+     "multi-session": 0.7812,
+     "single-session-assistant": 1.0,
+     "single-session-preference": 0.875,
+     "single-session-user": 1.0,
+     "temporal-reasoning": 0.5588
+    }
+   },
+   "tune": {
+    "temporal_reasoning": {
+     "scored_questions": 25,
+     "recall_any@1": 0.76,
+     "recall_any@5": 0.84,
+     "recall_all@5": 0.52,
+     "recall_all@10": 0.6,
+     "ndcg_any@10": 0.6738
+    },
+    "all_types": {
+     "scored_questions": 83,
+     "recall_any@1": 0.759,
+     "recall_any@5": 0.9157,
+     "recall_all@5": 0.7108,
+     "recall_all@10": 0.7952,
+     "ndcg_any@10": 0.7934
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.5714,
+     "multi-session": 0.88,
+     "single-session-preference": 0.6667,
+     "single-session-user": 0.9231,
+     "temporal-reasoning": 0.52
+    }
+   },
+   "all": {
+    "temporal_reasoning": {
+     "scored_questions": 127,
+     "recall_any@1": 0.6929,
+     "recall_any@5": 0.8031,
+     "recall_all@5": 0.5512,
+     "recall_all@10": 0.6378,
+     "ndcg_any@10": 0.6709
+    },
+    "all_types": {
+     "scored_questions": 419,
+     "recall_any@1": 0.79,
+     "recall_any@5": 0.9189,
+     "recall_all@5": 0.7351,
+     "recall_all@10": 0.8282,
+     "ndcg_any@10": 0.816
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.6667,
+     "multi-session": 0.8017,
+     "single-session-assistant": 1.0,
+     "single-session-preference": 0.8333,
+     "single-session-user": 0.9844,
+     "temporal-reasoning": 0.5512
+    }
+   },
+   "median_query_ms": [
+    4.63,
+    4.75
+   ]
+  },
+  "time_phrases_hybrid": {
+   "heldout": {
+    "temporal_reasoning": {
+     "scored_questions": 102,
+     "recall_any@1": 0.7059,
+     "recall_any@5": 0.8235,
+     "recall_all@5": 0.5882,
+     "recall_all@10": 0.6667,
+     "ndcg_any@10": 0.6902
+    },
+    "all_types": {
+     "scored_questions": 336,
+     "recall_any@1": 0.7976,
+     "recall_any@5": 0.9256,
+     "recall_all@5": 0.7262,
+     "recall_all@10": 0.8244,
+     "ndcg_any@10": 0.8172
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.6207,
+     "multi-session": 0.75,
+     "single-session-assistant": 1.0,
+     "single-session-preference": 0.875,
+     "single-session-user": 0.9804,
+     "temporal-reasoning": 0.5882
+    }
+   },
+   "tune": {
+    "temporal_reasoning": {
+     "scored_questions": 25,
+     "recall_any@1": 0.8,
+     "recall_any@5": 0.88,
+     "recall_all@5": 0.56,
+     "recall_all@10": 0.6,
+     "ndcg_any@10": 0.6967
+    },
+    "all_types": {
+     "scored_questions": 83,
+     "recall_any@1": 0.7711,
+     "recall_any@5": 0.9277,
+     "recall_all@5": 0.7349,
+     "recall_all@10": 0.7952,
+     "ndcg_any@10": 0.7966
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.6429,
+     "multi-session": 0.88,
+     "single-session-preference": 0.6667,
+     "single-session-user": 0.9231,
+     "temporal-reasoning": 0.56
+    }
+   },
+   "all": {
+    "temporal_reasoning": {
+     "scored_questions": 127,
+     "recall_any@1": 0.7244,
+     "recall_any@5": 0.8346,
+     "recall_all@5": 0.5827,
+     "recall_all@10": 0.6535,
+     "ndcg_any@10": 0.6915
+    },
+    "all_types": {
+     "scored_questions": 419,
+     "recall_any@1": 0.7924,
+     "recall_any@5": 0.926,
+     "recall_all@5": 0.7279,
+     "recall_all@10": 0.8186,
+     "ndcg_any@10": 0.8131
+    },
+    "recall_all@5_by_type": {
+     "knowledge-update": 0.625,
+     "multi-session": 0.7769,
+     "single-session-assistant": 1.0,
+     "single-session-preference": 0.8333,
+     "single-session-user": 0.9688,
+     "temporal-reasoning": 0.5827
+    }
+   },
+   "median_query_ms": [
+    5.06,
+    4.65
+   ]
+  }
+ },
+ "weight_grid_tune": {
+  "description": "keyword runs over the tuning questions, scored with score.py --split tune; keys are w_time, then w_latest. Any w_latest lowers the all-types score because knowledge-update questions count as found only when both the old and the new session are retrieved; w_latest 0.05 is kept so that 'latest' still prefers the newest fact, and it leaves Recall_all@5 unchanged on tune.",
+  "w_time": {
+   "0": {
+    "0": {
+     "temporal_recall_all@5": 0.52,
+     "temporal_ndcg_any@10": 0.6621,
+     "all_recall_all@5": 0.6867,
+     "all_ndcg_any@10": 0.7649
+    },
+    "0.05": {
+     "temporal_recall_all@5": 0.52,
+     "temporal_ndcg_any@10": 0.6621,
+     "all_recall_all@5": 0.6867,
+     "all_ndcg_any@10": 0.7568
+    },
+    "0.1": {
+     "temporal_recall_all@5": 0.52,
+     "temporal_ndcg_any@10": 0.6621,
+     "all_recall_all@5": 0.6747,
+     "all_ndcg_any@10": 0.7481
+    },
+    "0.2": {
+     "temporal_recall_all@5": 0.52,
+     "temporal_ndcg_any@10": 0.6621,
+     "all_recall_all@5": 0.6506,
+     "all_ndcg_any@10": 0.7394
+    }
+   },
+   "0.1": {
+    "0": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.6821,
+     "all_recall_all@5": 0.6988,
+     "all_ndcg_any@10": 0.7709
+    },
+    "0.05": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.6821,
+     "all_recall_all@5": 0.6988,
+     "all_ndcg_any@10": 0.7628
+    },
+    "0.1": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.6821,
+     "all_recall_all@5": 0.6867,
+     "all_ndcg_any@10": 0.7541
+    },
+    "0.2": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.6821,
+     "all_recall_all@5": 0.6627,
+     "all_ndcg_any@10": 0.7455
+    }
+   },
+   "0.2": {
+    "0": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6988,
+     "all_ndcg_any@10": 0.7769
+    },
+    "0.05": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6988,
+     "all_ndcg_any@10": 0.7688
+    },
+    "0.1": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6867,
+     "all_ndcg_any@10": 0.7601
+    },
+    "0.2": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6627,
+     "all_ndcg_any@10": 0.7515
+    }
+   },
+   "0.3": {
+    "0": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6988,
+     "all_ndcg_any@10": 0.7769
+    },
+    "0.05": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6988,
+     "all_ndcg_any@10": 0.7688
+    },
+    "0.1": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6867,
+     "all_ndcg_any@10": 0.7601
+    },
+    "0.2": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6627,
+     "all_ndcg_any@10": 0.7515
+    }
+   },
+   "0.5": {
+    "0": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6867,
+     "all_ndcg_any@10": 0.7767
+    },
+    "0.05": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6867,
+     "all_ndcg_any@10": 0.7685
+    },
+    "0.1": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6747,
+     "all_ndcg_any@10": 0.7599
+    },
+    "0.2": {
+     "temporal_recall_all@5": 0.56,
+     "temporal_ndcg_any@10": 0.7021,
+     "all_recall_all@5": 0.6506,
+     "all_ndcg_any@10": 0.7512
+    }
+   }
+  }
+ }
+}

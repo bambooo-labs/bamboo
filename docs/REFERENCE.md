@@ -222,7 +222,7 @@ When the query names a window:
 * the recency term measures closeness to the window instead of to now;
 * `w_time · proximity` is added to the score: 1 inside the window, `exp(−gap / scale)` outside, with `scale` half the window's width (one day to 30 days).
 
-"Latest" adds `w_latest` times the fact's newness among the candidates (0 for the oldest, 1 for the newest). Questions that ask for a duration ("how many days ago …", "how long …") name no window. A query with no time phrase ranks exactly as with `time_phrases: false`. Options: `time_phrases` (default `true`), `w_time` (0.3), `w_latest` (0.1).
+"Latest" adds `w_latest` times the fact's newness among the candidates (0 for the oldest, 1 for the newest). Questions that ask for a duration ("how many days ago …", "how long …") name no window. A query with no time phrase ranks exactly as with `time_phrases: false`. Options: `time_phrases` (default `true`), `w_time` (0.3), `w_latest` (0.05).
 
 ### Suggested memories
 

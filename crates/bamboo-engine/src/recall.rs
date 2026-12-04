@@ -82,7 +82,7 @@ pub struct RecallOptions {
 /// Default `w_time`.
 pub const DEFAULT_W_TIME: f64 = 0.3;
 /// Default `w_latest`.
-pub const DEFAULT_W_LATEST: f64 = 0.1;
+pub const DEFAULT_W_LATEST: f64 = 0.05;
 
 impl Default for RecallOptions {
     fn default() -> Self {
