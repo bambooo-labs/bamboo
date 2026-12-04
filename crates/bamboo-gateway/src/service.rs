@@ -36,6 +36,10 @@ pub struct CypherCall {
     pub idempotency_key: Option<String>,
     pub temporal: TemporalFilter,
     pub min_seq: u64,
+    /// The vectors in `params` were made by this server's embedder, so they
+    /// are tagged with its model. Client-supplied vectors are stored
+    /// untagged.
+    pub server_vectors: bool,
 }
 
 /// Sequence observed/committed per partition.
@@ -147,6 +151,7 @@ impl QueryService for EngineService {
                     idempotency_key: call.idempotency_key,
                     temporal: call.temporal,
                     min_seq: call.min_seq,
+                    server_vectors: call.server_vectors,
                 },
             )
             .await?;

@@ -24,8 +24,8 @@ default_vec_dims  = 768
 # Server-side embeddings (off when url is empty). Presets: "ollama", "openai".
 # The API key is read only from BAMBOO_EMBEDDING_API_KEY.
 # [embedding]
-# url   = "ollama"                # http://127.0.0.1:11434/v1, model nomic-embed-text (768 dims)
-# model = "nomic-embed-text"
+# url   = "ollama"                # http://127.0.0.1:11434/v1, model embeddinggemma (768 dims)
+# model = "embeddinggemma"
 
 [gateway]
 http_listen       = "127.0.0.1:8080"

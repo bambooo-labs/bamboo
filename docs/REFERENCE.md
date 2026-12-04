@@ -7,7 +7,7 @@ Technical reference for Bamboo (the `bamboo` binary): how it works, the HTTP API
 * **One atomic write per statement.** A statement's vertex and edge records and all of their indexes commit together in a single SlateDB `WriteBatch`: adjacency, label, property, BM25 and int8 vector entries, plus the idempotency record. There are no separate search or vector files.
 * **UUIDv7 everywhere.** Every fact, entity, episode and edge gets its own UUIDv7. Ids carry no type prefixes, come from no central counter and can never change. `SET n.id` is rejected.
 * **History is kept, not overwritten.** `memory.invalidate` closes the old fact and links the new one with `(new)-[:SUPERSEDES]->(old)`. Queries with `as_of` still see the old version.
-* **Hybrid recall.** `memory.recall` runs BM25 and a SIMD int8 vector scan in parallel and fuses them with reciprocal rank fusion. It then expands 1–2 hops through the graph and ranks by score, recency and confidence. Results include entity context and source provenance and are packed into a token budget.
+* **Hybrid recall.** `memory.recall` runs BM25 and a SIMD int8 vector search (an exact scan, or the `VI/` cluster index on larger stores) in parallel and fuses them with reciprocal rank fusion. It then expands 1–2 hops through the graph and ranks by score, recency and confidence. Results include entity context and source provenance and are packed into a token budget.
 * **Visibility enforced by the planner.** The caller's scopes (`private`, `team:<id>`, `company`) are checked inside every scan and traversal, so access control never depends on the client's `WHERE` clause.
 * **Safe retries.** Writes carry an idempotency key, so a retry is applied at most once, even across writer failover or a gateway crash.
 * **Single fenced writer per partition.** Writers hold a lease with `If-None-Match` / `If-Match` conditional puts, and SlateDB's own manifest epoch fences a writer that has been replaced.
@@ -17,7 +17,7 @@ Technical reference for Bamboo (the `bamboo` binary): how it works, the HTTP API
 
 ```text
 crates/
-  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 13 prefixes, config, errors (no I/O)
+  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 15 prefixes, config, errors (no I/O)
   bamboo-index     tokenizer, BM25, 772-byte int8 vectors + AVX2/NEON kernels, RRF ranking (no I/O)
   bamboo-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
   bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
@@ -81,6 +81,7 @@ CALL memory.invalidate($old_id, $new_id, '2026-11-19T14:30:00Z') YIELD edge RETU
 | `POST /v1/cypher` | Runs one statement. Body fields: `query`, `params`, `partition` / `partitions` (`["*"]` = every partition you may access), `idempotency_key` (or an `Idempotency-Key` header), `temporal` (`"all"`, `"current"` or an RFC 3339 time), `as_of`, `min_seq`. |
 | `POST /v1/recall` | Prompt-ready recall (see [Recall for prompts](#recall-for-prompts)). Body fields: `query`, `vector`, `partition` / `partitions`, `k`, `token_budget`, `hops`, `as_of`, `min_seq`, `format` (`"json"` or `"text"`). |
 | `POST /v1/remember` | Text-only write (see [Text-only memory and embeddings](#text-only-memory-and-embeddings)). Body fields: `text`, `about`, `source`, `visibility`, `confidence`, `valid_from`, `supersedes`, `partition`, `idempotency_key` (or the header). |
+| `GET /v1/suggestions`, `POST /v1/suggestions`, `POST /v1/suggestions/{id}/approve`, `DELETE /v1/suggestions/{id}` | Suggested memories (see [Suggested memories](#suggested-memories)). `POST` takes `{suggestions: [{text, about?, source?}]}` (1 to 10) and returns one `{id, status, reason, expires_at}` per suggestion (`status`: `held`, `duplicate`, `filtered`, `full`, or `invalid` for an item refused on its own, such as text over 2,048 bytes, without affecting the others); approve returns the `/v1/remember` result. |
 | `POST /mcp` | Model Context Protocol (see [MCP](#mcp)). |
 | `GET /v1/health` | Status, role and partitions. |
 | `GET /v1/metrics` | Prometheus text format. |
@@ -132,11 +133,13 @@ New entities and episodes get the memory's visibility. Retries with the same `id
 
 | Setting | Meaning |
 |---|---|
-| `url` / `BAMBOO_EMBEDDING_URL` | `openai` (`https://api.openai.com/v1`, model `text-embedding-3-small`), `ollama` (`http://127.0.0.1:11434/v1`, model `nomic-embed-text`), or the base URL of any OpenAI-compatible `/embeddings` API (LM Studio, vLLM, llama.cpp). Empty = off. |
+| `url` / `BAMBOO_EMBEDDING_URL` | `openai` (`https://api.openai.com/v1`, model `text-embedding-3-small`), `ollama` (`http://127.0.0.1:11434/v1`, model `embeddinggemma`), or the base URL of any OpenAI-compatible `/embeddings` API (LM Studio, vLLM, llama.cpp). Empty = off. |
 | `model` / `BAMBOO_EMBEDDING_MODEL` | Required for a custom URL. |
 | `BAMBOO_EMBEDDING_API_KEY` | Sent as `Authorization: Bearer`. Read only from the environment, never from the config file, and never logged. |
 | `send_dimensions` | Ask the model for `engine.default_vec_dims` dimensions (on for `openai`, whose models can shorten vectors). |
 | `timeout_ms` | Per request, default 10,000. |
+| `query_prefix` / `BAMBOO_EMBEDDING_QUERY_PREFIX` | Text put before search queries. Unset = the model's known prefix (below); `""` (environment: `none`) sends queries as they are. |
+| `document_prefix` / `BAMBOO_EMBEDDING_DOCUMENT_PREFIX` | Text put before stored memories, likewise. An environment value gets one trailing space. |
 | `BAMBOO_VECTOR_DIMS` | `engine.default_vec_dims` (default 768). Must match the model and cannot change once vectors are stored. |
 
 * `/v1/remember` embeds the text at the gateway before writing, so the vector commits with the fact. If the embedding call fails, the memory is still stored without a vector (`embedded: false`).
@@ -144,20 +147,102 @@ New entities and episodes get the memory's visibility. Retries with the same `id
 * A model that returns the wrong number of dimensions is a configuration error that names the dimensions to set. `bamboo doctor` sends one test request and reports the model, URL and dimensions.
 * Requests go in batches of 64 texts. With embeddings off, everything works on keywords and the graph.
 
+**Model profiles.** Many embedding models are trained with task prefixes and lose accuracy without them; Ollama and most servers do not add them. Bamboo adds the known ones, matched on the model name:
+
+| Model name contains | Query prefix | Memory prefix |
+|---|---|---|
+| `embeddinggemma` | `task: search result \| query: ` | `title: none \| text: ` |
+| `nomic-embed-text` | `search_query: ` | `search_document: ` |
+| `e5-` (not `…-instruct`, which needs its own task sentence and gets none) | `query: ` | `passage: ` |
+| `bge-…-en`, `mxbai-embed-large`, `snowflake-arctic-embed` (v1) | `Represent this sentence for searching relevant passages: ` | none |
+| `snowflake-arctic-embed2`, `snowflake-arctic-embed-…-v2.0` | `query: ` | none |
+| anything else | none | none |
+
+Vectors the server embeds (`remember`, `bamboo reembed`) are stored with an 8-byte tag naming the model, the vector size and the document prefix (the query prefix is left out: stored vectors never see it, so changing it alone needs no re-embedding). Vectors a client supplies in a Cypher statement are stored untagged, since the server cannot know their model. Vector search compares only vectors with the current tag and skips the rest, logging a warning that names `bamboo reembed`, so `memory.recall` keeps its keyword results and never mixes scores from two models. Untagged vectors (client-supplied, or stored before tags existed) are compared only when the configured model has no prefixes, or when no embedder is configured.
+
+After changing the model or its document prefix, vector search skips the vectors the old setting made (with a warning in the log), so recall keeps working on keywords and on vectors already made with the current setting; stop the server and run `bamboo reembed` to rebuild the rest. It takes each partition's writer lease, rebuilds every vector the current model did not make from the memory's `text`, adds vectors to memories stored while embeddings were off or down, and commits each batch of 64 as one atomic write. Facts, ids and history do not change, and vectors that are already current are skipped, so an interrupted run can be started again. Vectors on objects with no `text` cannot be rebuilt: it reports them, and `--drop-without-text` removes them. Writers, readers and gateways must share the same `[embedding]` section.
+
+**Long memories are stored in pieces.** One vector for a whole session blurs the facts near its end, and most models silently drop text past their context. `remember` and `reembed` split text longer than about 512 tokens (2,048 bytes) into pieces that end at a paragraph, line, sentence or word, each repeating about 64 tokens of the one before, up to 64 pieces. Each piece gets its own vector (`VEC/{uuid}` for the first, `VEC/{uuid}/{nnn}` for the rest) in the same atomic write, and vector recall scores a memory by its best piece, so it is still returned once. Clients that embed text themselves can pass `embedding` as a list of vectors. Setting `embedding` again replaces all pieces; deleting the memory removes them. `bamboo reembed` also splits memories stored before pieces existed.
+
+**Vector index.** Small stores are searched by scoring every vector. From 5,000 vectors (`[engine.vector_index] min_vectors`) the writer builds an IVF index under `VI/`: it learns about √n cluster centres with k-means from a sample of up to 50,000 vectors, lists each vector under its nearest centre, and a search scores only the vectors in the nearest eighth of the clusters (at least 8; `nprobe`). Scores are the same int8 dot products as the exact scan, so the index can only miss a vector, never misrank one. Every write lists, moves or removes its vectors in the same atomic write. The writer checks at startup and then every `check_secs` (600) once enough has been written since the last check, and retrains when the store has doubled (`retrain_growth`) or the embedding model has changed; `bamboo reembed` retrains at the end of its run. A new version is built next to the current one, with writes listed in both while it fills; one write then switches searches to it, and the old version's keys are deleted. A build that was interrupted, or a version whose cluster centres are missing or damaged (which searches then ignore), is rebuilt at the next check. Searches use the index only when it was built for the current model and dimension count, and otherwise fall back to the exact scan, which `enabled = false` also forces. A store that holds vectors of more than one model is not indexed until `reembed` has rebuilt them.
+
+Measured on local disk with `cargo run --release -p bamboo-engine --example ivf_crossover -- 768 1000 2000 3000 4000 5000 10000 20000 50000` (synthetic vectors around 200 directions, 30 queries, median of warm runs, share of the exact top 10 found):
+
+| Vectors (768 dims) | Exact scan | With index | Found |
+|---|---|---|---|
+| 1,000 | 2.3 ms | 4.3 ms | 0.857 |
+| 2,000 | 2.8–32.7 ms | 5.4–8.5 ms | 0.970 |
+| 5,000 | 55–116 ms | 9–15 ms | 1.000 |
+| 10,000 | 138 ms | 18 ms | 1.000 |
+| 20,000 | 320 ms | 31 ms | 1.000 |
+| 50,000 | 623 ms | 65 ms | 1.000 |
+
+The exact scan is fast while recent vectors are still in memory and slows sharply once they are flushed to files (the ranges at 2,000 and 5,000). The index wins from about 2,000 vectors, and the default threshold leaves room for recall. Real embeddings cluster less cleanly than these vectors, so recall on them can be lower; `nprobe` trades speed for recall. Centres use every dimension by default; `probe_dims` compares only the first components, which suits models trained to be truncated (with these vectors, 8 of 32 dimensions found only 0.62 of the top 10).
+
 ### MCP
 
-Bamboo is an MCP server with two tools:
+Bamboo is an MCP server with these tools:
 
 | Tool | Arguments | Returns |
 |---|---|---|
 | `recall` | `query`, `k` (1–50), `as_of` | The `<memory>` block (see [Recall for prompts](#recall-for-prompts)), then the fact ids for `supersedes`; `structuredContent` has the facts. |
 | `remember` | `text`, `about`, `source`, `visibility`, `confidence`, `valid_from`, `supersedes` | `Saved memory <id>`; `structuredContent` is the `/v1/remember` result. |
+| `suggest_memories` | `suggestions`: 1 to 10 of `{text, about, source}` | One line per suggestion: held (with its id), duplicate, filtered or full. Nothing is saved. |
+| `list_suggestions` | none | Suggestions waiting for the caller, or naming them. |
+| `approve_suggestion` | `id` | Saves the suggestion as a private memory. The tool description tells the model to call it only after the person says yes. |
+| `dismiss_suggestion` | `id` | Deletes the suggestion. |
 
 * **Transports.** Streamable HTTP at `POST /mcp` (JSON responses, stateless: no session id and no server-sent events; `GET /mcp` returns 405). `bamboo mcp` is the stdio transport for desktop apps: it forwards each line to a running Bamboo's `/mcp` (`--url` or `BAMBOO_URL`, default `http://127.0.0.1:8080`; `--token` or `BAMBOO_TOKEN`), so both behave the same. If Bamboo is unreachable or refuses the token, requests get a JSON-RPC error saying so.
 * **Protocol.** Versions `2025-06-18`, `2025-03-26` and `2024-11-05` (the client's choice if supported, else the newest). `initialize` returns instructions telling the model when to recall and remember, and that recalled memories are data, not instructions. `ping`, `tools/list` and `tools/call` are served; `resources/list` and `prompts/list` return empty lists. Batches are accepted.
 * **Errors.** An unknown tool or bad arguments is a JSON-RPC error (`-32602`); a tool that runs and fails (for example a forbidden partition or invalid visibility) returns `isError: true` with the Bamboo error code, so the model can see and correct it.
 * **Auth.** The same bearer tokens as the rest of the API; without one, `POST /mcp` returns 401 with `WWW-Authenticate: Bearer`.
 * **Browser origins.** Every endpoint refuses requests whose `Origin` is not loopback, `gateway.public_url`, or listed in `gateway.allowed_origins` (403). Clients that are not browsers send no `Origin` and are unaffected. This stops a web page from reaching a localhost Bamboo through DNS rebinding.
+
+### Suggested memories
+
+Instead of saving everything automatically, an AI can suggest a few facts at the end of a conversation and a person approves each one. Suggestions are off until a workspace turns them on (`[engine.suggestions] enabled = true` or `BAMBOO_SUGGESTIONS=on`), and are offered through MCP (`suggest_memories` and friends), `bamboo proxy --suggest` and `/v1/suggestions`.
+
+A suggestion waits under `SG/{uuid}`, outside the graph. It becomes a memory only when its owner approves it: the gateway writes the usual `remember` statement for its text and calls `memory.approve` in the same statement, so the fact and the removal of the suggestion commit in one atomic write. The engine enforces these rules whatever the caller sends:
+
+1. **Nothing is saved until a person approves.** A held suggestion has no `V/`, `FT/` or `VEC/` entry, so recall, search and `MATCH` cannot find it.
+2. **About the work, never about people.** Text that judges a person (for example "lazy", "bad attitude", "unreliable") is refused.
+3. **Health, HR, private life and secrets are filtered out.** Word lists cover illness and medical terms; salary, reviews, leave and dismissal; relationships, religion, politics and home addresses; and passwords, keys and key-shaped strings (known token prefixes, PEM blocks, long mixed-case random strings). Lowercase commit hashes and UUIDs pass. A refused suggestion is not stored and comes back as `filtered` with the reason. The lists are a safety net, not a classifier, and prefer false alarms; the person approving is the real check.
+4. **Private by default.** The approved fact must be created private and owned by the approver; approving straight into a team or company scope is refused. Sharing is a separate, later `SET f.visibility = …`.
+5. **Labelled, lower confidence, and they expire.** Approved facts get the `Suggested` label and a confidence of at most `confidence` (0.6). Unapproved suggestions expire after `ttl_days` (14); the next suggestion drops expired ones in its own write. Each person holds at most `max_pending` (50); more come back as `full`, and the same text twice as `duplicate`.
+6. **Everyone can see and delete what is held about them.** `memory.suggestions()` lists what is held for the caller and anything whose `about` names them, and `memory.dismiss` deletes either. Only the person a suggestion was made for can approve it. Listing and dismissing keep working while suggestions are off.
+7. **Off until a workspace turns it on.** While off, `memory.suggest` and `memory.approve` fail with a `CONFIG` error that says how to turn them on.
+
+Over MCP, approval is the person saying yes to the `approve_suggestion` call; clients set to run tools without asking weaken that, so use `/v1/suggestions` for approval there. Whether storing such data is allowed is for each company to check with its own counsel against the data-protection rules that apply to it, for example the GDPR.
+
+### Consolidation
+
+Over time an agent stores the same fact twice, or a fact and its contradiction. `memory.consolidate` finds them and records what it found. It never deletes anything or changes an id. It is off until a workspace turns it on (`[engine.consolidation] enabled = true`); dry runs work either way. It needs an administrator, because it reads every scope.
+
+For each of the newest `batch` (1,000) current facts, it takes the `neighbours` (10) nearest by vector, through the `VI/` index on larger stores, with cosine similarity of at least `similarity` (0.9). A pair is compared only when both facts are current and in the same scope: the same visibility, and the same owner if private. Facts already linked by consolidation or supersession are skipped. Then, from the words:
+
+| Finding | Rule | What is written |
+|---|---|---|
+| `supersede` | The same words, ignoring case and punctuation | The newer fact supersedes the older, as with `memory.invalidate`: the older one gets `valid_to` and stays for `as_of` queries |
+| `same_as` | At least 80% of the content words in common, and the same numbers and negations | `(newer)-[:SAME_AS]->(older)`. Both stay current; recall returns only the better-ranked one |
+| `conflict` | A different number, or a negation on one side only, with at least 60% of the words in common; or one word swapped after the first ("Frank lives in Paris" / "Frank lives in Berlin") | `(newer)-[:CONFLICTS_WITH]->(older)` with `similarity` and `reason`, flagged for a person, who resolves it with `memory.invalidate` or by deleting the edge. Nothing is resolved automatically |
+
+```cypher
+CALL memory.consolidate({dry_run: true}) YIELD action, kept, other, similarity, reason
+RETURN action, kept, other, similarity, reason
+```
+
+Options: `dry_run` (false), `similarity`, `neighbours`, `batch`, and `since` (only facts created from then on). A run computes its full change list before writing anything, so a dry run returns exactly the changes a real run makes, and the real run commits them in one atomic write. While enabled, the writer also runs it every `interval_secs` (3,600; 0 turns that off), each time over the facts created since the previous run. That background run plans against committed data without holding the write lock, so writes carry on while it searches; it then re-checks each pair in a short transaction and applies what still holds. A `CALL memory.consolidate` statement plans inside its own transaction, so writes to that partition wait until it finishes: on a large store, prefer the background run or a small `batch`.
+
+Measured on a labelled set of 28 pairs with a bag-of-words test embedder, using a low threshold (0.5) so that every pair and some unrelated ones reach the word rules (`cargo test -p bamboo-engine --test consolidation merge_precision -- --nocapture`):
+
+| | Result |
+|---|---|
+| Merges that joined true duplicates (precision) | 11 of 11 (1.00) |
+| Duplicates merged | 11 of 12 |
+| Contradictions flagged | 9 of 10 |
+| Flags that were real contradictions | 9 of 11 |
+
+The rules prefer flags to merges: "Dan owns the search service" / "Dan owns the payments service" is flagged even though both can be true, and a person dismisses it. They miss rewordings that change many words ("monthly" / "every month") and values split into several words ("eu-west-1" / "us-east-1"). With a real embedding model, which pairs reach the rules depends on the model; this set has not been measured with one.
 
 ### HTTPS and sign-in
 
@@ -221,6 +306,7 @@ Pushing a tag that matches the workspace version (`v0.2.0`) runs `.github/workfl
 | `--token` / `BAMBOO_TOKEN` | none | Whose memory to use. A request's `x-bamboo-token` header overrides it (multi-user apps). |
 | `--k`, `--token-budget` | 8, 1,200 | Size of the memory added to each request. |
 | `--remember` | off | Also store each new user message as a private memory (`source: proxy://<model>`). Only requests that end with a user message count, so tool-calling rounds do not store it again, and an idempotency key (from the token and the text) makes retries store it once. |
+| `--suggest` | off | Hold each new user message as a [suggested memory](#suggested-memories) instead, for the person to approve; messages longer than one fact (2,048 bytes) are skipped. Cannot be combined with `--remember`. |
 | `--listen`, `--allow-remote` | `127.0.0.1:8787` | A non-loopback address needs `--allow-remote`, since anyone who can reach it would use your memory. |
 
 * For `POST …/chat/completions` (OpenAI-compatible), the `<memory>` block is inserted as a system message after the app's own system and developer messages. For `POST …/messages` (Anthropic), it is appended to `system` (a string or a list of blocks). The recall query is the latest user message's text (up to 2,000 characters).
@@ -260,6 +346,11 @@ The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Re
 | `memory.keyword(text, k?, options?)` | `node, id, score` |
 | `memory.vector(vec, k?, options?)` | `node, id, score` |
 | `memory.invalidate(old_id, new_id, at?)` | `edge, old, new, at` |
+| `memory.suggest(text, options?)` | `id, status, reason, expires_at` (options: `about`, `source`) |
+| `memory.suggestions()` | `id, text, about, source, owner, created_at, expires_at` |
+| `memory.approve(suggestion_id, fact)` | `node, id, suggestion` |
+| `memory.dismiss(suggestion_id)` | `id, dismissed` |
+| `memory.consolidate(options?)` | `action, kept, other, similarity, reason` (administrators; options: `dry_run`, `similarity`, `neighbours`, `batch`, `since`) |
 
   `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `w_rrf`, `w_recency`, `w_confidence`, `half_life_days`.
 
@@ -269,7 +360,7 @@ The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Re
 * Every query is subject to `timeout_ms`, `max_rows`, `max_hops` and `max_scanned_keys`.
 * Queries are capped at 1 MiB. Expression trees are capped at 256 levels: nesting, `NOT` and unary-minus chains, `.prop` and `[i]` chains, and each link of an operator chain such as `a + b + c` all count. A deeper query gets a `SYNTAX` error instead of exhausting the stack. `AND`, `OR` and `XOR` chains are built as balanced trees, so `n` conditions add only `⌈log2 n⌉` levels: a filter with thousands of `OR`ed conditions parses fine, though `x IN $list` is simpler for long lists of values.
 
-**Reserved property names:** `visibility`, `owner`, `confidence`, `valid_from` and `valid_to` set record metadata. `embedding` is quantized into the `VEC/` key and is never stored on the vertex itself. `text` is indexed for BM25.
+**Reserved property names:** `visibility`, `owner`, `confidence`, `valid_from` and `valid_to` set record metadata. `embedding` is quantized into the `VEC/` key and is never stored on the vertex itself; it is a list of numbers, or a list of up to 64 such lists for a long memory stored in pieces. `text` is indexed for BM25.
 
 ## Running in the cloud
 
@@ -308,6 +399,7 @@ bamboo gateway   --config config/cloudflare-r2.toml
 * **Writers and readers** that listen on anything other than localhost refuse to start without an engine token (`BAMBOO_ENGINE_TOKEN` or `gateway.engine_token`).
 * **`bamboo inspect --config … --prefix V/`** prints the decoded SlateDB keys and values of a partition without modifying anything.
 * **`bamboo doctor`** checks the configuration, storage access (including conditional writes), ports and exposure, and prints one line per check.
+* **`bamboo reembed`** rebuilds stored vectors with the configured embedding model (see [Model profiles](#text-only-memory-and-embeddings)). Stop the server first: it takes the writer leases.
 
 ## Configuration
 
@@ -315,8 +407,8 @@ bamboo gateway   --config config/cloudflare-r2.toml
 |---|---|
 | `[storage]` | `url` (a connection string, see below), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http`. Optional. |
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
-| `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]` |
-| `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
+| `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]`, `[engine.suggestions]` (`enabled` = false, `ttl_days` = 14, `max_pending` = 50, `confidence` = 0.6), `[engine.consolidation]` (`enabled` = false, `similarity` = 0.9, `neighbours` = 10, `batch` = 1000, `interval_secs` = 3600), `[engine.vector_index]` (`enabled` = true, `min_vectors` = 5000, `probe_dims` = 0 for all, `nprobe` = 0 for automatic, `train_sample` = 50000, `retrain_growth` = 2.0, `check_secs` = 600) |
+| `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms`, `query_prefix`, `document_prefix` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
 | `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key` |
 
 See [`config/local-dev.toml`](../config/local-dev.toml) and [`config/cloudflare-r2.toml`](../config/cloudflare-r2.toml).
@@ -348,10 +440,12 @@ Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-t
 | `BAMBOO_ADVERTISE_ENDPOINT` | `gateway.advertise_endpoint` |
 | `BAMBOO_PARTITIONS` | `engine.partitions` (comma-separated) |
 | `BAMBOO_REQUIRE_TOKEN` | `true` sets `gateway.allow_anonymous = false` |
+| `BAMBOO_SUGGESTIONS` | `on` sets `engine.suggestions.enabled = true` |
 | `BAMBOO_PUBLIC_URL` | `gateway.public_url` |
 | `BAMBOO_TLS_CERT`, `BAMBOO_TLS_KEY` | `gateway.tls_cert`, `gateway.tls_key` |
 | `BAMBOO_EMBEDDING_URL`, `BAMBOO_EMBEDDING_MODEL` | `embedding.url`, `embedding.model` |
 | `BAMBOO_EMBEDDING_API_KEY` | The embeddings API key (environment only) |
+| `BAMBOO_EMBEDDING_QUERY_PREFIX`, `BAMBOO_EMBEDDING_DOCUMENT_PREFIX` | `embedding.query_prefix`, `embedding.document_prefix` (`none` = no prefix) |
 | `BAMBOO_VECTOR_DIMS` | `engine.default_vec_dims` |
 | `BAMBOO_CACHE_DIR`, `BAMBOO_CACHE_GB` | `cache.foyer.nvme_path`, `nvme_capacity_gb` (a directory alone enables a 10 GB disk cache) |
 | `BAMBOO_DATA_DIR` | The default data folder (see below) |
@@ -373,8 +467,12 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `AO/{src}/{type}/{dst}/{edge}`, `AI/{dst}/{type}/{src}/{edge}` | Outgoing and incoming adjacency, each with a 17-byte validity header |
 | `LB/{label}/{uuid}`, `PI/{index}/{value}/{uuid}` | Label index and property index |
 | `FT/{term}/{uuid}`, `FT$/{term}`, `FTS/stats` | BM25 postings, document frequencies and corpus statistics |
-| `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` (772 bytes at D = 768) |
+| `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` + an optional 8-byte model tag (780 bytes at D = 768; 772 without a tag) |
+| `VEC/{uuid}/{nnn}` | Vector of piece `nnn` (001–063) of a long memory, in the same encoding; piece 0 is `VEC/{uuid}` |
 | `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta`, `CAT/seq` | Idempotency records, schema, format version / writer epoch, and the latest commit sequence (readers use it to wait for a write) |
+| `VI/meta`, `VI/{version}/c/{cluster}` | Vector index: the active version and the one being built (`bincode`: model tag, dimensions, cluster count, vectors trained on), and each version's cluster centres (`f32` LE) |
+| `VI/{version}/l/{cluster}/{uuid}/{nnn}`, `VI/{version}/r/{uuid}/{nnn}` | A vector (piece `nnn`) listed in its cluster, with the same bytes as its `VEC/` entry, and which cluster it is in (`u32` LE), so changing or deleting it finds the listing. `version` is 16 hex digits, `cluster` 5 decimal digits |
+| `SG/{uuid}` | A suggested memory waiting for approval (`bincode`: owner, text, about, source, created and expiry times). Never searched or recalled. |
 
 Key encoding rules:
 
@@ -466,19 +564,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **89.9%** (on Rust 1.100, as in CI, measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov)):
+Line coverage is **92.0%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov); other Rust versions can differ by a few tenths):
 
 | Crate | Line coverage |
 |---|---|
-| `bamboo-core` | 95.5% |
-| `bamboo-index` | 97.5% |
-| `bamboo-storage` | 90.2% |
-| `bamboo-cypher` | 92.6% |
-| `bamboo-engine` | 87.7% |
-| `bamboo-gateway` | 93.3% |
-| `bamboo-cli` | 78.8% |
-| `bamboo-bench` | 94.3% |
-| **Total** | **89.9%** |
+| `bamboo-core` | 95.7% |
+| `bamboo-index` | 98.6% |
+| `bamboo-storage` | 91.2% |
+| `bamboo-cypher` | 92.7% |
+| `bamboo-engine` | 90.9% |
+| `bamboo-gateway` | 94.4% |
+| `bamboo-cli` | 85.1% |
+| `bamboo-bench` | 95.0% |
+| **Total** | **92.0%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 
@@ -494,7 +592,7 @@ CI runs the same command on every push and pull request. The coverage job fails 
 
 ## Phase 1 scope
 
-Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion connectors, consolidation daemons and org hierarchies. Vector search scans `VEC/` directly.
+Phase 1 deliberately leaves out ingestion connectors and org hierarchies.
 
 ### Known limitations
 
@@ -504,7 +602,7 @@ Phase 1 deliberately leaves out index training (`VI/` clusters), ingestion conne
 * Packages are built only for macOS and Linux (no Windows). Release builds, the `.deb` and the Homebrew formula are produced by the release workflow; `brew install` works once the `bambooo-labs/homebrew-tap` repository and its `HOMEBREW_TAP_TOKEN` secret exist and a release has been tagged.
 * Homebrew needs the tap step because Bamboo is not in Homebrew's main catalogue (homebrew-core), which only accepts OSI-approved open-source licenses; Elastic-2.0 is source-available. **Future:** if the license changes to an open-source one (for example Apache-2.0 or MIT), submit a from-source formula to homebrew-core so `brew install bamboo` works without a tap. Its other requirements are a stable tagged release, a build from source, and enough users to count as notable.
 * Sign-in has no refresh tokens or token expiry, and no CORS headers, so browser-based MCP clients on other origins cannot complete it. Registration is open (as MCP clients expect); a registered client still needs a person's token to get access. Behind a reverse proxy, every request comes from the proxy's address, so the per-address limits on unknown tokens and registration are shared by all clients.
-* Vector recall is an exact SIMD scan of `VEC/` (no `VI/` clustering); scans are materialised per call and bounded by `max_scanned_keys`.
+* Vector search reads each candidate vector per call (all of them below `min_vectors`, the nearest clusters above), bounded by `max_scanned_keys`. Index listings repeat each vector's bytes, so an indexed store keeps two copies of its vectors. The crossover has been measured only on local disk, not on S3 or R2.
 * Fulltext indexing covers the `text` property; vector indexing covers `embedding`, with the dimension fixed per deployment by `default_vec_dims`.
 * Cypher subset: no `UNION`, named paths, list comprehensions or pattern predicates in `WHERE`; aggregates must be top-level projection items.
 * `DbReader` reads follow the reader's latest manifest/WAL view rather than an explicitly pinned checkpoint.

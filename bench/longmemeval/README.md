@@ -115,6 +115,27 @@ What this shows:
 
 Numbers are in `results/nomic_results.json`.
 
+## Choosing the default local embedding model
+
+Four models that run on a laptop CPU, each with the task prefixes Bamboo adds (`known_prefixes`), documents cut to Bamboo's 2,048-byte piece size, on the session corpus. Each ran as its Hugging Face ONNX build on 4 vCPUs (fastembed 0.9.1; EmbeddingGemma 2's 270M text model through ONNX Runtime, without its vision and audio encoders). Ollama's builds of the same models may differ slightly.
+
+Every fifth question in dataset order (83 scored) was used to choose; the other four in five (336 scored) were held out and give the table below. Recall_all@k: the share of questions whose evidence sessions are all in the top k.
+
+| Model | Vector top 5 | Vector top 10 | Hybrid top 5 | Hybrid top 10 | ms per question | Download | Peak memory |
+|---|---|---|---|---|---|---|---|
+| **EmbeddingGemma 1** (`embeddinggemma`, 300M) | **96.1%** | **99.4%** | **90.5%** | **96.1%** | 84.8 | 1,256 MB | 3.0 GB |
+| EmbeddingGemma 2 (text, 270M) | 89.9% | 96.7% | **90.5%** | 95.8% | 43.2 | 1,117 MB | 6.6 GB |
+| `bge-base-en-v1.5` | 91.4% | 96.1% | 89.0% | 94.9% | 25.2 | 219 MB | 2.6 GB |
+| `nomic-embed-text-v1.5` | 83.3% | 90.8% | 87.8% | 93.5% | 25.7 | 548 MB | 4.5 GB |
+
+Keywords alone (BM25) on the same held-out questions: 81.5% at top 5, 89.6% at top 10. "Hybrid" is `memory.recall` (BM25 and vectors fused). "ms per question" is the median time to embed one question on its own; peak memory is the embedding process while it embedded the corpus.
+
+- **EmbeddingGemma 1 is the default for `BAMBOO_EMBEDDING_URL=ollama`.** On the tuning questions it led vector search at top 5 and top 10 (92.8% / 98.8%, next best 89.2% / 95.2%) and tied for first in the hybrid (89.2% at top 5). It costs about 85 ms per question on CPU.
+- **With strong vectors, the hybrid ranks below vectors alone** (EmbeddingGemma 1: 90.5% against 96.1% at top 5). Fusing in BM25 helps the weaker nomic vectors and costs the stronger ones.
+- **Prefixes help nomic but do not close the gap:** 83.3% at top 5 with them, against 79.0% without in the earlier Ollama run.
+
+Numbers are in `results/p2a-*.json` (one file per model, plus `p2a-keyword.json`), each split into `tuning` and `heldout` and scored with LongMemEval's `eval_utils.py`.
+
 ## Recall vs conversation length
 
 How does retrieval hold up as history grows? `length_sweep.py` rebuilds every question's history at fixed token budgets. Each budget keeps all evidence sessions and fills the rest with the question's other sessions, in a fixed random order, so each budget is a superset of the smaller ones. The histories are sampled from `LongMemEval_M` (cleaned), whose full histories are about 1M tokens (counted with GPT-4o's tokenizer over every user and assistant message). Results are for one document per session, over the 419 scored questions; raw numbers are in `results/retrieval_results.json`.
@@ -288,6 +309,22 @@ OPENAI_API_KEY=... venv/bin/python qa/run_qa_compat.py --lme /path/to/longmemeva
   --out out/qa_deepseek_oracle --base-url https://api.deepseek.com --model deepseek-flash --reader-max-tokens 8000 --workers 8
 venv/bin/python qa/summarize_qa.py out/qa_deepseek/eval-results.jsonl data/longmemeval_s_cleaned.json "Bamboo + DeepSeek" out/qa_deepseek/summary.json
 ```
+
+### Embedding model comparison
+
+```bash
+python embed_local.py out/emb_gemma.bin out/corpus_session.jsonl --model google/embeddinggemma-300m \
+    --max-bytes 2048 --threads 4 --batch 8 --stats out/stats_gemma.json
+```
+
+Then `bamboo-bench --mode vector` and `--mode recall` with `--embeddings out/emb_gemma.bin --k 1000`, score each with `score.py`, and collect the runs with:
+
+```bash
+python bakeoff.py out/corpus_session.jsonl results/p2a-embeddinggemma.json --name embeddinggemma \
+    --stats out/stats_gemma.json --run vector=out/gemma_vector --run recall=out/gemma_recall
+```
+
+The other models: `BAAI/bge-base-en-v1.5`, `nomic-ai/nomic-embed-text-v1.5`, `onnx-community/embeddinggemma-2-ONNX`. `embed_local.py` saves progress every 2,000 texts and resumes if it is run again.
 
 ## Files
 

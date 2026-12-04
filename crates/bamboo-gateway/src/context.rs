@@ -144,6 +144,7 @@ pub async fn recall(
                     None => TemporalFilter::Current,
                 },
                 min_seq: call.min_seq,
+                server_vectors: false,
             },
         )
         .await?;

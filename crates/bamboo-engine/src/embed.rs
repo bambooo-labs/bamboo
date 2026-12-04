@@ -9,6 +9,7 @@
 use async_trait::async_trait;
 use bamboo_core::config::EmbeddingEndpoint;
 use bamboo_core::error::{BambooError, Result};
+use bamboo_index::pieces::{split_pieces, PIECE_OVERLAP_TOKENS, PIECE_TOKENS};
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -23,11 +24,24 @@ pub trait Embedder: Send + Sync + std::fmt::Debug {
     fn dims(&self) -> usize;
     /// Short description for logs and `doctor` (never includes a key).
     fn describe(&self) -> String;
-    /// One vector per text, in order.
+    /// One vector per text, in order, exactly as given (no prefixes).
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
+    /// Put before search queries ([`embed_query`]).
+    fn query_prefix(&self) -> &str {
+        ""
+    }
+    /// Put before stored memories ([`embed_documents`]).
+    fn document_prefix(&self) -> &str {
+        ""
+    }
+    /// Names the model, vector size and prefixes; stored with every vector.
+    /// `0` means unknown: vectors are then neither tagged nor checked.
+    fn model_tag(&self) -> u64 {
+        0
+    }
 }
 
-/// Embed one text.
+/// Embed one text exactly as given.
 pub async fn embed_one(e: &dyn Embedder, text: &str) -> Result<Vec<f32>> {
     e.embed(&[text.to_string()])
         .await?
@@ -35,11 +49,96 @@ pub async fn embed_one(e: &dyn Embedder, text: &str) -> Result<Vec<f32>> {
         .ok_or_else(|| BambooError::Unavailable("embedding service returned no vector".into()))
 }
 
+/// Embed a search query, with the model's query prefix.
+pub async fn embed_query(e: &dyn Embedder, text: &str) -> Result<Vec<f32>> {
+    embed_one(e, &format!("{}{text}", e.query_prefix())).await
+}
+
+/// Embed memories to store, with the model's document prefix.
+pub async fn embed_documents(e: &dyn Embedder, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    let p = e.document_prefix();
+    if p.is_empty() {
+        return e.embed(texts).await;
+    }
+    let prefixed: Vec<String> = texts.iter().map(|t| format!("{p}{t}")).collect();
+    e.embed(&prefixed).await
+}
+
+/// Embed one memory to store, with the model's document prefix.
+pub async fn embed_document(e: &dyn Embedder, text: &str) -> Result<Vec<f32>> {
+    embed_documents(e, &[text.to_string()])
+        .await?
+        .pop()
+        .ok_or_else(|| BambooError::Unavailable("embedding service returned no vector".into()))
+}
+
+/// Split each memory into pieces ([`bamboo_index::pieces`]) and embed them
+/// all in one request. Returns one list of piece vectors per text.
+pub async fn embed_pieces(e: &dyn Embedder, texts: &[String]) -> Result<Vec<Vec<Vec<f32>>>> {
+    let split: Vec<Vec<&str>> = texts
+        .iter()
+        .map(|t| split_pieces(t, PIECE_TOKENS, PIECE_OVERLAP_TOKENS))
+        .collect();
+    let flat: Vec<String> = split.iter().flatten().map(|p| p.to_string()).collect();
+    let vectors = embed_documents(e, &flat).await?;
+    if vectors.len() != flat.len() {
+        return Err(BambooError::Unavailable(format!(
+            "embedding service returned {} vectors for {} texts",
+            vectors.len(),
+            flat.len()
+        )));
+    }
+    let mut it = vectors.into_iter();
+    Ok(split
+        .iter()
+        .map(|pieces| it.by_ref().take(pieces.len()).collect())
+        .collect())
+}
+
+/// Which vectors a store may compare: those tagged with `tag`, and untagged
+/// ones only when the model uses no prefixes (as every model did before
+/// tags existed). `tag == 0` turns checking off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VectorModel {
+    pub tag: u64,
+    pub accepts_untagged: bool,
+}
+
+impl VectorModel {
+    /// No embedder, or one with an unknown tag: nothing is checked.
+    pub const UNCHECKED: VectorModel = VectorModel {
+        tag: 0,
+        accepts_untagged: true,
+    };
+
+    pub fn of(e: Option<&dyn Embedder>) -> Self {
+        match e {
+            Some(e) if e.model_tag() != 0 => VectorModel {
+                tag: e.model_tag(),
+                accepts_untagged: e.query_prefix().is_empty() && e.document_prefix().is_empty(),
+            },
+            _ => Self::UNCHECKED,
+        }
+    }
+
+    /// Whether a stored vector with `stored` tag can be compared.
+    pub fn accepts(&self, stored: Option<u64>) -> bool {
+        if self.tag == 0 {
+            return true;
+        }
+        match stored {
+            Some(t) => t == self.tag,
+            None => self.accepts_untagged,
+        }
+    }
+}
+
 /// OpenAI-compatible HTTP embedder.
 pub struct HttpEmbedder {
     client: reqwest::Client,
     endpoint: EmbeddingEndpoint,
     dims: usize,
+    tag: u64,
 }
 
 impl std::fmt::Debug for HttpEmbedder {
@@ -69,10 +168,12 @@ impl HttpEmbedder {
             .timeout(Duration::from_millis(endpoint.timeout_ms))
             .build()
             .map_err(|e| BambooError::Config(format!("embedding HTTP client: {e}")))?;
+        let tag = endpoint.model_tag(dims);
         Ok(HttpEmbedder {
             client,
             endpoint,
             dims,
+            tag,
         })
     }
 
@@ -189,6 +290,18 @@ impl Embedder for HttpEmbedder {
         }
         Ok(out)
     }
+
+    fn query_prefix(&self) -> &str {
+        &self.endpoint.query_prefix
+    }
+
+    fn document_prefix(&self) -> &str {
+        &self.endpoint.document_prefix
+    }
+
+    fn model_tag(&self) -> u64 {
+        self.tag
+    }
 }
 
 #[cfg(test)]
@@ -251,6 +364,7 @@ mod tests {
             send_dimensions: Some(send_dims),
             timeout_ms: Some(2_000),
             api_key: key.map(str::to_string),
+            ..Default::default()
         };
         HttpEmbedder::from_config(&cfg, dims).unwrap().unwrap()
     }
@@ -313,5 +427,46 @@ mod tests {
         assert!(HttpEmbedder::from_config(&Default::default(), 4)
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn prefixes_queries_and_documents() {
+        let (url, seen) = server(4, 200).await;
+        let cfg = bamboo_core::config::EmbeddingConfig {
+            url: url.clone(),
+            model: "nomic-embed-text".into(),
+            ..Default::default()
+        };
+        let e = HttpEmbedder::from_config(&cfg, 4).unwrap().unwrap();
+        embed_query(&e, "who owns billing").await.unwrap();
+        embed_document(&e, "Alex owns billing").await.unwrap();
+        embed_one(&e, "raw").await.unwrap();
+        let inputs: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, b)| b["input"][0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            inputs,
+            [
+                "search_query: who owns billing",
+                "search_document: Alex owns billing",
+                "raw"
+            ]
+        );
+        let m = VectorModel::of(Some(&e));
+        assert_eq!(m.tag, e.model_tag());
+        assert!(
+            !m.accepts_untagged,
+            "prefixed models never match old vectors"
+        );
+        assert!(m.accepts(Some(m.tag)) && !m.accepts(Some(1)) && !m.accepts(None));
+
+        // A model without prefixes still reads vectors stored before tags.
+        let plain = embedder(&url, 4, None, false);
+        let p = VectorModel::of(Some(&plain));
+        assert!(p.accepts(None) && p.accepts(Some(p.tag)) && !p.accepts(Some(m.tag)));
+        assert!(VectorModel::of(None).accepts(Some(7)));
     }
 }
