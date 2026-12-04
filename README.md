@@ -9,7 +9,7 @@ All memory is kept in a folder on your computer or in a cloud storage bucket (Am
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-cards-dark.svg">
-  <img alt="Bamboo on LongMemEval: 84.6% answer accuracy on LongMemEval-S with DeepSeek reading Bamboo's top 10 sessions, 91.0% with perfect memory (the same model given only the true evidence), all the evidence in the top 10 for 93.6% of questions with local semantic search (Ollama nomic-embed-text), 70.9% Recall@5 at 1M tokens on LongMemEval-M (22.7% more than BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
+  <img alt="Bamboo on LongMemEval: 84.6% answer accuracy on LongMemEval-S with DeepSeek reading Bamboo's top 10 sessions, 91.0% with perfect memory (the same model given only the true evidence), all the evidence in the top 10 for 96.1% of held-out questions with local semantic search (EmbeddingGemma), 70.9% Recall@5 at 1M tokens on LongMemEval-M (22.7% more than BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
 </picture>
 
 ## Why Bamboo
@@ -115,7 +115,7 @@ An agent that cannot use tools can still get memory: put the result of `/v1/reca
 |---|---|
 | Use it from my own Python or TypeScript code | The [Python](sdk/python) and [TypeScript](sdk/typescript) libraries: `memory.remember(...)` and `memory.context(...)`. |
 | Add memory to an app that already uses OpenAI or Anthropic, without changing its code | Run `bamboo proxy` and point the app's API address at it. [How](docs/REFERENCE.md#memory-proxy) |
-| Search by meaning, not just matching words | Install [Ollama](https://ollama.com) (free, runs on your computer), run `ollama pull embeddinggemma`, then start with `BAMBOO_EMBEDDING_URL=ollama bamboo serve`. Or use `BAMBOO_EMBEDDING_URL=openai`. [How](docs/REFERENCE.md#text-only-memory-and-embeddings) |
+| Search by meaning, not just matching words | Install [Ollama](https://ollama.com) (free, runs on your computer), run `ollama pull embeddinggemma`, then start with `BAMBOO_EMBEDDING_URL=ollama bamboo serve`. [How](docs/REFERENCE.md#text-only-memory-and-embeddings) |
 | Keep memory in the cloud | `bamboo serve --storage r2://ACCOUNT_ID/my-bucket` (or `s3://my-bucket?region=us-east-1`), with your storage keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. [How](docs/REFERENCE.md#connection-strings) |
 | Share one memory with my team | Give each person or AI its own key with `bamboo token create <name>`, and start Bamboo with `--require-token`. [How](docs/REFERENCE.md#access-tokens) |
 | Connect ChatGPT or another online assistant | Run Bamboo on a public HTTPS address; the assistant signs in with your key. [How](docs/REFERENCE.md#https-and-sign-in) |
@@ -127,10 +127,10 @@ We tested Bamboo on [LongMemEval](https://github.com/xiaowu0162/longmemeval), a 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-half-dark.svg">
-  <img alt="Smooth line chart of retrieval recall on LongMemEval-S as more sessions are returned, Bamboo keyword search vs BM25. Bamboo: 76.4% in the top 3, 82.3% in the top 5, 89.3% in the top 10. BM25: 65.4%, 74.2% and 82.3%. At the top 10, Bamboo finds all the evidence for 8.5% more questions." src="docs/assets/bench-half-light.svg">
+  <img alt="Smooth line chart of retrieval recall on LongMemEval-S (336 held-out questions) as more sessions are returned, Bamboo combined search (words and meaning, local EmbeddingGemma, the default model) vs BM25. Bamboo: 82.1% in the top 3, 92.9% in the top 6, 95.5% in the top 9, 97.3% in the top 12, 98.8% in the top 15. BM25: 66.1%, 78.0%, 81.5%, 85.1% and 85.7%. At the top 15, Bamboo is 13.1 percentage points ahead." src="docs/assets/bench-half-light.svg">
 </picture>
 
-The chart shows how often Bamboo's word search finds everything needed to answer, compared with the test's standard baseline (BM25). Looking at the 10 best results, Bamboo finds it all for **89.3%** of questions, against 82.3% for the baseline. With very long histories (about 1 million tokens) the gap grows: **70.9% against 57.8%** in the top 5.
+The chart shows how often Bamboo finds everything needed to answer, compared with the test's standard baseline (BM25). With meaning-based search running locally (EmbeddingGemma, the default model, no internet or API key needed), Bamboo's combined search stays 12 to 16 points ahead: it finds it all in the top 10 for **96.1%** of questions and in the top 15 for **98.8%**, against 83.3% and 85.7% for the baseline. Word search alone reaches 89.6% in the top 10. These numbers are on the 336 questions kept aside for testing, as in the model table below, with EmbeddingGemma run as its ONNX build through fastembed (`embed_local.py`), not through Ollama, and measured before word search gained stemming. With very long histories (about 1 million tokens) the gap grows: **70.9% against 57.8%** in the top 5.
 
 Meaning-based search runs on your own computer, with no internet or API key. We compared four local models on the same test and made the best one, EmbeddingGemma, the default. These are the share of questions where all the evidence is in the 10 best results (from 336 questions kept aside for testing; we chose the model on the others):
 

@@ -81,11 +81,12 @@ def is_scored(entry):
     )
 
 
-def score(eu, ranking_idx, corpus_ids, granularity):
-    """Metrics for one question, exactly as `run_retrieval.py` records them."""
+def score(eu, ranking_idx, corpus_ids, granularity, ks=KS):
+    """Metrics for one question, exactly as `run_retrieval.py` records them
+    (at LongMemEval's cut-offs `KS` unless `ks` names others)."""
     correct = list({c for c in corpus_ids if "answer" in c})
     out = {"session": {}, "turn": {}}
-    for k in KS:
+    for k in ks:
         ra, rl, nd = eu.evaluate_retrieval(ranking_idx, correct, corpus_ids, k=k)
         out[granularity].update(
             {f"recall_any@{k}": ra, f"recall_all@{k}": rl, f"ndcg_any@{k}": nd}

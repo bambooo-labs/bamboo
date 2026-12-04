@@ -127,6 +127,17 @@ What this shows:
 
 Numbers are in `results/nomic_results.json`.
 
+Recall_all at every cut-off on the 336 held-out questions, measured before the stemming and `k1` change above (the README chart uses 3, 6, 9, 12 and 15, and the top-10 card the EmbeddingGemma value at 10). The nomic row is on these questions only, so it differs from the 419-question numbers above:
+
+| Sessions returned | 3 | 6 | 9 | 10 | 12 | 15 | 20 | 25 | 30 |
+|---|---|---|---|---|---|---|---|---|---|
+| LongMemEval `flat-bm25` | 66.1% | 78.0% | 81.5% | 83.3% | 85.1% | 85.7% | 90.8% | 93.2% | 96.1% |
+| Bamboo `memory.keyword` | 76.2% | 83.6% | 87.8% | 89.6% | 91.4% | 92.0% | 93.2% | 95.2% | 97.6% |
+| Bamboo `memory.recall` (hybrid, nomic) | 78.9% | 89.0% | 93.2% | 94.6% | 95.8% | 97.0% | 98.5% | 98.8% | 99.4% |
+| **Bamboo `memory.recall` (hybrid, EmbeddingGemma, the default)** | **82.1%** | **92.9%** | **95.5%** | **96.1%** | **97.3%** | **98.8%** | **100.0%** | **100.0%** | **100.0%** |
+
+The README chart plots the EmbeddingGemma hybrid. It leads `flat-bm25` by 12.2 to 16.4 points at every cut-off from 2 to 15 sessions and finds every question's evidence from 20 sessions on; the gap then narrows as BM25 approaches 100% (at 50 sessions every session is returned). The EmbeddingGemma rankings are the `run recall` rankings behind `results/p2a-embeddinggemma.json` (its held-out top-5 and top-10 values, 90.5% and 96.1%, are the ones here), with EmbeddingGemma run as its ONNX build through fastembed (`embed_local.py`); Ollama's build may differ slightly. `results/recall_by_k.json` has every cut-off from 1 to 30, computed by `recall_by_k.py --split heldout` from the same rankings, and `make_charts.py` reads the chart and the card from it.
+
 ## Choosing the default local embedding model
 
 Four models that run on a laptop CPU, each with the task prefixes Bamboo adds (`known_prefixes`), documents cut to Bamboo's 2,048-byte piece size, on the session corpus. Each ran as its Hugging Face ONNX build on 4 vCPUs (fastembed 0.9.1; EmbeddingGemma 2's 270M text model through ONNX Runtime, without its vision and audio encoders). Ollama's builds of the same models may differ slightly.
@@ -291,7 +302,14 @@ ollama pull nomic-embed-text            # with `ollama serve` running
 python embed_endpoint.py out/emb_nomic_session.bin out/corpus_session.jsonl --model nomic-embed-text
 ```
 
-Then run `baseline_dense.py`, `bamboo-bench --mode vector` and `--mode recall` with `--embeddings out/emb_nomic_session.bin`, and score as above.
+Then rank with plain vectors, Bamboo's vector mode and the hybrid, under nomic-specific output names so the bge-base and OpenAI steps do not overwrite them, and score all three:
+
+```bash
+venv-embed/bin/python baseline_dense.py out/corpus_session.jsonl out/emb_nomic_session.bin out/dense_nomic_session.ranks.jsonl
+../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/bamboo_vector_nomic_session.ranks.jsonl --mode vector --embeddings out/emb_nomic_session.bin --k 1000
+../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/bamboo_hybrid_nomic_session.ranks.jsonl --mode recall --embeddings out/emb_nomic_session.bin --k 1000
+for s in dense bamboo_vector bamboo_hybrid; do venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/${s}_nomic_session.ranks.jsonl session out/${s}_nomic_session; done
+```
 
 With OpenAI embeddings instead (needs an OpenAI key with credits):
 
@@ -365,11 +383,25 @@ python embed_local.py out/emb_gemma.bin out/corpus_session.jsonl --model google/
     --max-bytes 2048 --threads 4 --batch 8 --stats out/stats_gemma.json
 ```
 
-Then `bamboo-bench --mode vector` and `--mode recall` with `--embeddings out/emb_gemma.bin --k 1000`, score each with `score.py`, and collect the runs with:
+Then rank and score both modes, and collect the runs:
 
 ```bash
+for m in vector recall; do
+  ../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/gemma_$m.ranks.jsonl --mode $m --embeddings out/emb_gemma.bin --k 1000
+  venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/gemma_$m.ranks.jsonl session out/gemma_$m
+done
 python bakeoff.py out/corpus_session.jsonl results/p2a-embeddinggemma.json --name embeddinggemma \
     --stats out/stats_gemma.json --run vector=out/gemma_vector --run recall=out/gemma_recall
+```
+
+Recall_all at every cut-off from 1 to 30 on the held-out questions (the README chart and the top-10 card), for any set of rankings of the same corpus:
+
+```bash
+venv/bin/python recall_by_k.py /path/to/longmemeval out/corpus_session.jsonl results/recall_by_k.json --split heldout \
+  bm25_longmemeval=out/baseline_bm25_session.jsonl \
+  bamboo_memory_keyword=out/bamboo_keyword_session.ranks.jsonl \
+  bamboo_memory_recall_hybrid_nomic=out/bamboo_hybrid_nomic_session.ranks.jsonl \
+  bamboo_memory_recall_hybrid_embeddinggemma=out/gemma_recall.ranks.jsonl
 ```
 
 The other models: `BAAI/bge-base-en-v1.5`, `nomic-ai/nomic-embed-text-v1.5`, `onnx-community/embeddinggemma-2-ONNX`. `embed_local.py` saves progress every 2,000 texts and resumes if it is run again.
@@ -402,11 +434,12 @@ venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/keywo
 | `embed_openai.py` | Embedding cache builder with the OpenAI API (de-duplicates texts, resumable, standard library only). |
 | `embed_local.py` | The same cache from a local ONNX embedding model (fastembed; default `BAAI/bge-base-en-v1.5`), no API key. |
 | `embed_endpoint.py` | The same cache from any OpenAI-compatible embeddings endpoint (Ollama, LM Studio, vLLM), called exactly as Bamboo's server-side embedder calls it. |
+| `recall_by_k.py` | Recall_all at every cut-off from 1 to 30 for several rankings, on all, tuning or held-out questions, scored through `score.py`'s own `lme_common.score`. |
 | `baseline_dense.py` | Plain vector search: exact float32 cosine top-k, written as rankings for `score.py`. |
 | `lme_common.py` | Shared corpus construction and scoring helpers. |
 | `length_sweep.py` | Rebuilds each history at nested token budgets, always keeping the evidence sessions. |
 | `baseline_bm25_prepared.py` | LongMemEval's `flat-bm25` over any prepared corpus, written as rankings for `score.py`. |
-| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` and `results/nomic_results.json` hold the vector comparisons; `results/p2b-b1-keyword.json` holds the stemming and BM25 tuning results. |
+| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` and `results/nomic_results.json` hold the vector comparisons, `results/recall_by_k.json` the per-cut-off recall; `results/p2b-b1-keyword.json` holds the stemming and BM25 tuning results. |
 | `qa/run_qa.sh` | Answer accuracy: retrieval log, then LongMemEval's reader and GPT-4o judge, then a summary. `--mock` runs it for free and estimates the cost. |
 | `qa/make_retrieval_log.py` | Converts Bamboo rankings into LongMemEval's retrieval-log format. |
 | `qa/summarize_qa.py` | Overall, task-averaged and per-type accuracy (as `print_qa_metrics.py` computes them). |

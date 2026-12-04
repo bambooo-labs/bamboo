@@ -54,9 +54,12 @@
       "bench": "LongMemEval-S \u00b7 same model"
     },
     {
-      "value": "93.6%",
       "label": "Evidence in top 10, local semantic",
-      "bench": "LongMemEval-S \u00b7 Ollama nomic"
+      "bench": "LongMemEval-S \u00b7 held-out",
+      "recall_by_k": {
+        "system": "bamboo_memory_recall_hybrid_embeddinggemma",
+        "k": 10
+      }
     },
     {
       "value": "70.9%",
@@ -106,5 +109,18 @@
       "bamboo": 1.0,
       "bm25": 1.0
     }
-  ]
+  ],
+  "combined_label": "Bamboo combined search, words and meaning (local EmbeddingGemma, the default), vs BM25",
+  "combined_from": {
+    "file": "recall_by_k.json",
+    "bamboo": "bamboo_memory_recall_hybrid_embeddinggemma",
+    "bm25": "bm25_longmemeval",
+    "ks": [
+      3,
+      6,
+      9,
+      12,
+      15
+    ]
+  }
 }
