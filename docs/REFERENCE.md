@@ -17,7 +17,7 @@ Technical reference for Bamboo (the `bamboo` binary): how it works, the HTTP API
 
 ```text
 crates/
-  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 15 prefixes, config, errors (no I/O)
+  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 16 prefixes, config, errors (no I/O)
   bamboo-index     tokenizer, BM25, 772-byte int8 vectors + AVX2/NEON kernels, RRF ranking (no I/O)
   bamboo-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
   bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
@@ -244,6 +244,32 @@ Measured on a labelled set of 28 pairs with a bag-of-words test embedder, using 
 
 The rules prefer flags to merges: "Dan owns the search service" / "Dan owns the payments service" is flagged even though both can be true, and a person dismisses it. They miss rewordings that change many words ("monthly" / "every month") and values split into several words ("eu-west-1" / "us-east-1"). With a real embedding model, which pairs reach the rules depends on the model; this set has not been measured with one.
 
+### Audit trail
+
+Every committed write leaves one entry under `AU/`: who made it, when, what kind of write it was, and which objects it created, updated or deleted. The partition writer adds the entry to the same atomic batch as the change, and knows which objects are new from the statement itself, so it adds no reads to the commit. So:
+
+* a write that fails, or is never committed, leaves no entry;
+* a write retried with the same idempotency key within the idempotency window (`tx_ttl_secs`) is answered from `TX/` and leaves exactly one entry; a retry after the window runs the write again and leaves a second;
+* entries cannot be edited or deleted: no statement, procedure or maintenance job writes under `AU/`, only the commit itself;
+* objects a statement removes as housekeeping rather than for the caller go into a second entry in the same batch, by `system` with action `housekeeping`, so the caller's entry names only what they changed and can see: suggestions that expired (dropped by the next `memory.suggest`), and relationships a `DETACH DELETE` removes whose other end the caller cannot read;
+* re-embedding changes only a memory's vectors; its entry lists that memory under `updated`.
+
+| Field | Meaning |
+|---|---|
+| `actor` | The principal that ran the statement, or `system` for the server's own maintenance |
+| `action` | `statement` (Cypher, including memory procedures), `admin` (index commands), or for maintenance `consolidate`, `vector-index`, `reembed`, `housekeeping`, or `internal` for any other write the server makes on its own |
+| `maintenance` | `true` for the server's own maintenance. Only administrators read these, even if a principal is called `system` |
+| `statement_sha256` | SHA-256 of the Cypher text. The text is not stored, but the hash is unsalted and parameters are not hashed, so anyone who can read the entry can confirm a guessed statement with inline literals; pass memory content as parameters. The idempotency key is stored as sent |
+| `created`, `updated`, `deleted` | Ids of the vertices, relationships and suggestions the write touched (up to 10,000; the rest are counted in `ids_omitted`) |
+| `seq`, `at`, `idempotency_key` | The commit sequence, commit time and idempotency key |
+
+```cypher
+CALL memory.audit({object: $id}) YIELD at, actor, action, created, updated, deleted
+RETURN at, actor, action, created, updated, deleted
+```
+
+Options: `since`, `until` (times), `actor`, `object` (an id) and `limit` (100). Entries come newest first by commit sequence. Visibility is checked inside the scan: administrators see every entry, anyone else only entries for writes they made, read from that principal's own index (`AU/a/`), so other principals' entries are never read. Reading pages through the keys (16 first, then doubling up to 256) and stops once `limit` entries match, or at the first entry older than `since` (commit times follow the sequence unless a writer's clock went back). So the cost depends on how far back the answer lies, not on the size of the trail; each key read counts against the query's `max_scanned_keys` budget once. Reads (`MATCH`, `memory.recall`, ...) are not recorded. The trail grows by one entry per write and is never compacted away.
+
 ### HTTPS and sign-in
 
 **HTTPS.** With `--tls-cert` and `--tls-key` (PEM; or `BAMBOO_TLS_CERT` / `BAMBOO_TLS_KEY`, or `gateway.tls_cert` / `tls_key`), `serve` and `gateway` serve the HTTP API over TLS (rustls, aws-lc-rs) with HTTP/2 and HTTP/1.1 by ALPN, on the same `--http` address. The certificate file holds the full chain; `bamboo doctor` loads both files and warns when a non-loopback address serves plain HTTP. gRPC stays plaintext: keep it on a private network, or put a TLS proxy in front.
@@ -351,6 +377,7 @@ The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Re
 | `memory.approve(suggestion_id, fact)` | `node, id, suggestion` |
 | `memory.dismiss(suggestion_id)` | `id, dismissed` |
 | `memory.consolidate(options?)` | `action, kept, other, similarity, reason` (administrators; options: `dry_run`, `similarity`, `neighbours`, `batch`, `since`) |
+| `memory.audit(options?)` | `id, at, seq, actor, action, maintenance, statement_sha256, idempotency_key, created, updated, deleted, ids_omitted` (options: `since`, `until`, `actor`, `object`, `limit`; see [Audit trail](#audit-trail)) |
 
   `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `w_rrf`, `w_recency`, `w_confidence`, `half_life_days`.
 
@@ -466,13 +493,15 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `V/{uuid}`, `E/{uuid}` | Vertex and edge records |
 | `AO/{src}/{type}/{dst}/{edge}`, `AI/{dst}/{type}/{src}/{edge}` | Outgoing and incoming adjacency, each with a 17-byte validity header |
 | `LB/{label}/{uuid}`, `PI/{index}/{value}/{uuid}` | Label index and property index |
-| `FT/{term}/{uuid}`, `FT$/{term}`, `FTS/stats` | BM25 postings, document frequencies and corpus statistics |
+| `FT/{term}/{uuid}`, `FT$/{term}`, `FTS/stats`, `FTS/version`, `FTS/cleanup` | BM25 postings, document frequencies, corpus statistics, the text-analysis version and the marker of an unfinished index cleanup |
 | `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` + an optional 8-byte model tag (780 bytes at D = 768; 772 without a tag) |
 | `VEC/{uuid}/{nnn}` | Vector of piece `nnn` (001–063) of a long memory, in the same encoding; piece 0 is `VEC/{uuid}` |
 | `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta`, `CAT/seq` | Idempotency records, schema, format version / writer epoch, and the latest commit sequence (readers use it to wait for a write) |
 | `VI/meta`, `VI/{version}/c/{cluster}` | Vector index: the active version and the one being built (`bincode`: model tag, dimensions, cluster count, vectors trained on), and each version's cluster centres (`f32` LE) |
 | `VI/{version}/l/{cluster}/{uuid}/{nnn}`, `VI/{version}/r/{uuid}/{nnn}` | A vector (piece `nnn`) listed in its cluster, with the same bytes as its `VEC/` entry, and which cluster it is in (`u32` LE), so changing or deleting it finds the listing. `version` is 16 hex digits, `cluster` 5 decimal digits |
 | `SG/{uuid}` | A suggested memory waiting for approval (`bincode`: owner, text, about, source, created and expiry times). Never searched or recalled. |
+| `AU/t/{!seq}{uuid}` | Audit entry for one committed write, in the same batch as the write (`bincode`: seq, time, actor, action, maintenance flag, statement SHA-256, idempotency key, ids created / updated / deleted, counts). `!seq` is the commit sequence's bitwise complement (8 bytes, big-endian), so the newest entries sort first. Never edited. See [Audit trail](#audit-trail) |
+| `AU/a/{len}{actor}{!seq}{uuid}` | Empty: lists a principal's entries (not maintenance), newest first; `len` is the actor's byte length (2 bytes, big-endian) |
 
 Key encoding rules:
 
@@ -480,7 +509,7 @@ Key encoding rules:
 * Tokens embedded in keys (`label`, `rel_type`, index name, `term`) must not contain `/` or NUL.
 * `PI/` values use an order-preserving binary encoding: sign-flipped big-endian `i64`, IEEE-754 total-order `f64`, and escaped NUL-terminated strings.
 * The adjacency header (`EdgeHopHeader`) is `valid_from_micros: i64` + `has_valid_to: u8` + `valid_to_micros: i64`.
-* `FT/` values are `tf: u32, field_len: u32`; `FT$/` is `doc_freq: u32`; `FTS/stats` is `doc_count: u64, total_tokens: u64`.
+* `FT/` values are `tf: u32, field_len: u32`; `FT$/` is `doc_freq: u32`; `FTS/stats` is `doc_count: u64, total_tokens: u64`; `FTS/version` is `token_version: u32` (a store without it was written with version 1); `FTS/cleanup`, present only while a rebuild removes old entries, is the old `token_version: u32`.
 
 The physical layout is identical on `file://` and `s3://`:
 
@@ -497,7 +526,9 @@ The physical layout is identical on `file://` and `s3://`:
 ## Algorithms
 
 * **Vector quantization:** embeddings are L2-normalised, then `scale = max|v_i| / 127` and `q_i = clamp(round(v_i / scale), -127, 127)`. The dot product accumulates in `i32` and is multiplied by `scale_q · scale_d` once (AVX2, NEON and 32-lane portable kernels), so it approximates cosine similarity.
-* **BM25:** `k1 = 1.2`, `b = 0.75`, `idf = ln(1 + (N − n_t + 0.5) / (n_t + 0.5))`.
+* **Text analysis:** lowercase, split on anything but letters, digits, `_`, `-` and `.` (trimmed from token edges), drop Lucene's 33 English stopwords, then apply the Snowball English stemmer to tokens made only of ASCII letters (`deployments` and `deployed` both become `deploy`). Identifiers, numbers, versions and non-ASCII words are kept as written. The same analysis runs at write and query time.
+* **Keyword index upgrades:** the analysis has a version (`TOKEN_VERSION`, now 2), stored at `FTS/version`. When a writer opens a partition whose version is older, it first records format version 2 in `CAT/meta`, so a binary from before stemming refuses to write the partition instead of adding unstemmed terms. It then rebuilds from the `V/` records in durable batches of at most 2,048 operations, so memory is bounded by one page of 2,048 vertices, one batch, the vocabulary's document frequencies and SlateDB's write buffers, not by the size of the partition. First it only adds: the new postings in `FT/`, then the new `FT$/` document frequencies. Then one batch writes `FTS/stats`, `FTS/version` and an `FTS/cleanup` marker, and readers switch to the new analysis, whose entries are complete. Only after that are the old analysis's postings and document frequencies deleted, and the marker last. So readers never lose a term: before the switch they find everything they found before (and the scores drift only slightly, as shared terms already carry new frequencies), after it they search the new entries. A crash before the switch leaves the old version, and the next writer runs the rebuild again; a crash during the cleanup leaves the marker, and the next writer finishes it. The writer accepts statements only once the rebuild has finished. Queries are analyzed with the version in `FTS/version`, so an upgraded reader or gateway still matches a partition no writer has upgraded yet. Readers from before stemming do not check it and miss inflected words in an upgraded partition: **upgrade readers and gateways first (or together with the writer), then the writer.**
+* **BM25:** `k1 = 0.6`, `b = 0.75`, `idf = ln(1 + (N − n_t + 0.5) / (n_t + 0.5))`. `k1` was chosen by grid search on the LongMemEval tuning questions (positions 0, 5, 10, …); `b` stays at 0.75, since `b` from 0.6 to 0.9 tied on the tuning questions; to re-tune, run `bm25-grid` from `bamboo-bench` and score each pair with `score.py --split tune` (see `bench/longmemeval/README.md`).
 * **Reciprocal rank fusion:** `rrf(u) = Σ 1 / (60 + rank)`, with 1-based ranks.
 * **Final `memory.recall` score:** `0.65 · rrf̂ + 0.20 · exp(−λ · Δt_days) + 0.15 · confidence`, with `λ = ln 2 / 30`.
 * **Token budget:** a fact costs `⌈bytes / 4⌉` tokens; results are packed greedily (default budget 2,000).
@@ -511,6 +542,7 @@ The physical layout is identical on `file://` and `s3://`:
 | `object_store` via `slatedb::object_store` | The whole workspace compiles against one `object_store` version. |
 | `LocalConditionalStore` wrapper | `object_store`'s `LocalFileSystem` returns `NotImplemented` for `PutMode::Update`; the wrapper adds it with an OS file lock and ETag compare, so lease takeover works on `file://`. |
 | `protox` + `tonic-build` | Protobuf compiled in pure Rust; no system `protoc`. |
+| `rust-stemmers` | Snowball English stemmer in pure Rust (MIT / BSD-3-Clause), used by the keyword tokenizer. |
 
 ## Upgrading from `ogm`
 

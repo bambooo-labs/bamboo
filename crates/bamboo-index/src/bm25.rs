@@ -5,12 +5,16 @@
 //! BM25(Q, d) = Σ_t ln(1 + (N − n_t + 0.5)/(n_t + 0.5)) · f·(k1+1) / (f + k1·(1 − b + b·|d|/avgdl))
 //! ```
 
-use crate::tokenizer::tokenize;
 use bamboo_core::model::{FtPosting, FtsStats};
 use bamboo_core::ObjectId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// BM25 free parameters.
+///
+/// The default `k1 = 0.6`, `b = 0.75` was chosen by grid search on the
+/// LongMemEval tuning questions (`bm25-grid` in `bamboo-bench`; see
+/// `docs/REFERENCE.md`, Algorithms). A low `k1` saturates repeated terms
+/// quickly, which suits long conversational documents.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bm25Params {
     pub k1: f64,
@@ -19,7 +23,7 @@ pub struct Bm25Params {
 
 impl Default for Bm25Params {
     fn default() -> Self {
-        Bm25Params { k1: 1.2, b: 0.75 }
+        Bm25Params { k1: 0.6, b: 0.75 }
     }
 }
 
@@ -54,7 +58,12 @@ pub struct DocTerms {
 impl DocTerms {
     /// Analyze text; `None` when it yields no indexable tokens.
     pub fn analyze(text: &str) -> Option<DocTerms> {
-        let toks = tokenize(text);
+        Self::analyze_version(text, crate::tokenizer::TOKEN_VERSION)
+    }
+
+    /// Analyze text as an index built at `version` did.
+    pub fn analyze_version(text: &str, version: u32) -> Option<DocTerms> {
+        let toks = crate::tokenizer::tokenize_version(text, version);
         if toks.is_empty() {
             return None;
         }
@@ -148,7 +157,15 @@ pub fn diff(old: Option<&DocTerms>, new: Option<&DocTerms>) -> IndexDelta {
 
 /// Distinct analyzed query terms.
 pub fn query_terms(q: &str) -> Vec<String> {
-    let set: BTreeSet<String> = tokenize(q).into_iter().collect();
+    query_terms_version(q, crate::tokenizer::TOKEN_VERSION)
+}
+
+/// Distinct query terms analyzed as an index built at `version` was
+/// (`FTS/version`), so the lookup matches the stored terms.
+pub fn query_terms_version(q: &str, version: u32) -> Vec<String> {
+    let set: BTreeSet<String> = crate::tokenizer::tokenize_version(q, version)
+        .into_iter()
+        .collect();
     set.into_iter().collect()
 }
 
@@ -205,7 +222,7 @@ mod tests {
 
     #[test]
     fn score_matches_reference_formula() {
-        let p = Bm25Params::default();
+        let p = Bm25Params { k1: 1.2, b: 0.75 };
         // N = 2, n_t = 1, tf = 1, |d| = 8, avgdl = 6.5
         let w = idf(2, 1);
         assert!((w - (1.0f64 + 1.5 / 1.5).ln()).abs() < 1e-12);
@@ -213,6 +230,11 @@ mod tests {
         let expected = w * 2.2 / (1.0 + 1.2 * (0.25 + 0.75 * 8.0 / 6.5));
         assert!((s - expected).abs() < 1e-12);
         assert_eq!(term_score(0, 8, 6.5, w, p), 0.0);
+        let d = Bm25Params::default();
+        assert_eq!((d.k1, d.b), (0.6, 0.75));
+        let s = term_score(3, 8, 6.5, w, d);
+        let expected = w * 3.0 * 1.6 / (3.0 + 0.6 * (0.25 + 0.75 * 8.0 / 6.5));
+        assert!((s - expected).abs() < 1e-12);
     }
 
     #[test]
@@ -224,7 +246,7 @@ mod tests {
         assert_eq!(d.total_tokens_delta, 0);
         assert_eq!(
             d.removed_terms,
-            vec!["10".to_string(), "seconds".to_string()]
+            vec!["10".to_string(), "second".to_string()]
         );
         assert_eq!(
             d.added.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(),

@@ -3,8 +3,9 @@
 
 use bamboo_core::keys::{render_key, Key};
 use bamboo_core::model::{
-    decode_doc_freq, decode_record, decode_seq, EdgeHopHeader, EdgeRecord, FtPosting, FtsStats,
-    IvfMeta, PartitionMeta, SchemaEntry, SuggestionRecord, TxOutcomeRecord, VertexRecord,
+    decode_doc_freq, decode_record, decode_seq, decode_token_version, AuditRecord, EdgeHopHeader,
+    EdgeRecord, FtPosting, FtsStats, IvfMeta, PartitionMeta, SchemaEntry, SuggestionRecord,
+    TxOutcomeRecord, VertexRecord,
 };
 
 fn json<T: serde::Serialize>(v: &T) -> String {
@@ -24,6 +25,10 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::Posting { .. }) => FtPosting::decode(value).map(|p| format!("{p:?}")),
         Ok(Key::DocFreq { .. }) => decode_doc_freq(value).map(|d| format!("doc_freq = {d}")),
         Ok(Key::FtsStats) => FtsStats::decode(value).map(|s| format!("{s:?}")),
+        Ok(Key::FtsVersion) => decode_token_version(value).map(|v| format!("token_version = {v}")),
+        Ok(Key::FtsCleanup) => {
+            decode_token_version(value).map(|v| format!("cleanup_from_version = {v}"))
+        }
         // The dimension count is not in the value (an optional model tag
         // follows the components), so only the size is shown.
         Ok(Key::Vector(_) | Key::VectorPiece { .. }) => {
@@ -42,6 +47,8 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::CatalogMeta) => decode_record::<PartitionMeta>(value).map(|r| json(&r)),
         Ok(Key::CatalogSeq) => decode_seq(value).map(|s| format!("seq = {s}")),
         Ok(Key::Suggestion(_)) => decode_record::<SuggestionRecord>(value).map(|r| json(&r)),
+        Ok(Key::Audit { .. }) => decode_record::<AuditRecord>(value).map(|r| json(&r)),
+        Ok(Key::AuditByActor { seq, .. }) => Ok(format!("index of audit entry seq = {seq}")),
         Ok(Key::IvfMeta) => decode_record::<IvfMeta>(value).map(|r| json(&r)),
         Ok(Key::IvfCentroid { .. }) => Ok(format!("centre ({} dims)", value.len() / 4)),
         Ok(Key::IvfEntry { .. }) => Ok(format!("listed vector ({} bytes)", value.len())),
@@ -64,7 +71,9 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_core::model::{encode_doc_freq, encode_record, Value, Visibility};
+    use bamboo_core::model::{
+        encode_doc_freq, encode_record, encode_token_version, Value, Visibility,
+    };
     use bamboo_core::{IdempotencyKey, ObjectId};
     use std::collections::BTreeMap;
 
@@ -151,6 +160,16 @@ mod tests {
                 "doc_count: 4",
             ),
             (
+                key(Key::FtsVersion),
+                encode_token_version(2).to_vec(),
+                "token_version = 2",
+            ),
+            (
+                key(Key::FtsCleanup),
+                encode_token_version(1).to_vec(),
+                "cleanup_from_version = 1",
+            ),
+            (
                 key(Key::Vector(id)),
                 [0.5f32.to_le_bytes().to_vec(), vec![1, 2, 3]].concat(),
                 "scale: 0.5, bytes: 7",
@@ -189,6 +208,30 @@ mod tests {
                 })
                 .unwrap(),
                 "\"text\":\"deploys go out on Tuesdays\"",
+            ),
+            (
+                key(Key::Audit { seq: 4, id }),
+                encode_record(&bamboo_core::model::AuditRecord {
+                    id,
+                    seq: 4,
+                    at: 0,
+                    actor: "alice".into(),
+                    action: "statement".into(),
+                    maintenance: false,
+                    statement_sha256: None,
+                    idempotency_key: None,
+                    created: vec![],
+                    updated: vec![],
+                    deleted: vec![],
+                    ids_omitted: 0,
+                    nodes_created: 1,
+                    nodes_deleted: 0,
+                    relationships_created: 0,
+                    relationships_deleted: 0,
+                    properties_set: 0,
+                })
+                .unwrap(),
+                "\"actor\":\"alice\"",
             ),
             (
                 key(Key::IvfMeta),
@@ -256,6 +299,8 @@ mod tests {
             }),
             key(Key::DocFreq { term: "x".into() }),
             key(Key::FtsStats),
+            key(Key::FtsVersion),
+            key(Key::FtsCleanup),
             key(Key::Vertex(id)),
         ] {
             let out = describe(&k, &[1, 2]);

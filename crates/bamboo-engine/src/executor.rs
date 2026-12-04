@@ -1267,7 +1267,9 @@ impl<'a> Executor<'a> {
                 RtValue::Null => Ok(()),
                 RtValue::Node(n) => {
                     if self.load_modifiable_vertex(&n.id, guard).await?.is_some() {
-                        self.tx()?.delete_vertex(&n.id, detach).await?;
+                        self.tx()?
+                            .delete_vertex_for(&n.id, detach, Some(&guard.scope))
+                            .await?;
                     }
                     Ok(())
                 }
@@ -1380,6 +1382,7 @@ impl<'a> Executor<'a> {
                 | Procedure::Approve
                 | Procedure::Dismiss => self.call_suggestion(proc, &a, guard).await?,
                 Procedure::Consolidate => self.call_consolidate(&a, guard).await?,
+                Procedure::Audit => self.call_audit(&a, guard).await?,
             };
             for res in results {
                 let mut nr = r.clone();
@@ -1701,6 +1704,91 @@ impl<'a> Executor<'a> {
                 m.insert("other", RtValue::Str(c.other.as_string()));
                 m.insert("similarity", RtValue::Float(c.similarity));
                 m.insert("reason", RtValue::Str(c.reason));
+                m
+            })
+            .collect())
+    }
+
+    /// `memory.audit(options)`: committed writes visible to the caller
+    /// (every write for an administrator, otherwise their own), newest first.
+    async fn call_audit(
+        &mut self,
+        a: &[RtValue],
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        use crate::audit::{list, AuditFilter};
+        let m = match a.first() {
+            None | Some(RtValue::Null) => BTreeMap::new(),
+            Some(v) => match v.to_value() {
+                Some(Value::Map(m)) => m,
+                _ => return Err(type_err("memory.audit options must be a map")),
+            },
+        };
+        const KNOWN: [&str; 5] = ["since", "until", "actor", "object", "limit"];
+        if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+            return Err(BambooError::InvalidArgument(format!(
+                "unknown memory.audit option `{bad}`"
+            )));
+        }
+        let time = |k: &str| -> Result<Option<Micros>> {
+            match m.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => crate::graph::value_to_micros(v, k).map(Some),
+            }
+        };
+        let mut f = AuditFilter {
+            since: time("since")?,
+            until: time("until")?,
+            ..AuditFilter::default()
+        };
+        match m.get("actor") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => f.actor = Some(s.clone()),
+            Some(_) => return Err(type_err("memory.audit actor must be a string")),
+        }
+        match m.get("object") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => f.object = Some(ObjectId::parse(s)?),
+            Some(_) => return Err(type_err("memory.audit object must be an id string")),
+        }
+        match m.get("limit") {
+            None | Some(Value::Null) => {}
+            Some(Value::Int(i)) if *i > 0 => f.limit = usize::try_from(*i).unwrap_or(usize::MAX),
+            Some(_) => return Err(type_err("memory.audit limit must be a positive integer")),
+        }
+        let kv = self.kv();
+        let ids = |v: Vec<ObjectId>| {
+            RtValue::List(v.iter().map(|i| RtValue::Str(i.as_string())).collect())
+        };
+        Ok(list(&kv, &guard.scope, &f)
+            .await?
+            .into_iter()
+            .map(|r| {
+                let mut m = BTreeMap::new();
+                m.insert("id", RtValue::Str(r.id.as_string()));
+                m.insert("at", RtValue::Str(format_micros(r.at)));
+                m.insert(
+                    "seq",
+                    RtValue::Int(i64::try_from(r.seq).unwrap_or(i64::MAX)),
+                );
+                m.insert("actor", RtValue::Str(r.actor));
+                m.insert("action", RtValue::Str(r.action));
+                m.insert("maintenance", RtValue::Bool(r.maintenance));
+                m.insert(
+                    "statement_sha256",
+                    r.statement_sha256.map_or(RtValue::Null, RtValue::Str),
+                );
+                m.insert(
+                    "idempotency_key",
+                    r.idempotency_key.map_or(RtValue::Null, RtValue::Str),
+                );
+                m.insert("created", ids(r.created));
+                m.insert("updated", ids(r.updated));
+                m.insert("deleted", ids(r.deleted));
+                m.insert(
+                    "ids_omitted",
+                    RtValue::Int(i64::try_from(r.ids_omitted).unwrap_or(i64::MAX)),
+                );
                 m
             })
             .collect())
