@@ -16,8 +16,10 @@
 //! * **prefer latest** for "latest", "most recent(ly)", "current(ly)",
 //!   "now", "these days", "the last time".
 //!
-//! Questions that ask for a duration ("how many days ago ...", "how long
-//! ...") name no window and are left alone. A query with no time phrase
+//! In questions that ask for a duration ("how many days before ...", "how
+//! long since ..."), a before / after / since / until bound names no window:
+//! it measures a gap. Other dates in them ("how long was my trip in March?")
+//! still give a window. A query with no time phrase
 //! parses to `None`, and recall then runs exactly as without this module.
 //! Calendar days are UTC. Pure and I/O-free.
 
@@ -169,7 +171,8 @@ pub fn parse(text: &str, reference: Micros) -> Option<TimeIntent> {
 const BREAK: &str = ".";
 
 /// Lowercase words; `.` marks punctuation that ends a clause. `'s` is
-/// dropped ("valentine's" → "valentine") and quotes are ignored.
+/// dropped ("valentine's" → "valentine") and quotes, single or double,
+/// straight or curly, are ignored.
 fn words(text: &str) -> Vec<String> {
     fn flush(cur: &mut String, out: &mut Vec<String>) {
         let mut s = cur.trim_end_matches('\'').to_string();
@@ -191,7 +194,7 @@ fn words(text: &str) -> Vec<String> {
             cur.push('\'');
         } else {
             flush(&mut cur, &mut out);
-            if matches!(c, '.' | '?' | '!' | ',' | ';' | ':' | '(' | ')' | '"') {
+            if matches!(c, '.' | '?' | '!' | ',' | ';' | ':' | '(' | ')') {
                 out.push(BREAK.to_string());
             }
         }
@@ -239,6 +242,56 @@ const MONTH_CUES: [&str; 15] = [
 /// ("in May", but not "this may help").
 const MAY_CUES: [&str; 8] = [
     "in", "during", "since", "until", "till", "early", "late", "mid",
+];
+
+/// Everyday occasions that recur, so "before bed" or "after work" is a habit,
+/// not one event to place a window at.
+const HABITUAL: [&str; 24] = [
+    "bed",
+    "work",
+    "school",
+    "class",
+    "dinner",
+    "lunch",
+    "breakfast",
+    "brunch",
+    "supper",
+    "meals",
+    "eating",
+    "sleep",
+    "sleeping",
+    "waking",
+    "dark",
+    "noon",
+    "midnight",
+    "sunrise",
+    "sunset",
+    "practice",
+    "training",
+    "church",
+    "shower",
+    "workouts",
+];
+
+/// Present-tense verbs after "I" / "we" that describe a habit ("before I
+/// leave"), not an event.
+const HABITUAL_VERBS: [&str; 12] = [
+    "leave", "go", "sleep", "eat", "wake", "work", "get", "come", "start", "finish", "usually",
+    "always",
+];
+
+/// Words that may follow a bare year ("after 2020 I ...", "in 2021 and");
+/// any other word after a number makes it a count ("after 2000 steps").
+const YEAR_FOLLOWERS: [&str; 20] = [
+    BREAK, "i", "we", "my", "our", "the", "and", "or", "to", "when", "what", "which", "where",
+    "did", "do", "was", "were", "have", "had", "how",
+];
+
+/// Words before a holiday name that make it a date ("on Christmas", "for
+/// Halloween"), not a thing ("christmas tree").
+const HOLIDAY_CUES: [&str; 15] = [
+    "on", "at", "for", "since", "before", "after", "until", "till", "by", "over", "during",
+    "around", "last", "this", "of",
 ];
 
 /// Words that mean "this is about how long, not when".
@@ -318,6 +371,11 @@ fn day_of_month(s: &str) -> Option<u32> {
         return None;
     }
     digits.parse::<u32>().ok().filter(|d| (1..=31).contains(d))
+}
+
+/// "1st", "22nd", "15th": a day of month written as an ordinal.
+fn is_ordinal(s: &str) -> bool {
+    day_of_month(s).is_some() && s.ends_with(|c: char| c.is_ascii_alphabetic())
 }
 
 fn year(s: &str) -> Option<i32> {
@@ -552,6 +610,10 @@ impl Parser<'_> {
             ) {
                 return None;
             }
+            // "after 2000 steps" is a count.
+            if self.at(i + 1).is_some_and(|n| !YEAR_FOLLOWERS.contains(&n)) {
+                return None;
+            }
             return Some((
                 date_range(
                     NaiveDate::from_ymd_opt(y, 1, 1)?,
@@ -567,6 +629,15 @@ impl Parser<'_> {
                 (Some(m), _) => (2, month(m)?),
                 _ => return None,
             };
+            // "Option 1 may work": "may" is the verb unless the day is an
+            // ordinal ("1st May") or the date is cued ("on 1 May").
+            if m == 5
+                && k == 2
+                && !is_ordinal(word)
+                && !matches!(self.before(i), Some(p) if MONTH_CUES.contains(&p))
+            {
+                return None;
+            }
             let y = self
                 .at(i + k)
                 .and_then(year)
@@ -581,11 +652,15 @@ impl Parser<'_> {
             .or_else(|| day.and_then(|_| self.at(i + 2)).and_then(year));
         let cues: &[&str] = if m == 5 { &MAY_CUES } else { &MONTH_CUES };
         let cued = matches!(self.before(i), Some(p) if cues.contains(&p));
-        if !cued && day.is_none() && explicit_year.is_none() {
+        // "May 2nd" / "May 2023" are dates; "it may 2x" is not, so a plain
+        // number after "may" needs a cue.
+        let dated = explicit_year.is_some()
+            || day.is_some() && (m != 5 || next.is_some_and(is_ordinal) || cued);
+        if !cued && !dated {
             return None;
         }
         let strict = self.before(i) == Some("last");
-        if let Some(d) = day {
+        if let (Some(d), true) = (day, dated || cued) {
             let y = explicit_year.unwrap_or_else(|| self.recent_year(m, Some(d), false));
             let took = if explicit_year.is_some() { 3 } else { 2 };
             return Some((day_window(NaiveDate::from_ymd_opt(y, m, d)?)?, took));
@@ -607,6 +682,16 @@ impl Parser<'_> {
     /// eve/day", "Thanksgiving", "the fourth of July": most recent one on or
     /// before today.
     fn holiday(&self, i: usize) -> Option<(TimeWindow, usize)> {
+        // "christmas tree", "halloween costume": a thing, unless the name is
+        // cued as a date ("on Christmas", "for Halloween"), says "day" /
+        // "eve", or is "the fourth of July".
+        let cued = matches!(self.before(i), Some(p) if HOLIDAY_CUES.contains(&p))
+            || matches!(self.at(i + 1), Some("day" | "eve"))
+            || matches!(self.at(i + 2), Some("day" | "eve"))
+            || (self.at(i), self.at(i + 2)) == (Some("fourth"), Some("july"));
+        if !cued {
+            return None;
+        }
         let (m, d, took) = match (self.at(i)?, self.at(i + 1), self.at(i + 2)) {
             ("valentine" | "valentines", Some("day"), _) => (2, 14, 2),
             ("valentine" | "valentines", _, _) => (2, 14, 1),
@@ -649,9 +734,14 @@ impl Parser<'_> {
             _ => return None,
         };
         let j = i + skip;
-        let dated = self.date_at(j).or_else(|| {
+        // "since Monday", "before Friday": the most recent such day.
+        let weekday_at = |k: usize| {
+            let wd = weekday(self.at(k)?)?;
+            Some((day_window(previous_weekday(self.today(), wd, false)?)?, 1))
+        };
+        let dated = self.date_at(j).or_else(|| weekday_at(j)).or_else(|| {
             (self.at(j) == Some("the"))
-                .then(|| self.date_at(j + 1))
+                .then(|| self.date_at(j + 1).or_else(|| weekday_at(j + 1)))
                 .flatten()
                 .map(|(d, n)| (d, n + 1))
         });
@@ -685,11 +775,38 @@ impl Parser<'_> {
         let mut k = j;
         while matches!(
             self.at(k),
-            Some("the" | "a" | "an" | "i" | "we" | "my" | "our")
+            Some(
+                "the"
+                    | "a"
+                    | "an"
+                    | "i"
+                    | "we"
+                    | "my"
+                    | "our"
+                    | "its"
+                    | "his"
+                    | "her"
+                    | "their"
+                    | "your"
+                    | "this"
+                    | "that"
+            )
         ) {
             k += 1;
         }
         let start = k;
+        // "before bed", "after work", "before I leave": habits, not events.
+        // Without a determiner or possessive, an event starts with a verb form ("after
+        // moving", "since graduating", "after we started").
+        let head = self.at(start)?;
+        let pronoun = matches!(self.at(start.checked_sub(1)?), Some("i" | "we"));
+        let bare = start == j;
+        if HABITUAL.contains(&head)
+            || pronoun && HABITUAL_VERBS.contains(&head)
+            || bare && !(head.ends_with("ed") || head.ends_with("ing"))
+        {
+            return None;
+        }
         while k < self.w.len()
             && k - start < MAX_EVENT_WORDS
             && !CLAUSE_END.contains(&self.w[k].as_str())
@@ -766,7 +883,12 @@ impl Parser<'_> {
                 // Not "from earliest to latest" or "her latest novel".
                 "latest" => !matches!(prev, Some("to" | "her" | "his" | "their" | "its" | "your")),
                 "newest" | "current" | "currently" | "nowadays" | "recent" | "recently" => true,
-                "now" => !matches!(prev, Some("until" | "till" | "to")),
+                // "until now", "before now", "since now" are bounds that name
+                // nothing, not a wish for the latest.
+                "now" => !matches!(
+                    prev,
+                    Some("until" | "till" | "to" | "before" | "after" | "since" | "prior")
+                ),
                 "days" => prev == Some("these"),
                 "time" => i >= 2 && prev == Some("last") && self.at(i - 2) == Some("the"),
                 _ => false,
@@ -895,11 +1017,63 @@ mod tests {
         assert_eq!(window("on Valentine's day").from, d(2023, 2, 14));
         assert_eq!(window("at Christmas").from, d(2022, 12, 25));
         assert_eq!(window("on Christmas eve").from, d(2022, 12, 24));
-        assert_eq!(window("halloween").from, d(2022, 10, 31));
+        assert_eq!(window("on halloween").from, d(2022, 10, 31));
         assert_eq!(window("new year's eve").from, d(2022, 12, 31));
         assert_eq!(window("New Year's day").from, d(2023, 1, 1));
         assert_eq!(window("the fourth of July").from, d(2022, 7, 4));
-        assert_eq!(window("thanksgiving").from, d(2022, 11, 24));
+        assert_eq!(window("for thanksgiving").from, d(2022, 11, 24));
+    }
+
+    /// Phrases the review found misread: weekdays after a bound, "may" and
+    /// numbers that are not dates, habits and things that are not events,
+    /// "before now", and double-quoted event names.
+    #[test]
+    fn everyday_phrases_are_not_misread() {
+        let p = |q: &str| parse(q, reference());
+        // Tuesday 2023-04-18: "since Monday" is the day before.
+        let w = window("What have I done since Monday?");
+        assert_eq!((w.from, w.to), (d(2023, 4, 17), reference() + 1));
+        assert_eq!(window("before Friday").to, d(2023, 4, 14));
+        assert!(p("What have I done since Monday?").unwrap().event.is_none());
+        for q in [
+            "Option 1 may work better, which did I pick?",
+            "What did I eat after 2000 steps?",
+            "What do I usually read before bed?",
+            "What did I eat after work?",
+            "Which podcast do I play after dinner?",
+            "What do I check before I leave?",
+            "Which ornaments did I buy for the christmas tree?",
+            "What should my halloween costume be?",
+        ] {
+            assert_eq!(p(q), None, "{q}");
+        }
+        // Still dates.
+        assert_eq!(window("on 1 May").from, d(2022, 5, 1));
+        assert_eq!(window("1st May").from, d(2022, 5, 1));
+        assert_eq!(window("May 2nd").from, d(2022, 5, 2));
+        assert_eq!(window("after 2020 I moved").from, d(2021, 1, 1));
+        assert_eq!(window("what did I buy for christmas").from, d(2022, 12, 25));
+        // Still events.
+        for (q, words) in [
+            ("What did I do after moving to Berlin?", "moving to berlin"),
+            (
+                "What did I cook before I started the new job?",
+                "started the new job",
+            ),
+            (
+                "What was the first issue with my car after its first service?",
+                "first service",
+            ),
+            (
+                "How many events did I join before the \"Run for the Cure\" event?",
+                "run for the cure event",
+            ),
+        ] {
+            let e = p(q).and_then(|t| t.event).unwrap_or_else(|| panic!("{q}"));
+            assert_eq!(e.words, words, "{q}");
+        }
+        assert!(!p("Which airlines did I fly with before now?").is_some_and(|t| t.prefer_latest));
+        assert!(!p("What have I read since now?").is_some_and(|t| t.prefer_latest));
     }
 
     #[test]

@@ -101,12 +101,12 @@
      "scored_questions": 336,
      "recall_any@1": 0.6815,
      "recall_any@5": 0.8899,
-     "recall_all@5": 0.6399,
+     "recall_all@5": 0.6429,
      "recall_all@10": 0.7679,
      "ndcg_any@10": 0.7392
     },
     "recall_all@5_by_type": {
-     "knowledge-update": 0.5345,
+     "knowledge-update": 0.5517,
      "multi-session": 0.6458,
      "single-session-assistant": 1.0,
      "single-session-preference": 0.75,
@@ -477,5 +477,7 @@
   "questions": 29,
   "evidence_sessions": 80,
   "outside_window": 18
- }
+ },
+ "percentages": "The README shows each recall cell as the exact share of scored questions (for example 69/102 = 67.6%), not rounded twice from these 4-decimal fractions.",
+ "parser_revision": "time_phrases_keyword and time_phrases_hybrid were re-measured after the time-phrase parser was revised (weekdays after before/since, 'may' and bare numbers that are not dates, habits such as 'before bed' and bare holiday words that are not events or dates, double-quoted event names, possessives before an event). Still 124 of the 500 questions contain a time phrase and the other 376 rank identically to main. The temporal-reasoning results are unchanged; one held-out knowledge-update question ('after her recent relocation') moved, in the keyword run's favour."
 }

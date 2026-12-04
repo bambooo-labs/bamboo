@@ -321,9 +321,10 @@ async fn a_window_does_not_return_a_superseded_twin() {
     assert_eq!(texts(&r), ["I live in Paris"]);
 }
 
-/// Placing an event bound costs a second posting scan. When it might not
-/// fit in the scan budget, the event is dropped: a recall that fits without
-/// time phrases never fails because of one.
+/// Placing an event bound costs a second posting scan, and the window it
+/// gives can admit more facts. When the lookup or the recall with its window
+/// would not fit in the scan budget, the event is dropped: a recall that fits
+/// without time phrases never fails because of one, at any budget.
 #[tokio::test]
 async fn an_event_lookup_never_exceeds_the_scan_budget() {
     let q = "What did I cook before the migration?";
@@ -346,6 +347,20 @@ async fn an_event_lookup_never_exceeds_the_scan_budget() {
     let with = recall(&e, q, &[]).await.unwrap();
     let without = recall(&e, q, &[off()]).await.unwrap();
     assert_eq!(with, without, "no room for the lookup: no window");
+    // Every budget between that and one that fits the windowed recall works,
+    // including those where the lookup fits but the rest of the recall with
+    // the window would not.
+    let mut full = lo;
+    loop {
+        let e = hiking_with(|c| c.engine.limits.max_scanned_keys = full).await;
+        let r = recall(&e, q, &[]).await;
+        assert!(r.is_ok(), "budget {full}: {r:?}");
+        if r.unwrap() != without {
+            break;
+        }
+        full += 1;
+        assert!(full < lo + 4_096, "the window never applied");
+    }
     // With room to spare, the event places the window as usual.
     let e = hiking_with(|c| c.engine.limits.max_scanned_keys = 100_000).await;
     let r = recall(&e, q, &[]).await.unwrap();

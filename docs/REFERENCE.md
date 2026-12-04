@@ -210,23 +210,25 @@ Bamboo is an MCP server with these tools:
 | `last week` / `last month` / `last year` | the previous calendar week (Monday to Sunday), month or year |
 | `this week` / `this month` / `this year`, `the start of the year` | from its start until now |
 | `the past two weeks`, `in the last 3 months`, `the past few months` | that long until now (not `the last week of March` or `the last day of my trip`, which name part of something else) |
-| `in March`, `March 15th`, `the 3rd of March`, `May 2021`, `in March and April`, `in 2022` | that month, day or year (the most recent one when no year is given). "May" is the month only after `in`, `during`, `since`, `until`, `early`, `late` or `mid`, or with a day or year |
-| `on Valentine's day`, `Christmas (eve)`, `Halloween`, `New Year's eve`, `Thanksgiving`, `the fourth of July` | the most recent one |
-| `before March`, `since January`, `after 2022`, `until 2022` | everything before or after that date (nothing when that would end in the future, such as `after April` in April) |
+| `in March`, `March 15th`, `the 3rd of March`, `May 2021`, `in March and April`, `in 2022` | that month, day or year (the most recent one when no year is given). "May" is the month only after `in`, `during`, `since`, `until`, `early`, `late` or `mid`, with a year, or with an ordinal day (`May 2nd`, `1st May`); a plain number next to it (`option 1 may work`) is not a date. A year after `before` / `after` / `since` followed by a noun (`after 2000 steps`) is a count |
+| `on Valentine's day`, `for Christmas`, `Christmas eve`, `on Halloween`, `New Year's eve`, `at Thanksgiving`, `the fourth of July` | the most recent one. A holiday name needs a date word before it (`on`, `for`, `at`, `since`, `before`, …) or `day` / `eve` after it, so `christmas tree` or `halloween costume` names no date |
+| `before March`, `since January`, `since Monday`, `after 2022`, `until 2022` | everything before or after that date (nothing when that would end in the future, such as `after April` in April) |
 | `two days before Christmas`, `a week after March 3rd` | that date moved by the offset |
-| `before the migration`, `after I moved to Berlin`, `since I started the course` | before or after the event: the `valid_from` of the best BM25 match for the event's words among the facts you can see (no match, no window) |
+| `before the migration`, `after I moved to Berlin`, `since I started the course`, `after moving` | before or after the event: the `valid_from` of the best BM25 match for the event's words among the facts you can see (no match, no window). Habits are not events: `before bed`, `after work`, `after dinner`, `before I leave` name nothing, and without `the` / `a` / `my` / `I` the event must start with a verb form (`after moving`) |
 | `latest`, `most recent(ly)`, `newest`, `current(ly)`, `now`, `these days`, `the last time`, `recently` | prefer the newest facts |
 
 When the query names a window:
 
-* facts whose valid interval overlaps it are admitted even if superseded since, so "where did I live last year?" finds the address that was true then. Open facts count at `valid_from`. Nothing after `as_of` is admitted;
+* facts whose valid interval overlaps it are admitted even if superseded since, so "where did I live last year?" finds the address that was true then, when the move was recorded with `memory.invalidate` / `supersedes`. Open facts (no `valid_to`) count at `valid_from`, the moment they were recorded, not as true until now: most memories record something that happened, and counting every open fact as still true would put all of them inside every past window. A state that is still true and began before the window ("I live in Berlin", recorded years ago) therefore ranks by its distance from the window, like an event;
 * the recency term measures closeness to the window instead of to now;
 * `w_time · proximity` is added to the score: 1 inside the window, `exp(−gap / scale)` outside, with `scale` half the window's width (one day to 30 days);
 * a fact linked `SUPERSEDES` to one already returned with the same text is skipped, like a `SAME_AS` twin (consolidation closes the older of two identical facts that way).
 
-Placing an event bound runs a second BM25 lookup. If it might not fit in what is left of the query's `max_scanned_keys` budget, the event is dropped and the recall runs without a window rather than failing; its postings count in `postings_scanned`.
+Placing an event bound runs a second BM25 lookup. If the lookup, or the rest of the recall with the window it gives, would not fit in the query's `max_scanned_keys` budget, the keys charged from the lookup on are given back and the recall runs without a window, so it costs what the same query with `time_phrases: false` costs and never fails because of the event; the lookup's postings count in `postings_scanned` when the window is used.
 
-"Latest" adds `w_latest` times the fact's newness among the candidates (0 for the oldest, 1 for the newest). Questions that ask for a duration ("how many days ago …", "how long …", "how many days before Christmas …") name no window. A query with no time phrase ranks exactly as with `time_phrases: false`. Options: `time_phrases` (default `true`), `w_time` (0.3), `w_latest` (0.05).
+Time phrases apply per partition. A recall reads the default partition unless it asks for several (`partitions`); when it fans out, each partition places an event bound, and scales "latest", among its own facts, and the gateway merges the results by score. So an event found in one partition adds `w_time · proximity` only to that partition's facts, and each partition's newest fact gets the full `w_latest`: keep memories that a time phrase relates in one partition.
+
+"Latest" adds `w_latest` times the fact's newness among the candidates (0 for the oldest, 1 for the newest). In questions that ask for a duration ("how many days before Christmas …", "how long since I moved …"), a `before` / `after` / `since` / `until` bound measures a gap and names no window; other dates in them ("how long was my trip in March?") still do. A query with no time phrase ranks exactly as with `time_phrases: false`. Options: `time_phrases` (default `true`), `w_time` (0.3), `w_latest` (0.05).
 
 ### Suggested memories
 

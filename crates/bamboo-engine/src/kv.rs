@@ -169,6 +169,12 @@ impl ScanBudget {
         self.used.load(Ordering::Relaxed)
     }
 
+    /// Give back every key charged since [`Self::used`] returned `mark`, for
+    /// optional work that is abandoned (nothing else may charge meanwhile).
+    pub fn rewind(&self, mark: u64) {
+        self.used.fetch_min(mark, Ordering::Relaxed);
+    }
+
     /// Remaining keys before the cap (used as a scan limit).
     pub fn remaining(&self) -> usize {
         usize::try_from(self.max.saturating_sub(self.used())).unwrap_or(usize::MAX)

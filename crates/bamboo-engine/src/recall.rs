@@ -628,7 +628,7 @@ pub async fn recall(
         }
     };
     let (bm, vc) = tokio::join!(bm25_branch, vec_branch);
-    let (bm_all, mut postings_scanned, dfs) = bm?;
+    let (bm_all, postings_scanned, dfs) = bm?;
     let (vec_all, vectors_scanned) = vc?;
 
     // Time phrases: a window (resolving "before / after <event>" through
@@ -638,20 +638,94 @@ pub async fn recall(
         true => timephrase::parse(query_text, reference),
         false => None,
     };
-    if let Some(t) = &intent {
-        let (window, scanned) = time_window(
-            kv,
-            scope,
-            admit,
-            t,
-            &dfs,
-            opts.max_postings_per_term,
-            budget,
-        )
-        .await?;
+    let seeds = Seeds {
+        bm_all,
+        vec_all,
+        postings_scanned,
+        vectors_scanned,
+    };
+    let Some(t) = &intent else {
+        return rank(kv, scope, admit, None, seeds, opts, reference, budget).await;
+    };
+    // Placing an event bound is optional: if the lookup, or the rest of the
+    // recall with the window it gives, would run out of scan budget, the keys
+    // charged from here on are given back and the recall runs without the
+    // window, at exactly the cost of a recall without the time phrase.
+    let mark = budget.used();
+    let (window, scanned) = match time_window(
+        kv,
+        scope,
+        admit,
+        t,
+        &dfs,
+        opts.max_postings_per_term,
+        budget,
+    )
+    .await
+    {
+        Err(BambooError::ResourceLimit(_)) if t.window.is_none() => {
+            budget.rewind(mark);
+            (None, 0)
+        }
+        r => r?,
+    };
+    if window.is_none() || t.window.is_some() {
         admit.window = window;
-        postings_scanned += scanned;
+        let mut seeds = seeds;
+        seeds.postings_scanned += scanned;
+        return rank(kv, scope, admit, Some(t), seeds, opts, reference, budget).await;
     }
+    let mut with_window = seeds.clone();
+    with_window.postings_scanned += scanned;
+    admit.window = window;
+    match rank(
+        kv,
+        scope,
+        admit,
+        Some(t),
+        with_window,
+        opts,
+        reference,
+        budget,
+    )
+    .await
+    {
+        Err(BambooError::ResourceLimit(_)) => {
+            budget.rewind(mark);
+            admit.window = None;
+            rank(kv, scope, admit, Some(t), seeds, opts, reference, budget).await
+        }
+        r => r,
+    }
+}
+
+/// What the seeding stage of [`recall`] found.
+#[derive(Clone)]
+struct Seeds {
+    bm_all: Vec<(ObjectId, f64)>,
+    vec_all: Vec<(ObjectId, f64)>,
+    postings_scanned: usize,
+    vectors_scanned: usize,
+}
+
+/// Stages 2 to 5 of [`recall`]: fuse the seeds, expand, rank and pack.
+#[allow(clippy::too_many_arguments)]
+async fn rank(
+    kv: &dyn KvRead,
+    scope: &ScopeSet,
+    admit: Admit,
+    intent: Option<&TimeIntent>,
+    seeds: Seeds,
+    opts: &RecallOptions,
+    reference: Micros,
+    budget: &ScanBudget,
+) -> Result<RecallResult> {
+    let Seeds {
+        bm_all,
+        vec_all,
+        postings_scanned,
+        vectors_scanned,
+    } = seeds;
     let mut vis = Visible::new(kv, scope, admit);
     let bm_top = vis.top_visible(bm_all, opts.k_kw).await?;
     let vec_top = vis.top_visible(vec_all, opts.k_vec).await?;
@@ -727,7 +801,7 @@ pub async fn recall(
         }
         ranked.push((v, f, *s));
     }
-    if intent.as_ref().is_some_and(|t| t.prefer_latest) {
+    if intent.is_some_and(|t| t.prefer_latest) {
         prefer_latest(&mut ranked, opts.w_latest);
     }
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
