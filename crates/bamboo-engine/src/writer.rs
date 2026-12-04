@@ -205,8 +205,11 @@ impl PartitionWriter {
                 batch.put(k, v);
             }
         }
+        // Record the current format in the same batch as the upgrade above,
+        // so older writers refuse the partition from now on.
         let meta = PartitionMeta {
             writer_epoch: epoch,
+            format_version: FORMAT_VERSION,
             ..meta
         };
         batch.put(Key::CatalogMeta.encode()?, encode_record(&meta)?);

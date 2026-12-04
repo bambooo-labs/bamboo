@@ -5,8 +5,9 @@
 use bamboo_core::config::EngineConfig;
 use bamboo_core::keys::{Key, P_DOC_FREQ, P_FTS, P_LABEL, P_POSTING};
 use bamboo_core::model::{
-    decode_doc_freq, decode_record, decode_token_version, encode_doc_freq, parse_rfc3339,
-    EdgeHopHeader, FtPosting, FtsStats, TemporalFilter, Value, VertexRecord, Visibility,
+    decode_doc_freq, decode_record, decode_token_version, encode_doc_freq, encode_record,
+    parse_rfc3339, EdgeHopHeader, FtPosting, FtsStats, PartitionMeta, TemporalFilter, Value,
+    VertexRecord, Visibility, FORMAT_VERSION,
 };
 use bamboo_core::{BambooError, IdempotencyKey, ObjectId, ScopeSet};
 use bamboo_engine::graph::{
@@ -14,8 +15,10 @@ use bamboo_engine::graph::{
     NewEdge, NewVertex, NO_LIMIT,
 };
 use bamboo_engine::kv::KvRead;
+use bamboo_engine::kv::ScanBudget;
 use bamboo_engine::procedures::invalidate;
 use bamboo_engine::reader::PartitionReader;
+use bamboo_engine::recall::keyword;
 use bamboo_engine::writer::{Begin, CommitOutcome, PartitionWriter, StoredResult, WriterIdentity};
 use bamboo_index::tokenizer::TOKEN_VERSION;
 use bytes::Bytes;
@@ -879,16 +882,57 @@ async fn old_keyword_index_is_rebuilt_on_open() {
     )
     .await
     .unwrap();
+    // ... and a version-1 format, as an older binary wrote it.
+    let meta_key = Key::CatalogMeta.encode().unwrap();
+    let mut meta: PartitionMeta =
+        decode_record(&db.get(&meta_key).await.unwrap().unwrap()).unwrap();
+    assert_eq!(meta.format_version, FORMAT_VERSION);
+    meta.format_version = 1;
+    db.put(meta_key.clone(), encode_record(&meta).unwrap())
+        .await
+        .unwrap();
     assert_eq!(fts_version(db.as_ref()).await.unwrap(), 1);
     assert_ne!(keyword_index(db.as_ref()).await, expected);
+
+    // Until a writer upgrades it, queries use the analysis the index was built
+    // with: `Deployments` looks up the unstemmed term, not `deploy` (which
+    // would also match the second fact).
+    let kw = |q: &'static str, kv: Arc<slatedb::Db>| async move {
+        keyword(
+            kv.as_ref(),
+            &ScopeSet::new("agent"),
+            q,
+            10,
+            TemporalFilter::Current,
+            NO_LIMIT,
+            &ScanBudget::unlimited(),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(v, _)| v.id)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(kw("Deployments", db.clone()).await, vec![ids[0]]);
     drop(db);
     w.close().await.unwrap();
 
-    // The next writer rebuilds the index in its opening batch.
+    // The next writer rebuilds the index in its opening batch, and records
+    // the current format so older writers refuse the partition.
     let w2 = open_successor(&store, "w2").await;
     let db = w2.db();
     assert_eq!(keyword_index(db.as_ref()).await, expected);
     assert_eq!(fts_version(db.as_ref()).await.unwrap(), TOKEN_VERSION);
+    let meta: PartitionMeta = decode_record(&db.get(&meta_key).await.unwrap().unwrap()).unwrap();
+    assert_eq!(meta.format_version, FORMAT_VERSION);
+    let mut both = kw("Deployments", db.clone()).await;
+    both.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(
+        both, want,
+        "stemmed: `deployments` and `deployed` both match"
+    );
     assert!(fulltext_rebuild(db.as_ref()).await.unwrap().is_none());
     drop(db);
     w2.close().await.unwrap();
@@ -896,5 +940,28 @@ async fn old_keyword_index_is_rebuilt_on_open() {
     // Once current, reopening leaves the index untouched.
     let w3 = open_successor(&store, "w3").await;
     assert_eq!(keyword_index(w3.db().as_ref()).await, expected);
+    // A partition written by a newer format is refused, as an older binary
+    // refuses this one now.
+    let db = w3.db();
+    let newer = PartitionMeta {
+        format_version: FORMAT_VERSION + 1,
+        ..meta
+    };
+    db.put(meta_key, encode_record(&newer).unwrap())
+        .await
+        .unwrap();
+    drop(db);
     w3.close().await.unwrap();
+    let cfg = EngineConfig {
+        lease_ttl_ms: 10_000,
+        ..cfg()
+    };
+    let err = match PartitionWriter::open(store.clone(), "part-01", &cfg, None, ident("w4")).await {
+        Ok(_) => panic!("a newer format must be refused"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(&err, BambooError::Config(m) if m.contains("format version")),
+        "{err}"
+    );
 }

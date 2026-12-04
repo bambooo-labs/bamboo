@@ -153,7 +153,15 @@ pub fn diff(old: Option<&DocTerms>, new: Option<&DocTerms>) -> IndexDelta {
 
 /// Distinct analyzed query terms.
 pub fn query_terms(q: &str) -> Vec<String> {
-    let set: BTreeSet<String> = tokenize(q).into_iter().collect();
+    query_terms_version(q, crate::tokenizer::TOKEN_VERSION)
+}
+
+/// Distinct query terms analyzed as an index built at `version` was
+/// (`FTS/version`), so the lookup matches the stored terms.
+pub fn query_terms_version(q: &str, version: u32) -> Vec<String> {
+    let set: BTreeSet<String> = crate::tokenizer::tokenize_version(q, version)
+        .into_iter()
+        .collect();
     set.into_iter().collect()
 }
 

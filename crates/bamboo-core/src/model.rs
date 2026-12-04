@@ -565,8 +565,13 @@ pub struct PartitionMeta {
     pub partition: String,
 }
 
-/// Current on-disk format version.
-pub const FORMAT_VERSION: u32 = 1;
+/// Current on-disk format version, recorded in `CAT/meta` by every writer
+/// that opens a partition. A binary refuses to write a partition whose
+/// version is newer than its own.
+///
+/// 1: the original format. 2: the keyword index uses stemmed terms
+/// (`FTS/version` 2), so a writer without stemming must not add to it.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Serialize a record with bincode.
 pub fn encode_record<T: Serialize>(v: &T) -> Result<Vec<u8>> {

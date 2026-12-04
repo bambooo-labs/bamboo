@@ -8,7 +8,9 @@
 //! identifiers, numbers, versions and non-English words are indexed as written.
 //!
 //! The same analysis runs at index and query time. Any change to it must bump
-//! [`TOKEN_VERSION`], which makes the writer rebuild the keyword index once.
+//! [`TOKEN_VERSION`], which makes the writer rebuild the keyword index once;
+//! until then, queries use the analysis the index was built with
+//! ([`tokenize_version`]).
 
 use rust_stemmers::{Algorithm, Stemmer};
 use std::sync::OnceLock;
@@ -63,6 +65,12 @@ pub fn stem(token: &str) -> String {
 
 /// Tokenize `text` into lowercase, stemmed terms, dropping stopwords.
 pub fn tokenize(text: &str) -> Vec<String> {
+    tokenize_version(text, TOKEN_VERSION)
+}
+
+/// Tokenize with the analysis of an index built at `version` (1: no
+/// stemming), so a query matches the terms actually stored.
+pub fn tokenize_version(text: &str, version: u32) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split(|c: char| !is_word_char(c)) {
         let trimmed = raw.trim_matches(is_edge_char);
@@ -73,7 +81,7 @@ pub fn tokenize(text: &str) -> Vec<String> {
         if lower.len() > MAX_TERM_LEN || is_stopword(&lower) {
             continue;
         }
-        out.push(stem(&lower));
+        out.push(if version >= 2 { stem(&lower) } else { lower });
     }
     out
 }
@@ -81,6 +89,19 @@ pub fn tokenize(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_1_analysis_does_not_stem() {
+        assert_eq!(
+            tokenize_version("Deployments of checkout-api", 1),
+            vec!["deployments", "checkout-api"]
+        );
+        assert_eq!(
+            tokenize_version("Deployments of checkout-api", TOKEN_VERSION),
+            tokenize("Deployments of checkout-api")
+        );
+        assert_eq!(tokenize("Deployments"), vec!["deploy"]);
+    }
 
     #[test]
     fn stopwords_are_sorted_for_binary_search() {
