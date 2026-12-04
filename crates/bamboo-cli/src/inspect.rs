@@ -3,8 +3,9 @@
 
 use bamboo_core::keys::{render_key, Key};
 use bamboo_core::model::{
-    decode_doc_freq, decode_record, decode_seq, AuditRecord, EdgeHopHeader, EdgeRecord, FtPosting,
-    FtsStats, IvfMeta, PartitionMeta, SchemaEntry, SuggestionRecord, TxOutcomeRecord, VertexRecord,
+    decode_doc_freq, decode_record, decode_seq, decode_token_version, AuditRecord, EdgeHopHeader,
+    EdgeRecord, FtPosting, FtsStats, IvfMeta, PartitionMeta, SchemaEntry, SuggestionRecord,
+    TxOutcomeRecord, VertexRecord,
 };
 
 fn json<T: serde::Serialize>(v: &T) -> String {
@@ -24,6 +25,10 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::Posting { .. }) => FtPosting::decode(value).map(|p| format!("{p:?}")),
         Ok(Key::DocFreq { .. }) => decode_doc_freq(value).map(|d| format!("doc_freq = {d}")),
         Ok(Key::FtsStats) => FtsStats::decode(value).map(|s| format!("{s:?}")),
+        Ok(Key::FtsVersion) => decode_token_version(value).map(|v| format!("token_version = {v}")),
+        Ok(Key::FtsCleanup) => {
+            decode_token_version(value).map(|v| format!("cleanup_from_version = {v}"))
+        }
         // The dimension count is not in the value (an optional model tag
         // follows the components), so only the size is shown.
         Ok(Key::Vector(_) | Key::VectorPiece { .. }) => {
@@ -66,7 +71,9 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_core::model::{encode_doc_freq, encode_record, Value, Visibility};
+    use bamboo_core::model::{
+        encode_doc_freq, encode_record, encode_token_version, Value, Visibility,
+    };
     use bamboo_core::{IdempotencyKey, ObjectId};
     use std::collections::BTreeMap;
 
@@ -151,6 +158,16 @@ mod tests {
                 .encode()
                 .to_vec(),
                 "doc_count: 4",
+            ),
+            (
+                key(Key::FtsVersion),
+                encode_token_version(2).to_vec(),
+                "token_version = 2",
+            ),
+            (
+                key(Key::FtsCleanup),
+                encode_token_version(1).to_vec(),
+                "cleanup_from_version = 1",
             ),
             (
                 key(Key::Vector(id)),
@@ -282,6 +299,8 @@ mod tests {
             }),
             key(Key::DocFreq { term: "x".into() }),
             key(Key::FtsStats),
+            key(Key::FtsVersion),
+            key(Key::FtsCleanup),
             key(Key::Vertex(id)),
         ] {
             let out = describe(&k, &[1, 2]);

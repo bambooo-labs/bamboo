@@ -401,6 +401,19 @@ pub fn decode_doc_freq(b: &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(arr4(b)?))
 }
 
+/// Value of `FTS/version`: the text-analysis version (4 bytes, little endian).
+/// A store without the key was written with version 1.
+pub fn encode_token_version(v: u32) -> [u8; 4] {
+    v.to_le_bytes()
+}
+
+pub fn decode_token_version(b: &[u8]) -> Result<u32> {
+    if b.len() != 4 {
+        return Err(BambooError::Codec("FTS/version must be 4 bytes".into()));
+    }
+    Ok(u32::from_le_bytes(arr4(b)?))
+}
+
 /// Value of `CAT/seq`: the commit sequence number (8 bytes, little endian).
 pub fn encode_seq(seq: u64) -> [u8; 8] {
     seq.to_le_bytes()
@@ -595,8 +608,13 @@ pub struct PartitionMeta {
     pub partition: String,
 }
 
-/// Current on-disk format version.
-pub const FORMAT_VERSION: u32 = 1;
+/// Current on-disk format version, recorded in `CAT/meta` by every writer
+/// that opens a partition. A binary refuses to write a partition whose
+/// version is newer than its own.
+///
+/// 1: the original format. 2: the keyword index uses stemmed terms
+/// (`FTS/version` 2), so a writer without stemming must not add to it.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Serialize a record with bincode.
 pub fn encode_record<T: Serialize>(v: &T) -> Result<Vec<u8>> {
@@ -670,6 +688,8 @@ mod tests {
         };
         assert_eq!(FtPosting::decode(&p.encode()).unwrap(), p);
         assert_eq!(decode_doc_freq(&encode_doc_freq(42)).unwrap(), 42);
+        assert_eq!(decode_token_version(&encode_token_version(2)).unwrap(), 2);
+        assert!(decode_token_version(&[1, 2]).is_err());
         let s = FtsStats {
             doc_count: 2,
             total_tokens: 13,

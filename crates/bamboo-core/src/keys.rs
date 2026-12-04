@@ -11,7 +11,7 @@
 //! | `PI/`   | `PI/{index_name}/{sortable_val}/{uuid}`           |
 //! | `FT/`   | `FT/{term}/{uuid}`                                |
 //! | `FT$/`  | `FT$/{term}`                                      |
-//! | `FTS/`  | `FTS/stats`                                       |
+//! | `FTS/`  | `FTS/stats`, `FTS/version`                        |
 //! | `VEC/`  | `VEC/{uuid}`                                      |
 //! | `TX/`   | `TX/{idempotency_key}`                            |
 //! | `SC/`   | `SC/{kind}/{name}`                                |
@@ -295,6 +295,11 @@ pub enum Key {
         term: String,
     },
     FtsStats,
+    /// Version of the text analysis the `FT/` entries were built with.
+    FtsVersion,
+    /// Present while entries of an older analysis are still being removed
+    /// after a keyword index rebuild; holds that older version.
+    FtsCleanup,
     /// The vector of a memory, or of its first piece.
     Vector(ObjectId),
     /// The vector of a later piece of a long memory (`piece >= 1`):
@@ -431,6 +436,8 @@ impl Key {
                 out.extend_from_slice(term.as_bytes());
             }
             Key::FtsStats => out.extend_from_slice(b"FTS/stats"),
+            Key::FtsVersion => out.extend_from_slice(b"FTS/version"),
+            Key::FtsCleanup => out.extend_from_slice(b"FTS/cleanup"),
             Key::Vector(id) => {
                 out.extend_from_slice(P_VECTOR);
                 push_id(&mut out, id);
@@ -554,6 +561,12 @@ impl Key {
         }
         if b == b"FTS/stats" {
             return Ok(Key::FtsStats);
+        }
+        if b == b"FTS/version" {
+            return Ok(Key::FtsVersion);
+        }
+        if b == b"FTS/cleanup" {
+            return Ok(Key::FtsCleanup);
         }
         if let Some(r) = b.strip_prefix(P_VECTOR) {
             if r.len() == OBJECT_ID_LEN {
@@ -957,6 +970,8 @@ mod tests {
             (arb_token(), arb_id()).prop_map(|(term, id)| Key::Posting { term, id }),
             arb_token().prop_map(|term| Key::DocFreq { term }),
             Just(Key::FtsStats),
+            Just(Key::FtsVersion),
+            Just(Key::FtsCleanup),
             arb_id().prop_map(Key::Vector),
             (arb_id(), 1..=MAX_VECTOR_PIECE).prop_map(|(id, piece)| Key::VectorPiece { id, piece }),
             "[ -~]{1,64}".prop_map(|s| Key::Tx(IdempotencyKey::new(s).unwrap())),
@@ -1120,6 +1135,8 @@ mod tests {
             "FT$/err_504"
         );
         assert_eq!(Key::FtsStats.to_string(), "FTS/stats");
+        assert_eq!(Key::FtsVersion.to_string(), "FTS/version");
+        assert_eq!(Key::FtsCleanup.to_string(), "FTS/cleanup");
         assert_eq!(Key::CatalogMeta.to_string(), "CAT/meta");
         // FT/, FT$/ and FTS/ namespaces never overlap.
         assert!(!b"FT$/x".starts_with(P_POSTING));

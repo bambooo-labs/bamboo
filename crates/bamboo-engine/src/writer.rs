@@ -17,7 +17,10 @@
 //!   use it as a read-your-writes barrier.
 
 use crate::audit::{AuditContext, AuditCounts};
-use crate::graph::{default_schema, load_schema, GraphTx, Schema, WriteStats};
+use crate::graph::{
+    default_schema, fts_version, fulltext_rebuild, load_schema, GraphTx, Schema, WriteStats,
+    REBUILD_CHUNK,
+};
 use crate::kv::KvRead;
 use bamboo_core::config::EngineConfig;
 use bamboo_core::error::{BambooError, Result};
@@ -192,11 +195,33 @@ impl PartitionWriter {
             },
         };
         let mut schema = load_schema(kv).await?;
-        let mut batch = WriteBatch::new();
         let meta = PartitionMeta {
             writer_epoch: epoch,
+            format_version: FORMAT_VERSION,
             ..meta
         };
+        // Bring the keyword index up to the current text analysis. Record the
+        // current format first, so older writers refuse the partition before
+        // any upgraded entry exists; then rebuild in bounded batches (or
+        // finish the cleanup of an interrupted rebuild).
+        if fts_version(kv).await? < bamboo_index::tokenizer::TOKEN_VERSION {
+            let mut first = WriteBatch::new();
+            first.put(Key::CatalogMeta.encode()?, encode_record(&meta)?);
+            let handle = db.write(first).await.map_err(map_slate_err)?;
+            handle.await_durable().await.map_err(map_slate_err)?;
+        }
+        let started = std::time::Instant::now();
+        if let Some(r) = fulltext_rebuild(&db, REBUILD_CHUNK).await? {
+            tracing::info!(
+                partition,
+                from_version = r.from_version,
+                documents = r.documents,
+                batches = r.batches,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "rebuilt keyword index for the current text analysis"
+            );
+        }
+        let mut batch = WriteBatch::new();
         batch.put(Key::CatalogMeta.encode()?, encode_record(&meta)?);
         if schema.entries.is_empty() {
             for e in default_schema(now, cfg.default_vec_dims) {

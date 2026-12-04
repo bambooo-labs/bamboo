@@ -22,6 +22,18 @@ Each of the 500 questions comes with its own history of about 48 timestamped cha
   <img alt="Line chart of Recall@k on LongMemEval-S, Bamboo vs BM25: top 1 21.7% vs 17.9%, top 3 76.4% vs 65.4%, top 5 82.3% vs 74.2%, top 10 89.3% vs 82.3%, top 30 97.4% vs 95.7%, top 50 100% vs 100%." src="../../docs/assets/bench-recall-light.svg">
 </picture>
 
+### Stemming and tuned BM25
+
+`memory.keyword` now stems English words (Snowball) and uses BM25 `k1 = 0.6` instead of 1.2. The tables above were measured before this change. To keep the comparison honest, `k1` and `b` were chosen on the tuning questions only (positions 0, 5, 10, …: 100 questions, 83 scored), and the gain is reported on the other 400 (336 scored), which played no part in the choice.
+
+| Held-out questions (336 scored) | Recall_any@1 | Recall_all@3 | Recall_all@5 | Recall_all@10 | NDCG@10 |
+|---|---|---|---|---|---|
+| Before (no stemming, `k1 = 1.2`) | 81.5% | 76.2% | 81.5% | 89.6% | 87.2% |
+| Stemming alone (`k1 = 1.2`) | 85.1% | 78.9% | 85.1% | 92.0% | 89.2% |
+| **Stemming, `k1 = 0.6`** | **84.5%** | **78.0%** | **85.1%** | **92.3%** | **89.3%** |
+
+Over all 419 scored questions, Recall_all@5 goes from 82.3% to 86.2% and Recall_all@10 from 89.3% to 92.4%. The median query is unchanged on this machine: 1.11–1.20 ms before and 1.17–1.26 ms after (two runs each). The gain comes from stemming: on the held-out questions, stemming with the old `k1 = 1.2` scores the same Recall_all@5 and slightly higher at the top 1 and 3, so the lower `k1` that won on the tuning questions adds nothing measurable there (±0.9 points, within a few questions either way). On the tuning questions, Recall_all@5 stays within two questions (2.4 points) of its best across `k1` 0.4–1.8 and every `b` in the grid, so `k1` was chosen on Recall_all@3 and NDCG. `b` stays at its previous 0.75: at `k1 = 0.6`, `b` from 0.6 to 0.9 ties on Recall_all@3/5/10 and differs by at most 0.0002 in NDCG@10 (one question's rank), so the grid gave no reason to move it. Numbers and the full grid are in `results/p2b-b1-keyword.json`.
+
 ### One document per user turn
 
 | System | Session R_all@5 | Session NDCG@5 | Session R_all@10 | Turn R_all@5 | Turn NDCG@5 | Turn R_all@10 | Turn R_all@50 |
@@ -326,13 +338,30 @@ python bakeoff.py out/corpus_session.jsonl results/p2a-embeddinggemma.json --nam
 
 The other models: `BAAI/bge-base-en-v1.5`, `nomic-ai/nomic-embed-text-v1.5`, `onnx-community/embeddinggemma-2-ONNX`. `embed_local.py` saves progress every 2,000 texts and resumes if it is run again.
 
+### Tuning BM25 `k1` and `b`
+
+```bash
+cargo build --release -p bamboo-bench   # also builds target/release/bm25-grid
+../../target/release/bm25-grid --input out/corpus_session.jsonl --out-dir out/grid \
+  --k1 0.4,0.6,0.9,1.2,1.5,1.8,2.1,2.5 --b 0.2,0.3,0.45,0.6,0.75,0.9,1.0
+for f in out/grid/*.ranks.jsonl; do
+  venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl "$f" session "${f%.ranks.jsonl}" --split tune
+done
+# set the chosen pair in Bm25Params::default (crates/bamboo-index/src/bm25.rs), rebuild, then judge it on the rest:
+../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/keyword.ranks.jsonl --mode keyword --k 1000
+venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/keyword.ranks.jsonl session out/keyword_heldout --split heldout
+```
+
+`bm25-grid` ranks only the tuning questions, with the engine's own tokenizer and BM25 code, so held-out questions never influence the choice.
+
 ## Files
 
 | File | Purpose |
 |---|---|
 | `prepare.py` | Builds the per-question corpus exactly as LongMemEval's flat index does. Writes generic JSONL with a SHA-1 per text. |
 | `../../crates/bamboo-bench` (`bamboo-bench`) | Loads each question into a fresh engine with Cypher `CREATE`, ranks with `memory.keyword`, `memory.vector` or `memory.recall`, and writes the rankings. |
-| `score.py` | Scores the rankings with LongMemEval's `eval_utils.py`. Re-scoring the reference baseline's own rankings reproduces its metrics exactly (252 of 252 values). |
+| `score.py` | Scores the rankings with LongMemEval's `eval_utils.py`. Re-scoring the reference baseline's own rankings reproduces its metrics exactly (252 of 252 values). `--split tune` or `--split heldout` scores only the tuning questions (positions 0, 5, 10, …) or the rest. |
+| `../../crates/bamboo-bench` (`bm25-grid`) | Ranks the tuning questions with every BM25 `(k1, b)` pair of a grid, using the engine's tokenizer and scoring, for `score.py --split tune`. |
 | `baseline_bm25.py` | LongMemEval's `flat-bm25`, reproduced without its torch and multi-GPU harness. |
 | `embed_openai.py` | Embedding cache builder with the OpenAI API (de-duplicates texts, resumable, standard library only). |
 | `embed_local.py` | The same cache from a local ONNX embedding model (fastembed; default `BAAI/bge-base-en-v1.5`), no API key. |
@@ -341,7 +370,7 @@ The other models: `BAAI/bge-base-en-v1.5`, `nomic-ai/nomic-embed-text-v1.5`, `on
 | `lme_common.py` | Shared corpus construction and scoring helpers. |
 | `length_sweep.py` | Rebuilds each history at nested token budgets, always keeping the evidence sessions. |
 | `baseline_bm25_prepared.py` | LongMemEval's `flat-bm25` over any prepared corpus, written as rankings for `score.py`. |
-| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` and `results/nomic_results.json` hold the vector comparisons. |
+| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` and `results/nomic_results.json` hold the vector comparisons; `results/p2b-b1-keyword.json` holds the stemming and BM25 tuning results. |
 | `qa/run_qa.sh` | Answer accuracy: retrieval log, then LongMemEval's reader and GPT-4o judge, then a summary. `--mock` runs it for free and estimates the cost. |
 | `qa/make_retrieval_log.py` | Converts Bamboo rankings into LongMemEval's retrieval-log format. |
 | `qa/summarize_qa.py` | Overall, task-averaged and per-type accuracy (as `print_qa_metrics.py` computes them). |

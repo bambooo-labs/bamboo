@@ -493,7 +493,7 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `V/{uuid}`, `E/{uuid}` | Vertex and edge records |
 | `AO/{src}/{type}/{dst}/{edge}`, `AI/{dst}/{type}/{src}/{edge}` | Outgoing and incoming adjacency, each with a 17-byte validity header |
 | `LB/{label}/{uuid}`, `PI/{index}/{value}/{uuid}` | Label index and property index |
-| `FT/{term}/{uuid}`, `FT$/{term}`, `FTS/stats` | BM25 postings, document frequencies and corpus statistics |
+| `FT/{term}/{uuid}`, `FT$/{term}`, `FTS/stats`, `FTS/version`, `FTS/cleanup` | BM25 postings, document frequencies, corpus statistics, the text-analysis version and the marker of an unfinished index cleanup |
 | `VEC/{uuid}` | Embedding as `f32` scale + `i8[D]` + an optional 8-byte model tag (780 bytes at D = 768; 772 without a tag) |
 | `VEC/{uuid}/{nnn}` | Vector of piece `nnn` (001–063) of a long memory, in the same encoding; piece 0 is `VEC/{uuid}` |
 | `TX/{key}`, `SC/{kind}/{name}`, `CAT/meta`, `CAT/seq` | Idempotency records, schema, format version / writer epoch, and the latest commit sequence (readers use it to wait for a write) |
@@ -509,7 +509,7 @@ Key encoding rules:
 * Tokens embedded in keys (`label`, `rel_type`, index name, `term`) must not contain `/` or NUL.
 * `PI/` values use an order-preserving binary encoding: sign-flipped big-endian `i64`, IEEE-754 total-order `f64`, and escaped NUL-terminated strings.
 * The adjacency header (`EdgeHopHeader`) is `valid_from_micros: i64` + `has_valid_to: u8` + `valid_to_micros: i64`.
-* `FT/` values are `tf: u32, field_len: u32`; `FT$/` is `doc_freq: u32`; `FTS/stats` is `doc_count: u64, total_tokens: u64`.
+* `FT/` values are `tf: u32, field_len: u32`; `FT$/` is `doc_freq: u32`; `FTS/stats` is `doc_count: u64, total_tokens: u64`; `FTS/version` is `token_version: u32` (a store without it was written with version 1); `FTS/cleanup`, present only while a rebuild removes old entries, is the old `token_version: u32`.
 
 The physical layout is identical on `file://` and `s3://`:
 
@@ -526,7 +526,9 @@ The physical layout is identical on `file://` and `s3://`:
 ## Algorithms
 
 * **Vector quantization:** embeddings are L2-normalised, then `scale = max|v_i| / 127` and `q_i = clamp(round(v_i / scale), -127, 127)`. The dot product accumulates in `i32` and is multiplied by `scale_q · scale_d` once (AVX2, NEON and 32-lane portable kernels), so it approximates cosine similarity.
-* **BM25:** `k1 = 1.2`, `b = 0.75`, `idf = ln(1 + (N − n_t + 0.5) / (n_t + 0.5))`.
+* **Text analysis:** lowercase, split on anything but letters, digits, `_`, `-` and `.` (trimmed from token edges), drop Lucene's 33 English stopwords, then apply the Snowball English stemmer to tokens made only of ASCII letters (`deployments` and `deployed` both become `deploy`). Identifiers, numbers, versions and non-ASCII words are kept as written. The same analysis runs at write and query time.
+* **Keyword index upgrades:** the analysis has a version (`TOKEN_VERSION`, now 2), stored at `FTS/version`. When a writer opens a partition whose version is older, it first records format version 2 in `CAT/meta`, so a binary from before stemming refuses to write the partition instead of adding unstemmed terms. It then rebuilds from the `V/` records in durable batches of at most 2,048 operations, so memory is bounded by one page of 2,048 vertices, one batch, the vocabulary's document frequencies and SlateDB's write buffers, not by the size of the partition. First it only adds: the new postings in `FT/`, then the new `FT$/` document frequencies. Then one batch writes `FTS/stats`, `FTS/version` and an `FTS/cleanup` marker, and readers switch to the new analysis, whose entries are complete. Only after that are the old analysis's postings and document frequencies deleted, and the marker last. So readers never lose a term: before the switch they find everything they found before (and the scores drift only slightly, as shared terms already carry new frequencies), after it they search the new entries. A crash before the switch leaves the old version, and the next writer runs the rebuild again; a crash during the cleanup leaves the marker, and the next writer finishes it. The writer accepts statements only once the rebuild has finished. Queries are analyzed with the version in `FTS/version`, so an upgraded reader or gateway still matches a partition no writer has upgraded yet. Readers from before stemming do not check it and miss inflected words in an upgraded partition: **upgrade readers and gateways first (or together with the writer), then the writer.**
+* **BM25:** `k1 = 0.6`, `b = 0.75`, `idf = ln(1 + (N − n_t + 0.5) / (n_t + 0.5))`. `k1` was chosen by grid search on the LongMemEval tuning questions (positions 0, 5, 10, …); `b` stays at 0.75, since `b` from 0.6 to 0.9 tied on the tuning questions; to re-tune, run `bm25-grid` from `bamboo-bench` and score each pair with `score.py --split tune` (see `bench/longmemeval/README.md`).
 * **Reciprocal rank fusion:** `rrf(u) = Σ 1 / (60 + rank)`, with 1-based ranks.
 * **Final `memory.recall` score:** `0.65 · rrf̂ + 0.20 · exp(−λ · Δt_days) + 0.15 · confidence`, with `λ = ln 2 / 30`.
 * **Token budget:** a fact costs `⌈bytes / 4⌉` tokens; results are packed greedily (default budget 2,000).
@@ -540,6 +542,7 @@ The physical layout is identical on `file://` and `s3://`:
 | `object_store` via `slatedb::object_store` | The whole workspace compiles against one `object_store` version. |
 | `LocalConditionalStore` wrapper | `object_store`'s `LocalFileSystem` returns `NotImplemented` for `PutMode::Update`; the wrapper adds it with an OS file lock and ETag compare, so lease takeover works on `file://`. |
 | `protox` + `tonic-build` | Protobuf compiled in pure Rust; no system `protoc`. |
+| `rust-stemmers` | Snowball English stemmer in pure Rust (MIT / BSD-3-Clause), used by the keyword tokenizer. |
 
 ## Upgrading from `ogm`
 
