@@ -198,6 +198,38 @@ Bamboo is an MCP server with these tools:
 * **Auth.** The same bearer tokens as the rest of the API; without one, `POST /mcp` returns 401 with `WWW-Authenticate: Bearer`.
 * **Browser origins.** Every endpoint refuses requests whose `Origin` is not loopback, `gateway.public_url`, or listed in `gateway.allowed_origins` (403). Clients that are not browsers send no `Origin` and are unaffected. This stops a web page from reaching a localhost Bamboo through DNS rebinding.
 
+### Time phrases in recall
+
+`memory.recall` (and `POST /v1/recall`, MCP `recall`) reads the time phrases in its query, relative to `as_of` or, without one, now. Calendar days are UTC.
+
+| The query says | Window |
+|---|---|
+| `yesterday`, `the day before yesterday`, `today`, `last night` | that day |
+| `two weeks ago`, `a couple of days ago`, `10 days ago`, `a month ago` | that time, ± a quarter of the distance (at least a day) |
+| `last Saturday`, `this past Friday`, `on Monday`, `the past weekend` | the most recent such day or weekend |
+| `last week` / `last month` / `last year` | the previous calendar week (Monday to Sunday), month or year |
+| `this week` / `this month` / `this year`, `the start of the year` | from its start until now |
+| `the past two weeks`, `in the last 3 months`, `the past few months` | that long until now (not `the last week of March` or `the last day of my trip`, which name part of something else) |
+| `in March`, `March 15th`, `the 3rd of March`, `May 2021`, `in March and April`, `in 2022` | that month, day or year (the most recent one when no year is given). "May" is the month only after `in`, `during`, `since`, `until`, `early`, `late` or `mid`, with a year, or with an ordinal day (`May 2nd`, `1st May`); a plain number next to it (`option 1 may work`) is not a date. A year after `before` / `after` / `since` followed by a noun (`after 2000 steps`) is a count |
+| `on Valentine's day`, `for Christmas`, `Christmas eve`, `on Halloween`, `New Year's eve`, `at Thanksgiving`, `the fourth of July` | the most recent one. A holiday name needs a date word before it (`on`, `for`, `at`, `since`, `before`, …) or `day` / `eve` after it, so `christmas tree` or `halloween costume` names no date |
+| `before March`, `since January`, `since Monday`, `after 2022`, `until 2022` | everything before or after that date (nothing when that would end in the future, such as `after April` in April) |
+| `two days before Christmas`, `a week after March 3rd` | that date moved by the offset |
+| `before the migration`, `after I moved to Berlin`, `since I started the course`, `after moving` | before or after the event: the `valid_from` of the best BM25 match for the event's words among the facts you can see (no match, no window). Habits are not events: `before bed`, `after work`, `after dinner`, `before I leave` name nothing, and without `the` / `a` / `my` / `I` the event must start with a verb form (`after moving`) |
+| `latest`, `most recent(ly)`, `newest`, `current(ly)`, `now`, `these days`, `the last time`, `recently` | prefer the newest facts |
+
+When the query names a window:
+
+* facts whose valid interval overlaps it are admitted even if superseded since, so "where did I live last year?" finds the address that was true then, when the move was recorded with `memory.invalidate` / `supersedes`. Open facts (no `valid_to`) count at `valid_from`, the moment they were recorded, not as true until now: most memories record something that happened, and counting every open fact as still true would put all of them inside every past window. A state that is still true and began before the window ("I live in Berlin", recorded years ago) therefore ranks by its distance from the window, like an event;
+* the recency term measures closeness to the window instead of to now;
+* `w_time · proximity` is added to the score: 1 inside the window, `exp(−gap / scale)` outside, with `scale` half the window's width (one day to 30 days);
+* a fact linked `SUPERSEDES` to one already returned with the same text is skipped, like a `SAME_AS` twin (consolidation closes the older of two identical facts that way).
+
+Placing an event bound runs a second BM25 lookup. If the lookup, or the rest of the recall with the window it gives, would not fit in the query's `max_scanned_keys` budget, the keys charged from the lookup on are given back and the recall runs without a window, so it costs what the same query with `time_phrases: false` costs and never fails because of the event; the lookup's postings count in `postings_scanned` when the window is used.
+
+Time phrases apply per partition. A recall reads the default partition unless it asks for several (`partitions`); when it fans out, each partition places an event bound, and scales "latest", among its own facts, and the gateway merges the results by score. So an event found in one partition adds `w_time · proximity` only to that partition's facts, and each partition's newest fact gets the full `w_latest`: keep memories that a time phrase relates in one partition.
+
+"Latest" adds `w_latest` times the fact's newness among the candidates (0 for the oldest, 1 for the newest). In questions that ask for a duration ("how many days before Christmas …", "how long since I moved …"), a `before` / `after` / `since` / `until` bound measures a gap and names no window; other dates in them ("how long was my trip in March?") still do. A query with no time phrase ranks exactly as with `time_phrases: false`. Options: `time_phrases` (default `true`), `w_time` (0.3), `w_latest` (0.05).
+
 ### Suggested memories
 
 Instead of saving everything automatically, an AI can suggest a few facts at the end of a conversation and a person approves each one. Suggestions are off until a workspace turns them on (`[engine.suggestions] enabled = true` or `BAMBOO_SUGGESTIONS=on`), and are offered through MCP (`suggest_memories` and friends), `bamboo proxy --suggest` and `/v1/suggestions`.
@@ -379,7 +411,7 @@ The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Re
 | `memory.consolidate(options?)` | `action, kept, other, similarity, reason` (administrators; options: `dry_run`, `similarity`, `neighbours`, `batch`, `since`) |
 | `memory.audit(options?)` | `id, at, seq, actor, action, maintenance, statement_sha256, idempotency_key, created, updated, deleted, ids_omitted` (options: `since`, `until`, `actor`, `object`, `limit`; see [Audit trail](#audit-trail)) |
 
-  `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `w_rrf`, `w_recency`, `w_confidence`, `half_life_days`.
+  `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `w_rrf`, `w_recency`, `w_confidence`, `half_life_days`, `time_phrases`, `w_time`, `w_latest` (see [Time phrases in recall](#time-phrases-in-recall)).
 
 **Guardrails:**
 * `id` cannot be set or removed.
@@ -530,7 +562,7 @@ The physical layout is identical on `file://` and `s3://`:
 * **Keyword index upgrades:** the analysis has a version (`TOKEN_VERSION`, now 2), stored at `FTS/version`. When a writer opens a partition whose version is older, it first records format version 2 in `CAT/meta`, so a binary from before stemming refuses to write the partition instead of adding unstemmed terms. It then rebuilds from the `V/` records in durable batches of at most 2,048 operations, so memory is bounded by one page of 2,048 vertices, one batch, the vocabulary's document frequencies and SlateDB's write buffers, not by the size of the partition. First it only adds: the new postings in `FT/`, then the new `FT$/` document frequencies. Then one batch writes `FTS/stats`, `FTS/version` and an `FTS/cleanup` marker, and readers switch to the new analysis, whose entries are complete. Only after that are the old analysis's postings and document frequencies deleted, and the marker last. So readers never lose a term: before the switch they find everything they found before (and the scores drift only slightly, as shared terms already carry new frequencies), after it they search the new entries. A crash before the switch leaves the old version, and the next writer runs the rebuild again; a crash during the cleanup leaves the marker, and the next writer finishes it. The writer accepts statements only once the rebuild has finished. Queries are analyzed with the version in `FTS/version`, so an upgraded reader or gateway still matches a partition no writer has upgraded yet. Readers from before stemming do not check it and miss inflected words in an upgraded partition: **upgrade readers and gateways first (or together with the writer), then the writer.**
 * **BM25:** `k1 = 0.6`, `b = 0.75`, `idf = ln(1 + (N − n_t + 0.5) / (n_t + 0.5))`. `k1` was chosen by grid search on the LongMemEval tuning questions (positions 0, 5, 10, …); `b` stays at 0.75, since `b` from 0.6 to 0.9 tied on the tuning questions; to re-tune, run `bm25-grid` from `bamboo-bench` and score each pair with `score.py --split tune` (see `bench/longmemeval/README.md`).
 * **Reciprocal rank fusion:** `rrf(u) = Σ 1 / (60 + rank)`, with 1-based ranks.
-* **Final `memory.recall` score:** `0.65 · rrf̂ + 0.20 · exp(−λ · Δt_days) + 0.15 · confidence`, with `λ = ln 2 / 30`.
+* **Final `memory.recall` score:** `0.65 · rrf̂ + 0.20 · exp(−λ · Δt_days) + 0.15 · confidence`, with `λ = ln 2 / 30`. When the query names a time, `Δt` is the distance to that window and `w_time · proximity` is added; "latest" adds `w_latest · newness` (see [Time phrases in recall](#time-phrases-in-recall)).
 * **Token budget:** a fact costs `⌈bytes / 4⌉` tokens; results are packed greedily (default budget 2,000).
 
 ## Dependency notes

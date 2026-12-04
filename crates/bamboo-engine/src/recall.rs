@@ -13,11 +13,17 @@
 //!    seeds, skipping edges whose 17-byte hop header fails the temporal filter.
 //! 4. **Rank**: `0.65·rrf̂ + 0.20·recency + 0.15·confidence` over `:Fact`
 //!    candidates, attaching entity context and `(:Episode)` provenance.
+//!    When the query names a time ([`bamboo_index::timephrase`]: "last
+//!    month", "two weeks ago", "before the migration"), facts whose valid
+//!    interval overlaps that window are admitted even if superseded since, and
+//!    `w_time · proximity` is added; "latest" / "current" adds `w_latest` times
+//!    the fact's newness among the candidates. A query with no time phrase
+//!    ranks exactly as without this step.
 //! 5. **Pack** greedily into `token_budget` (`⌈bytes/4⌉`), skipping a fact
 //!    linked `SAME_AS` to one already packed.
 
 use crate::embed::VectorModel;
-use crate::graph::{doc_freq, fts_header, get_vertex, hops, postings, vertex_visible, Direction};
+use crate::graph::{doc_freq, fts_header, get_vertex, hops, postings, Direction};
 use crate::ivf::IvfSearch;
 use crate::kv::{KvRead, ScanBudget};
 use crate::procedures::FROM;
@@ -25,8 +31,9 @@ use bamboo_core::error::{BambooError, Result};
 use bamboo_core::keys::{ivf_list_prefix, Key, P_VECTOR};
 use bamboo_core::model::{format_micros, Micros, TemporalFilter, Value, VertexRecord};
 use bamboo_core::{ObjectId, ScopeSet};
-use bamboo_index::bm25::{query_terms_version, Bm25Accumulator, Bm25Params};
+use bamboo_index::bm25::{query_terms, query_terms_version, Bm25Accumulator, Bm25Params};
 use bamboo_index::fusion::{final_score, rrf, RankWeights, RRF_K};
+use bamboo_index::timephrase::{self, TimeIntent, TimeWindow};
 use bamboo_index::vector::{encoded_model, QuantizedVec};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -64,7 +71,18 @@ pub struct RecallOptions {
     /// Search the `VI/` index instead of scanning every vector. Set by the
     /// engine, never by callers.
     pub ivf: Option<IvfSearch>,
+    /// Read time phrases in the query ("last month", "latest").
+    pub time_phrases: bool,
+    /// Weight of the time-window term when the query names a time.
+    pub w_time: f64,
+    /// Weight of the newest-first term when the query asks for the latest.
+    pub w_latest: f64,
 }
+
+/// Default `w_time`.
+pub const DEFAULT_W_TIME: f64 = 0.3;
+/// Default `w_latest`.
+pub const DEFAULT_W_LATEST: f64 = 0.05;
 
 impl Default for RecallOptions {
     fn default() -> Self {
@@ -80,6 +98,9 @@ impl Default for RecallOptions {
             weights: RankWeights::default(),
             vector_model: VectorModel::UNCHECKED,
             ivf: None,
+            time_phrases: true,
+            w_time: DEFAULT_W_TIME,
+            w_latest: DEFAULT_W_LATEST,
         }
     }
 }
@@ -129,7 +150,7 @@ impl RecallOptions {
                 )))
             }
         };
-        const KNOWN: [&str; 13] = [
+        const KNOWN: [&str; 16] = [
             "k_kw",
             "k_vec",
             "n_seed",
@@ -143,6 +164,9 @@ impl RecallOptions {
             "w_confidence",
             "half_life_days",
             "k",
+            "time_phrases",
+            "w_time",
+            "w_latest",
         ];
         if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
             return Err(BambooError::InvalidArgument(format!(
@@ -160,6 +184,16 @@ impl RecallOptions {
             Some(v) => Some(crate::graph::value_to_micros(v, "as_of")?),
         };
         let k = opt_usize(m, "k", 0)?;
+        let time_phrases = match m.get("time_phrases") {
+            None | Some(Value::Null) => d.time_phrases,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => {
+                return Err(BambooError::InvalidArgument(format!(
+                    "option `time_phrases` must be a boolean, got {}",
+                    other.type_name()
+                )))
+            }
+        };
         Ok(RecallOptions {
             k_kw: opt_usize(m, "k_kw", if k > 0 { k } else { d.k_kw })?,
             k_vec: opt_usize(m, "k_vec", if k > 0 { k } else { d.k_vec })?,
@@ -177,6 +211,9 @@ impl RecallOptions {
             },
             vector_model: d.vector_model,
             ivf: None,
+            time_phrases,
+            w_time: opt_f64(m, "w_time", d.w_time)?,
+            w_latest: opt_f64(m, "w_latest", d.w_latest)?,
         })
     }
 
@@ -279,22 +316,53 @@ pub fn estimate_tokens(bytes: usize) -> usize {
     bytes.div_ceil(4)
 }
 
+/// Which versions recall admits: the call's temporal filter, widened by a
+/// time window from the query to facts that were valid during it.
+#[derive(Clone, Copy, Debug)]
+struct Admit {
+    temporal: TemporalFilter,
+    now: Micros,
+    /// `as_of`, or now.
+    reference: Micros,
+    window: Option<TimeWindow>,
+}
+
+impl Admit {
+    fn new(temporal: TemporalFilter, now: Micros, reference: Micros) -> Self {
+        Admit {
+            temporal,
+            now,
+            reference,
+            window: None,
+        }
+    }
+
+    fn admits(&self, valid_from: Micros, valid_to: Option<Micros>) -> bool {
+        self.temporal.admits(valid_from, valid_to, self.now)
+            || self.window.is_some_and(|w| {
+                // Superseded facts that were true during the window; never
+                // facts from after the reference time.
+                valid_to.is_some()
+                    && valid_from <= self.reference
+                    && w.overlaps(valid_from, valid_to)
+            })
+    }
+}
+
 /// Per-call vertex cache with visibility/temporal checks.
 struct Visible<'a> {
     kv: &'a dyn KvRead,
     scope: &'a ScopeSet,
-    temporal: TemporalFilter,
-    now: Micros,
+    admit: Admit,
     cache: HashMap<ObjectId, Option<VertexRecord>>,
 }
 
 impl<'a> Visible<'a> {
-    fn new(kv: &'a dyn KvRead, scope: &'a ScopeSet, temporal: TemporalFilter, now: Micros) -> Self {
+    fn new(kv: &'a dyn KvRead, scope: &'a ScopeSet, admit: Admit) -> Self {
         Visible {
             kv,
             scope,
-            temporal,
-            now,
+            admit,
             cache: HashMap::new(),
         }
     }
@@ -303,9 +371,10 @@ impl<'a> Visible<'a> {
         if let Some(v) = self.cache.get(id) {
             return Ok(v.clone());
         }
-        let v = get_vertex(self.kv, id)
-            .await?
-            .filter(|v| vertex_visible(v, self.scope, self.temporal, self.now));
+        let v = get_vertex(self.kv, id).await?.filter(|v| {
+            self.scope.can_read(&v.visibility, &v.owner)
+                && self.admit.admits(v.valid_from, v.valid_to)
+        });
         self.cache.insert(*id, v.clone());
         Ok(v)
     }
@@ -336,17 +405,30 @@ async fn bm25_candidates(
     max_postings: usize,
     budget: &ScanBudget,
 ) -> Result<(Vec<(ObjectId, f64)>, usize)> {
+    let (cands, scanned, _) = bm25_scan(kv, text, max_postings, budget).await?;
+    Ok((cands, scanned))
+}
+
+/// [`bm25_candidates`], also returning each query term's document frequency.
+async fn bm25_scan(
+    kv: &dyn KvRead,
+    text: &str,
+    max_postings: usize,
+    budget: &ScanBudget,
+) -> Result<(Vec<(ObjectId, f64)>, usize, HashMap<String, u32>)> {
     // Analyze the query as the index was built: a store a writer has not yet
     // upgraded still holds unstemmed terms.
     let (version, stats) = fts_header(kv).await?;
     let terms = query_terms_version(text, version);
+    let mut dfs = HashMap::new();
     if terms.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, dfs));
     }
     let mut acc = Bm25Accumulator::new(stats, Bm25Params::default());
     let mut scanned = 0;
     for t in terms {
         let df = doc_freq(kv, &t).await?;
+        dfs.insert(t.clone(), df);
         if df == 0 {
             continue;
         }
@@ -355,7 +437,7 @@ async fn bm25_candidates(
         budget.charge(p.len() as u64 + 1)?;
         acc.add_term(df, p);
     }
-    Ok((acc.top_k(usize::MAX), scanned))
+    Ok((acc.top_k(usize::MAX), scanned, dfs))
 }
 
 /// A query vector, the model that made it, and the index to search.
@@ -487,7 +569,7 @@ pub async fn keyword(
 ) -> Result<Vec<(VertexRecord, f64)>> {
     let now = bamboo_core::model::now_micros();
     let (cands, _) = bm25_candidates(kv, text, max_postings, budget).await?;
-    let mut vis = Visible::new(kv, scope, temporal, now);
+    let mut vis = Visible::new(kv, scope, Admit::new(temporal, now, now));
     let top = vis.top_visible(cands, k).await?;
     collect_records(&mut vis, top).await
 }
@@ -503,7 +585,7 @@ pub async fn vector(
 ) -> Result<Vec<(VertexRecord, f64)>> {
     let now = bamboo_core::model::now_micros();
     let (cands, _) = vector_candidates(kv, query, budget).await?;
-    let mut vis = Visible::new(kv, scope, temporal, now);
+    let mut vis = Visible::new(kv, scope, Admit::new(temporal, now, now));
     let top = vis.top_visible(cands, k).await?;
     collect_records(&mut vis, top).await
 }
@@ -540,7 +622,7 @@ pub async fn recall(
     };
 
     // 1. Seeds, concurrently.
-    let bm25_branch = bm25_candidates(kv, query_text, opts.max_postings_per_term, budget);
+    let bm25_branch = bm25_scan(kv, query_text, opts.max_postings_per_term, budget);
     let vec_branch = async {
         match &qv {
             Some(q) => vector_candidates(kv, q, budget).await,
@@ -548,10 +630,105 @@ pub async fn recall(
         }
     };
     let (bm, vc) = tokio::join!(bm25_branch, vec_branch);
-    let (bm_all, postings_scanned) = bm?;
+    let (bm_all, postings_scanned, dfs) = bm?;
     let (vec_all, vectors_scanned) = vc?;
 
-    let mut vis = Visible::new(kv, scope, temporal, now);
+    // Time phrases: a window (resolving "before / after <event>" through
+    // BM25) that widens admission and adds a ranking term.
+    let mut admit = Admit::new(temporal, now, reference);
+    let intent = match opts.time_phrases {
+        true => timephrase::parse(query_text, reference),
+        false => None,
+    };
+    let seeds = Seeds {
+        bm_all,
+        vec_all,
+        postings_scanned,
+        vectors_scanned,
+    };
+    let Some(t) = &intent else {
+        return rank(kv, scope, admit, None, seeds, opts, reference, budget).await;
+    };
+    // Placing an event bound is optional: if the lookup, or the rest of the
+    // recall with the window it gives, would run out of scan budget, the keys
+    // charged from here on are given back and the recall runs without the
+    // window, at exactly the cost of a recall without the time phrase.
+    let mark = budget.used();
+    let (window, scanned) = match time_window(
+        kv,
+        scope,
+        admit,
+        t,
+        &dfs,
+        opts.max_postings_per_term,
+        budget,
+    )
+    .await
+    {
+        Err(BambooError::ResourceLimit(_)) if t.window.is_none() => {
+            budget.rewind(mark);
+            (None, 0)
+        }
+        r => r?,
+    };
+    if window.is_none() || t.window.is_some() {
+        admit.window = window;
+        let mut seeds = seeds;
+        seeds.postings_scanned += scanned;
+        return rank(kv, scope, admit, Some(t), seeds, opts, reference, budget).await;
+    }
+    let mut with_window = seeds.clone();
+    with_window.postings_scanned += scanned;
+    admit.window = window;
+    match rank(
+        kv,
+        scope,
+        admit,
+        Some(t),
+        with_window,
+        opts,
+        reference,
+        budget,
+    )
+    .await
+    {
+        Err(BambooError::ResourceLimit(_)) => {
+            budget.rewind(mark);
+            admit.window = None;
+            rank(kv, scope, admit, Some(t), seeds, opts, reference, budget).await
+        }
+        r => r,
+    }
+}
+
+/// What the seeding stage of [`recall`] found.
+#[derive(Clone)]
+struct Seeds {
+    bm_all: Vec<(ObjectId, f64)>,
+    vec_all: Vec<(ObjectId, f64)>,
+    postings_scanned: usize,
+    vectors_scanned: usize,
+}
+
+/// Stages 2 to 5 of [`recall`]: fuse the seeds, expand, rank and pack.
+#[allow(clippy::too_many_arguments)]
+async fn rank(
+    kv: &dyn KvRead,
+    scope: &ScopeSet,
+    admit: Admit,
+    intent: Option<&TimeIntent>,
+    seeds: Seeds,
+    opts: &RecallOptions,
+    reference: Micros,
+    budget: &ScanBudget,
+) -> Result<RecallResult> {
+    let Seeds {
+        bm_all,
+        vec_all,
+        postings_scanned,
+        vectors_scanned,
+    } = seeds;
+    let mut vis = Visible::new(kv, scope, admit);
     let bm_top = vis.top_visible(bm_all, opts.k_kw).await?;
     let vec_top = vis.top_visible(vec_all, opts.k_vec).await?;
     let bm_ids: Vec<ObjectId> = bm_top.iter().map(|x| x.0).collect();
@@ -584,7 +761,7 @@ pub async fn recall(
             let adj = hops(kv, id, Direction::Both, &[], MAX_HOPS_PER_VERTEX).await?;
             budget.charge(adj.len() as u64)?;
             for h in adj {
-                if !temporal.admits(h.header.valid_from, h.header.valid_to, now) {
+                if !admit.admits(h.header.valid_from, h.header.valid_to) {
                     continue;
                 }
                 if vis.get(&h.neighbor).await?.is_none() {
@@ -613,34 +790,58 @@ pub async fn recall(
             continue;
         }
         let rrf_norm = if max_rrf > 0.0 { s / max_rrf } else { 0.0 };
-        let age_days = (reference - v.valid_from) as f64 / 86_400_000_000.0;
-        let f = final_score(rrf_norm, age_days, v.confidence, &opts.weights);
+        // Recency is closeness to the time asked about: the query's window
+        // when it names one, the reference time otherwise.
+        let age = match admit.window {
+            Some(w) => w.gap(v.valid_from, v.valid_to),
+            None => reference - v.valid_from,
+        };
+        let age_days = age as f64 / timephrase::DAY as f64;
+        let mut f = final_score(rrf_norm, age_days, v.confidence, &opts.weights);
+        if let Some(w) = admit.window {
+            f += opts.w_time * w.proximity(v.valid_from, v.valid_to);
+        }
         ranked.push((v, f, *s));
+    }
+    if intent.is_some_and(|t| t.prefer_latest) {
+        prefer_latest(&mut ranked, opts.w_latest);
     }
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
     let candidates = ranked.len();
 
     // 5. Context + provenance, then greedy token packing. A memory linked
-    //    `SAME_AS` to one already returned says the same thing: skip it.
+    //    `SAME_AS` to one already returned says the same thing: skip it. With
+    //    a time window, superseded facts come back too, so a fact linked
+    //    `SUPERSEDES` to a returned one with the same text is skipped as well
+    //    (consolidation closes the older of two identical facts that way).
     let mut hits = Vec::new();
     let mut used = 0usize;
-    let mut returned: HashSet<ObjectId> = HashSet::new();
-    let same_as = [crate::consolidate::SAME_AS.to_string()];
+    let mut returned: HashMap<ObjectId, Option<String>> = HashMap::new();
+    let twin_types = match admit.window {
+        Some(_) => vec![
+            crate::consolidate::SAME_AS.to_string(),
+            crate::procedures::SUPERSEDES.to_string(),
+        ],
+        None => vec![crate::consolidate::SAME_AS.to_string()],
+    };
     for (v, f, s) in ranked {
         if hits.len() >= opts.limit {
             break;
         }
-        let twin = hops(kv, &v.id, Direction::Both, &same_as, MAX_HOPS_PER_VERTEX)
+        let twin = hops(kv, &v.id, Direction::Both, &twin_types, MAX_HOPS_PER_VERTEX)
             .await?
             .iter()
-            .any(|h| {
-                temporal.admits(h.header.valid_from, h.header.valid_to, now)
-                    && returned.contains(&h.neighbor)
+            .any(|h| match returned.get(&h.neighbor) {
+                None => false,
+                Some(text) if h.rel_type == crate::procedures::SUPERSEDES => {
+                    text.is_some() && text.as_deref() == v.text()
+                }
+                Some(_) => admit.admits(h.header.valid_from, h.header.valid_to),
             });
         if twin {
             continue;
         }
-        let (entities, sources) = context(kv, &mut vis, &v, temporal, now).await?;
+        let (entities, sources) = context(kv, &mut vis, &v).await?;
         let bytes =
             v.text().map(str::len).unwrap_or(0) + sources.iter().map(String::len).sum::<usize>();
         let tokens = estimate_tokens(bytes);
@@ -648,7 +849,7 @@ pub async fn recall(
             continue;
         }
         used += tokens;
-        returned.insert(v.id);
+        returned.insert(v.id, v.text().map(str::to_string));
         hits.push(RecallHit {
             bm25_rank: bm_rank.get(&v.id).copied(),
             vec_rank: vec_rank.get(&v.id).copied(),
@@ -670,20 +871,92 @@ pub async fn recall(
     })
 }
 
+/// The window a time phrase names, and the postings scanned to place it. An
+/// event bound ("before the migration") is placed at the `valid_from` of the
+/// best BM25 match for the event's words among the facts the caller can
+/// see; no match, no window. The lookup is optional: when its postings might
+/// not fit in what is left of the scan budget, the event is dropped instead
+/// of failing the recall.
+async fn time_window(
+    kv: &dyn KvRead,
+    scope: &ScopeSet,
+    admit: Admit,
+    t: &TimeIntent,
+    dfs: &HashMap<String, u32>,
+    max_postings: usize,
+    budget: &ScanBudget,
+) -> Result<(Option<TimeWindow>, usize)> {
+    if let Some(w) = t.window {
+        return Ok((Some(w), 0));
+    }
+    let Some(e) = &t.event else {
+        return Ok((None, 0));
+    };
+    if bm25_cost(&e.words, dfs, max_postings) > budget.remaining() as u64 {
+        return Ok((None, 0));
+    }
+    let (cands, scanned) = bm25_candidates(kv, &e.words, max_postings, budget).await?;
+    let mut vis = Visible::new(kv, scope, admit);
+    for (id, _) in cands.into_iter().take(EVENT_LOOKUP) {
+        if let Some(v) = vis.get(&id).await? {
+            if v.has_label(FACT_LABEL) {
+                return Ok((e.window(v.valid_from, admit.reference), scanned));
+            }
+        }
+    }
+    Ok((None, scanned))
+}
+
+/// An upper bound on what [`bm25_candidates`] charges for `text`, from the
+/// document frequencies `dfs` the query's own BM25 pass read (the event's
+/// words come from the query, so no reads are needed; a term not among them
+/// counts as `max_postings`): per term, its postings and two more keys,
+/// counted twice because `kv` may charge the same keys as it reads them;
+/// plus the term statistics and the facts examined afterwards.
+fn bm25_cost(text: &str, dfs: &HashMap<String, u32>, max_postings: usize) -> u64 {
+    let mut cost = 2 + EVENT_LOOKUP as u64;
+    for t in query_terms(text) {
+        let df = dfs.get(&t).map_or(max_postings as u64, |d| u64::from(*d));
+        if df > 0 {
+            cost += 2 * (df.min(max_postings as u64) + 2);
+        }
+    }
+    cost
+}
+
+/// BM25 matches examined when placing an event bound.
+const EVENT_LOOKUP: usize = 64;
+
+/// "latest" / "current": add `w · newness`, where newness runs from 0 for
+/// the oldest candidate to 1 for the newest (by `valid_from`).
+fn prefer_latest(ranked: &mut [(VertexRecord, f64, f64)], w: f64) {
+    let lo = ranked.iter().map(|r| r.0.valid_from).min();
+    let hi = ranked.iter().map(|r| r.0.valid_from).max();
+    let (Some(lo), Some(hi)) = (lo, hi) else {
+        return;
+    };
+    if hi <= lo {
+        return;
+    }
+    let span = (hi - lo) as f64;
+    for r in ranked.iter_mut() {
+        r.1 += w * (r.0.valid_from - lo) as f64 / span;
+    }
+}
+
 /// Names of 1-hop `:Entity` neighbours and `source_uri`s of `[:FROM]->(:Episode)`.
 async fn context(
     kv: &dyn KvRead,
     vis: &mut Visible<'_>,
     v: &VertexRecord,
-    temporal: TemporalFilter,
-    now: Micros,
 ) -> Result<(Vec<String>, Vec<String>)> {
+    let admit = vis.admit;
     let mut entities = Vec::new();
     let mut sources = Vec::new();
     for h in hops(kv, &v.id, Direction::Both, &[], MAX_HOPS_PER_VERTEX).await? {
         // Provenance is historical: keep it even if the FROM edge was closed.
         let is_from = h.outgoing && h.rel_type == FROM;
-        if !is_from && !temporal.admits(h.header.valid_from, h.header.valid_to, now) {
+        if !is_from && !admit.admits(h.header.valid_from, h.header.valid_to) {
             continue;
         }
         if is_from {

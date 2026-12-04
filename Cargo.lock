@@ -388,6 +388,7 @@ name = "bamboo-index"
 version = "0.2.0"
 dependencies = [
  "bamboo-core",
+ "chrono",
  "proptest",
  "rust-stemmers",
  "uuid",
