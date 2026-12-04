@@ -401,6 +401,31 @@ pub async fn maintain(
                 continue;
             }
             let cluster = centroids.assign(&QuantizedVec::from_bytes(&v, dims)?.to_f32());
+            // A write during the build may have listed it already: drop that
+            // listing if it is in another cluster, so none is left orphaned.
+            let owner = Key::IvfOwner {
+                version: version.version,
+                id,
+                piece,
+            }
+            .encode()?;
+            if let Some(old) = txn.tx.get(&owner).await? {
+                let old = <[u8; 4]>::try_from(old.as_ref())
+                    .ok()
+                    .map(u32::from_le_bytes)
+                    .filter(|c| *c != cluster);
+                if let Some(old) = old {
+                    txn.tx.delete(
+                        Key::IvfEntry {
+                            version: version.version,
+                            cluster: old,
+                            id,
+                            piece,
+                        }
+                        .encode()?,
+                    );
+                }
+            }
             txn.tx.put(
                 Key::IvfEntry {
                     version: version.version,

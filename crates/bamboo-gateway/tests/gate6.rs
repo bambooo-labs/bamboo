@@ -754,6 +754,7 @@ async fn suggested_memories_over_http_and_mcp() {
             {"text": "Card payments retry three times before failing", "about": ["payments-api"]},
             {"text": "Sam is off sick this week"},
             {"text": "The deploy password is hunter2"},
+            {"text": "word ".repeat(600)},
         ]})),
         &[],
     )
@@ -765,7 +766,15 @@ async fn suggested_memories_over_http_and_mcp() {
         .iter()
         .map(|r| r["status"].as_str().unwrap())
         .collect();
-    assert_eq!(statuses, ["held", "filtered", "filtered"]);
+    // A too-long item is reported on its own; the others still count.
+    assert_eq!(statuses, ["held", "filtered", "filtered", "invalid"]);
+    assert!(
+        j["results"][3]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("bytes"),
+        "{j}"
+    );
     let held = j["results"][0]["id"].as_str().unwrap().to_string();
 
     // Not recalled until approved.

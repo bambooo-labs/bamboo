@@ -36,7 +36,8 @@ pub struct SuggestItem {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SuggestOutcome {
     pub id: Option<String>,
-    /// `held`, `duplicate`, `filtered` or `full`.
+    /// `held`, `duplicate`, `filtered`, `full`, or `invalid` (the item was
+    /// refused, for example text over the size limit; `reason` says why).
     pub status: String,
     pub reason: Option<String>,
     pub expires_at: Option<String>,
@@ -108,7 +109,21 @@ pub async fn suggest(
                     p,
                 ),
             )
-            .await?;
+            .await;
+        // One bad item must not hide what happened to the others: report it
+        // and carry on. Other failures (storage, auth) still stop the call.
+        let r = match r {
+            Err(BambooError::InvalidArgument(reason) | BambooError::Type(reason)) => {
+                out.push(SuggestOutcome {
+                    id: None,
+                    status: "invalid".into(),
+                    reason: Some(reason),
+                    expires_at: None,
+                });
+                continue;
+            }
+            r => r?,
+        };
         let row = r
             .rows
             .first()

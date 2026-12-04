@@ -115,18 +115,28 @@ pub async fn plan(
         let q = QuantizedVec::from_bytes(&bytes, dims)?.to_f32();
         let query = VectorQuery::new(&q, dims, model)?.with_index(ivf.clone());
         let (near, _) = vector_candidates(kv, &query, &budget).await?;
-        for (bid, sim) in near.into_iter().take(opts.neighbours + 1) {
-            if bid == a.id || sim < opts.similarity {
-                continue;
+        // Filter before counting: history versions, entities and facts in
+        // another scope must not use up the `neighbours` slots.
+        let mut compared = 0;
+        for (bid, sim) in near {
+            if sim < opts.similarity || compared >= opts.neighbours {
+                break; // sorted by similarity
             }
-            let pair = (a.id.min(bid), a.id.max(bid));
-            if !seen.insert(pair) || superseded.contains(&a.id) || superseded.contains(&bid) {
+            if bid == a.id {
                 continue;
             }
             let Some(b) = current_fact(kv, scope, &bid).await? else {
                 continue;
             };
-            if !same_scope(a, &b) || linked(kv, &a.id, &bid).await? {
+            if !same_scope(a, &b) {
+                continue;
+            }
+            compared += 1;
+            let pair = (a.id.min(bid), a.id.max(bid));
+            if !seen.insert(pair) || superseded.contains(&a.id) || superseded.contains(&bid) {
+                continue;
+            }
+            if linked(kv, &a.id, &bid).await? {
                 continue;
             }
             let (Some(ta), Some(tb)) = (a.text(), b.text()) else {

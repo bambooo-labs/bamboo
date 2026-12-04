@@ -302,6 +302,30 @@ async fn only_memories_in_the_same_scope_are_compared() {
 }
 
 #[tokio::test]
+async fn nearer_facts_in_other_scopes_do_not_use_up_the_neighbours() {
+    let e = engine(true).await;
+    fact(
+        &e,
+        "alice",
+        "The quarterly report is due on Friday morning",
+        "private",
+    )
+    .await;
+    // Closer copies that alice's facts must never be compared with.
+    let text = "The quarterly report is due on Friday";
+    fact(&e, "bob", text, "private").await;
+    fact(&e, "carol", text, "private").await;
+    fact(&e, "infra:dave", text, "team:infra").await;
+    fact(&e, "alice", text, "private").await;
+    let c = consolidate(&e, "{dry_run: true, neighbours: 1}")
+        .await
+        .unwrap();
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!(c[0].0, "same_as");
+    e.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn off_by_default_admins_only_and_options_are_checked() {
     let e = engine(false).await;
     fact(&e, "alice", "Backups run on Sundays", "private").await;

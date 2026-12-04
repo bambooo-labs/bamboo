@@ -944,11 +944,14 @@ impl GraphTx {
         let Some(state) = self.ivf.clone() else {
             return Ok(());
         };
+        // Assign from the stored (int8) vector, exactly as a build does, so a
+        // vector written during a build always lands in the same cluster.
+        let stored = QuantizedVec::from_bytes(bytes, e.len())?.to_f32();
         for v in state.versions() {
             if v.v.model_tag != self.vector_tag || v.v.dims as usize != e.len() {
                 continue;
             }
-            let cluster = v.centroids.assign(e);
+            let cluster = v.centroids.assign(&stored);
             let version = v.v.version;
             self.put(
                 enc(Key::IvfEntry {
