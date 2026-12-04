@@ -3,19 +3,21 @@
 //! `memory.invalidate`, stateless reader with `min_seq`.
 
 use bamboo_core::config::EngineConfig;
-use bamboo_core::keys::{Key, P_LABEL};
+use bamboo_core::keys::{Key, P_DOC_FREQ, P_FTS, P_LABEL, P_POSTING};
 use bamboo_core::model::{
-    decode_record, parse_rfc3339, EdgeHopHeader, FtsStats, TemporalFilter, Value, VertexRecord,
-    Visibility,
+    decode_doc_freq, decode_record, decode_token_version, encode_doc_freq, parse_rfc3339,
+    EdgeHopHeader, FtPosting, FtsStats, TemporalFilter, Value, VertexRecord, Visibility,
 };
 use bamboo_core::{BambooError, IdempotencyKey, ObjectId, ScopeSet};
 use bamboo_engine::graph::{
-    get_vertex, hops, label_scan, vertex_visible, Direction, NewEdge, NewVertex, NO_LIMIT,
+    fts_version, fulltext_rebuild, get_vertex, hops, label_scan, vertex_visible, Direction,
+    NewEdge, NewVertex, NO_LIMIT,
 };
 use bamboo_engine::kv::KvRead;
 use bamboo_engine::procedures::invalidate;
 use bamboo_engine::reader::PartitionReader;
 use bamboo_engine::writer::{Begin, CommitOutcome, PartitionWriter, StoredResult, WriterIdentity};
+use bamboo_index::tokenizer::TOKEN_VERSION;
 use bytes::Bytes;
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
@@ -284,10 +286,13 @@ async fn one_statement_writes_every_index_atomically() {
         .keys()
         .map(|k| bamboo_core::keys::render_key(k))
         .collect();
-    // Only catalog, schema and the (zeroed) corpus stats remain.
+    // Only catalog, schema, the (zeroed) corpus stats and the analysis
+    // version remain.
     assert!(
-        left.iter()
-            .all(|k| k.starts_with("CAT/") || k.starts_with("SC/") || k == "FTS/stats"),
+        left.iter().all(|k| k.starts_with("CAT/")
+            || k.starts_with("SC/")
+            || k == "FTS/stats"
+            || k == "FTS/version"),
         "{left:?}"
     );
     let db = w.db();
@@ -771,4 +776,125 @@ async fn min_seq_barrier_works_without_the_marker() {
     );
     reader.close().await.unwrap();
     w.close().await.unwrap();
+}
+
+async fn keyword_index(kv: &dyn KvRead) -> BTreeMap<Bytes, Bytes> {
+    let mut out = BTreeMap::new();
+    for p in [P_POSTING, P_DOC_FREQ, P_FTS] {
+        out.extend(kv.scan_prefix(p, NO_LIMIT).await.unwrap());
+    }
+    out
+}
+
+/// A store written before stemming (no `FTS/version`, unstemmed terms) has its
+/// keyword index rebuilt once when a writer opens it, to exactly what
+/// statement writes produce with the current analysis.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_keyword_index_is_rebuilt_on_open() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let w = open(&store, "w1").await;
+    let version_key = Key::FtsVersion.encode().unwrap();
+    let db = w.db();
+    let kv: &dyn KvRead = db.as_ref();
+    // A new store records the current version straight away.
+    assert_eq!(
+        decode_token_version(&kv.get(&version_key).await.unwrap().unwrap()).unwrap(),
+        TOKEN_VERSION
+    );
+    let mut t = fresh(w.begin(None).await.unwrap());
+    let mut ids = Vec::new();
+    for text in [
+        "Deployments failed twice on Friday",
+        "Alex deployed payments-api after ERR_504",
+    ] {
+        let v =
+            t.tx.create_vertex(
+                NewVertex::new("agent")
+                    .label("Fact")
+                    .prop("text", Value::String(text.into())),
+            )
+            .await
+            .unwrap();
+        ids.push(v.id);
+    }
+    t.tx.create_vertex(NewVertex::new("agent").label("Entity"))
+        .await
+        .unwrap();
+    w.commit(t, "{}".into()).await.unwrap();
+    let expected = keyword_index(db.as_ref()).await;
+    let deploy = Key::DocFreq {
+        term: "deploy".into(),
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(
+        decode_doc_freq(expected.get(deploy.as_slice()).unwrap()).unwrap(),
+        2,
+        "`deployments` and `deployed` share one stemmed term"
+    );
+
+    // Turn it into a version-1 index: no version key, unstemmed terms, stale
+    // statistics, and one stemmed posting missing.
+    db.delete(version_key.clone()).await.unwrap();
+    db.delete(
+        Key::Posting {
+            term: "fail".into(),
+            id: ids[0],
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    for (term, id) in [("deployments", ids[0]), ("deployed", ids[1])] {
+        db.put(
+            Key::Posting {
+                term: term.into(),
+                id,
+            }
+            .encode()
+            .unwrap(),
+            FtPosting {
+                tf: 1,
+                field_len: 5,
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        db.put(
+            Key::DocFreq { term: term.into() }.encode().unwrap(),
+            encode_doc_freq(1),
+        )
+        .await
+        .unwrap();
+    }
+    db.put(
+        Key::FtsStats.encode().unwrap(),
+        FtsStats {
+            doc_count: 9,
+            total_tokens: 99,
+        }
+        .encode(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fts_version(db.as_ref()).await.unwrap(), 1);
+    assert_ne!(keyword_index(db.as_ref()).await, expected);
+    drop(db);
+    w.close().await.unwrap();
+
+    // The next writer rebuilds the index in its opening batch.
+    let w2 = open_successor(&store, "w2").await;
+    let db = w2.db();
+    assert_eq!(keyword_index(db.as_ref()).await, expected);
+    assert_eq!(fts_version(db.as_ref()).await.unwrap(), TOKEN_VERSION);
+    assert!(fulltext_rebuild(db.as_ref()).await.unwrap().is_none());
+    drop(db);
+    w2.close().await.unwrap();
+
+    // Once current, reopening leaves the index untouched.
+    let w3 = open_successor(&store, "w3").await;
+    assert_eq!(keyword_index(w3.db().as_ref()).await, expected);
+    w3.close().await.unwrap();
 }

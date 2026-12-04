@@ -1,0 +1,430 @@
+{
+ "description": "memory.keyword on LongMemEval_S (cleaned), one document per session (user turns), with Snowball English stemming and BM25 k1 = 0.6, b = 0.75, against main as of the merge of pull request #8, before this change (no stemming, k1 = 1.2, b = 0.75). Rankings from bamboo-bench --mode keyword --k 1000; scored with score.py, which uses LongMemEval's eval_utils.py. Fractions, as LongMemEval reports them.",
+ "split": "tune = questions at positions 0, 5, 10, ... of the prepared file (100 questions, 83 scored); heldout = the other 400 (336 scored). k1 and b were chosen on tune only (bm25_grid_tune below); heldout was not used to choose anything.",
+ "latency": "median memory.keyword query time over all 500 questions, release build, 4 vCPUs, 4 questions in parallel, two runs each",
+ "systems": {
+  "main": {
+   "heldout": {
+    "scored_questions": 336,
+    "recall_any@1": 0.8155,
+    "recall_all@3": 0.7619,
+    "recall_all@5": 0.8155,
+    "recall_all@10": 0.8958,
+    "ndcg_any@5": 0.8549,
+    "ndcg_any@10": 0.8723
+   },
+   "tune": {
+    "scored_questions": 83,
+    "recall_any@1": 0.759,
+    "recall_all@3": 0.7711,
+    "recall_all@5": 0.8554,
+    "recall_all@10": 0.8795,
+    "ndcg_any@5": 0.8626,
+    "ndcg_any@10": 0.8714
+   },
+   "all": {
+    "scored_questions": 419,
+    "recall_any@1": 0.8043,
+    "recall_all@3": 0.7637,
+    "recall_all@5": 0.8234,
+    "recall_all@10": 0.8926,
+    "ndcg_any@5": 0.8564,
+    "ndcg_any@10": 0.8721
+   },
+   "median_query_ms": [
+    1.2,
+    1.11
+   ]
+  },
+  "stemming_k1_0.6": {
+   "heldout": {
+    "scored_questions": 336,
+    "recall_any@1": 0.8452,
+    "recall_all@3": 0.7798,
+    "recall_all@5": 0.8512,
+    "recall_all@10": 0.9226,
+    "ndcg_any@5": 0.8759,
+    "ndcg_any@10": 0.8933
+   },
+   "tune": {
+    "scored_questions": 83,
+    "recall_any@1": 0.8675,
+    "recall_all@3": 0.8193,
+    "recall_all@5": 0.9036,
+    "recall_all@10": 0.9277,
+    "ndcg_any@5": 0.8985,
+    "ndcg_any@10": 0.904
+   },
+   "all": {
+    "scored_questions": 419,
+    "recall_any@1": 0.8496,
+    "recall_all@3": 0.7876,
+    "recall_all@5": 0.8616,
+    "recall_all@10": 0.9236,
+    "ndcg_any@5": 0.8804,
+    "ndcg_any@10": 0.8955
+   },
+   "median_query_ms": [
+    1.17,
+    1.26
+   ]
+  }
+ },
+ "bm25_grid_tune": {
+  "description": "bm25-grid (bamboo-bench) over the tuning questions with stemming, scored with score.py --split tune; keys are k1, then b",
+  "k1": {
+   "0.4": {
+    "0.2": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8997
+    },
+    "0.3": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.8795,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9039
+    },
+    "0.45": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9029
+    },
+    "0.6": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9029
+    },
+    "0.75": {
+     "recall_all@3": 0.8193,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9037
+    },
+    "0.9": {
+     "recall_all@3": 0.8193,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9039
+    },
+    "1": {
+     "recall_all@3": 0.8193,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9038
+    }
+   },
+   "0.6": {
+    "0.2": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9002
+    },
+    "0.3": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9026
+    },
+    "0.45": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.903
+    },
+    "0.6": {
+     "recall_all@3": 0.8193,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9042
+    },
+    "0.75": {
+     "recall_all@3": 0.8193,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.904
+    },
+    "0.9": {
+     "recall_all@3": 0.8193,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9042
+    },
+    "1": {
+     "recall_all@3": 0.8193,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9019
+    }
+   },
+   "0.9": {
+    "0.2": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8894
+    },
+    "0.3": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8918
+    },
+    "0.45": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.897
+    },
+    "0.6": {
+     "recall_all@3": 0.8193,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8977
+    },
+    "0.75": {
+     "recall_all@3": 0.8193,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9
+    },
+    "0.9": {
+     "recall_all@3": 0.8193,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.899
+    },
+    "1": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9027
+    }
+   },
+   "1.2": {
+    "0.2": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8905
+    },
+    "0.3": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8934
+    },
+    "0.45": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8993
+    },
+    "0.6": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.898
+    },
+    "0.75": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8978
+    },
+    "0.9": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.902
+    },
+    "1": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.9012
+    }
+   },
+   "1.5": {
+    "0.2": {
+     "recall_all@3": 0.7831,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8889
+    },
+    "0.3": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8954
+    },
+    "0.45": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8944
+    },
+    "0.6": {
+     "recall_all@3": 0.7831,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8966
+    },
+    "0.75": {
+     "recall_all@3": 0.7831,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8939
+    },
+    "0.9": {
+     "recall_all@3": 0.7831,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8997
+    },
+    "1": {
+     "recall_all@3": 0.7711,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8983
+    }
+   },
+   "1.8": {
+    "0.2": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8861
+    },
+    "0.3": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8922
+    },
+    "0.45": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8988
+    },
+    "0.6": {
+     "recall_all@3": 0.7831,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8961
+    },
+    "0.75": {
+     "recall_all@3": 0.7831,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8953
+    },
+    "0.9": {
+     "recall_all@3": 0.7711,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8975
+    },
+    "1": {
+     "recall_all@3": 0.759,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8961
+    }
+   },
+   "2.1": {
+    "0.2": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8859
+    },
+    "0.3": {
+     "recall_all@3": 0.7952,
+     "recall_all@5": 0.9036,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8926
+    },
+    "0.45": {
+     "recall_all@3": 0.7831,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8974
+    },
+    "0.6": {
+     "recall_all@3": 0.7831,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8959
+    },
+    "0.75": {
+     "recall_all@3": 0.7711,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8943
+    },
+    "0.9": {
+     "recall_all@3": 0.7711,
+     "recall_all@5": 0.8795,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8974
+    },
+    "1": {
+     "recall_all@3": 0.7349,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8946
+    }
+   },
+   "2.5": {
+    "0.2": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.8795,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.89
+    },
+    "0.3": {
+     "recall_all@3": 0.8072,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8963
+    },
+    "0.45": {
+     "recall_all@3": 0.7831,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8974
+    },
+    "0.6": {
+     "recall_all@3": 0.7711,
+     "recall_all@5": 0.8795,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8951
+    },
+    "0.75": {
+     "recall_all@3": 0.7711,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.894
+    },
+    "0.9": {
+     "recall_all@3": 0.747,
+     "recall_all@5": 0.8795,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8963
+    },
+    "1": {
+     "recall_all@3": 0.7349,
+     "recall_all@5": 0.8916,
+     "recall_all@10": 0.9277,
+     "ndcg_any@10": 0.8928
+    }
+   }
+  }
+ }
+}

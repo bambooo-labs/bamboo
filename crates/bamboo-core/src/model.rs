@@ -401,6 +401,19 @@ pub fn decode_doc_freq(b: &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(arr4(b)?))
 }
 
+/// Value of `FTS/version`: the text-analysis version (4 bytes, little endian).
+/// A store without the key was written with version 1.
+pub fn encode_token_version(v: u32) -> [u8; 4] {
+    v.to_le_bytes()
+}
+
+pub fn decode_token_version(b: &[u8]) -> Result<u32> {
+    if b.len() != 4 {
+        return Err(BambooError::Codec("FTS/version must be 4 bytes".into()));
+    }
+    Ok(u32::from_le_bytes(arr4(b)?))
+}
+
 /// Value of `CAT/seq`: the commit sequence number (8 bytes, little endian).
 pub fn encode_seq(seq: u64) -> [u8; 8] {
     seq.to_le_bytes()
@@ -627,6 +640,8 @@ mod tests {
         };
         assert_eq!(FtPosting::decode(&p.encode()).unwrap(), p);
         assert_eq!(decode_doc_freq(&encode_doc_freq(42)).unwrap(), 42);
+        assert_eq!(decode_token_version(&encode_token_version(2)).unwrap(), 2);
+        assert!(decode_token_version(&[1, 2]).is_err());
         let s = FtsStats {
             doc_count: 2,
             total_tokens: 13,

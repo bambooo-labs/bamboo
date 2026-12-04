@@ -12,16 +12,18 @@ use bamboo_core::error::{BambooError, Result};
 use bamboo_core::keys::{
     adj_in_prefix, adj_in_type_prefix, adj_out_prefix, adj_out_type_prefix, ivf_owner_prefix,
     label_prefix, posting_prefix, prop_index_prefix, prop_index_value_prefix, schema_prefix,
-    validate_token, vector_pieces_prefix, Key, SortableValue, P_SCHEMA, P_VERTEX,
+    validate_token, vector_pieces_prefix, Key, SortableValue, P_DOC_FREQ, P_POSTING, P_SCHEMA,
+    P_VERTEX,
 };
 use bamboo_core::model::{
-    decode_doc_freq, decode_record, encode_doc_freq, encode_record, parse_rfc3339, EdgeHopHeader,
-    EdgeRecord, FtPosting, FtsStats, Micros, SchemaEntry, SchemaKind, TemporalFilter, Value,
-    VertexRecord, Visibility,
+    decode_doc_freq, decode_record, decode_token_version, encode_doc_freq, encode_record,
+    encode_token_version, parse_rfc3339, EdgeHopHeader, EdgeRecord, FtPosting, FtsStats, Micros,
+    SchemaEntry, SchemaKind, TemporalFilter, Value, VertexRecord, Visibility,
 };
 use bamboo_core::{ObjectId, ScopeSet};
 use bamboo_index::bm25::{diff as text_diff, DocTerms};
 use bamboo_index::pieces::MAX_PIECES;
+use bamboo_index::tokenizer::TOKEN_VERSION;
 use bamboo_index::vector::QuantizedVec;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -152,6 +154,90 @@ pub async fn fts_stats(kv: &dyn KvRead) -> Result<FtsStats> {
         Some(b) => FtsStats::decode(&b),
         None => Ok(FtsStats::default()),
     }
+}
+
+/// Text-analysis version of the `FT/` entries; 1 when `FTS/version` is absent
+/// (stores written before the key existed).
+pub async fn fts_version(kv: &dyn KvRead) -> Result<u32> {
+    match kv.get(&enc(Key::FtsVersion)?).await? {
+        Some(b) => decode_token_version(&b),
+        None => Ok(1),
+    }
+}
+
+/// Writes that bring the keyword index up to the current analysis.
+#[derive(Debug, Default)]
+pub struct FulltextRebuild {
+    /// Version the existing entries were built with.
+    pub from_version: u32,
+    /// Vertices with indexed text after the rebuild.
+    pub documents: u64,
+    pub deletes: Vec<Vec<u8>>,
+    pub puts: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// When `FTS/version` is older than [`TOKEN_VERSION`], recompute `FT/`,
+/// `FT$/`, `FTS/stats` and `FTS/version` from every `V/` record, exactly as
+/// statement writes would have produced them with the current analysis, and
+/// return the writes (stale terms deleted, the rest overwritten). `None` when
+/// the index is already current. The caller commits them as one batch.
+pub async fn fulltext_rebuild(kv: &dyn KvRead) -> Result<Option<FulltextRebuild>> {
+    let from_version = fts_version(kv).await?;
+    if from_version >= TOKEN_VERSION {
+        return Ok(None);
+    }
+    let mut postings: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut doc_freq: BTreeMap<String, u32> = BTreeMap::new();
+    let mut stats = FtsStats::default();
+    for (_, v) in kv.scan_prefix(P_VERTEX, NO_LIMIT).await? {
+        let rec: VertexRecord = decode_record(&v)?;
+        let Some(doc) = rec.text().and_then(DocTerms::analyze) else {
+            continue;
+        };
+        stats.doc_count += 1;
+        stats.total_tokens += u64::from(doc.len);
+        for (term, tf) in &doc.terms {
+            let key = enc(Key::Posting {
+                term: term.clone(),
+                id: rec.id,
+            })?;
+            let p = FtPosting {
+                tf: *tf,
+                field_len: doc.len,
+            };
+            postings.insert(key, p.encode().to_vec());
+            *doc_freq.entry(term.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(postings.len() + doc_freq.len() + 2);
+    let mut deletes = Vec::new();
+    for (k, _) in kv.scan_prefix(P_POSTING, NO_LIMIT).await? {
+        if !postings.contains_key(k.as_ref()) {
+            deletes.push(k.to_vec());
+        }
+    }
+    let mut df_keys = BTreeMap::new();
+    for (term, n) in doc_freq {
+        df_keys.insert(enc(Key::DocFreq { term })?, encode_doc_freq(n).to_vec());
+    }
+    for (k, _) in kv.scan_prefix(P_DOC_FREQ, NO_LIMIT).await? {
+        if !df_keys.contains_key(k.as_ref()) {
+            deletes.push(k.to_vec());
+        }
+    }
+    puts.extend(postings);
+    puts.extend(df_keys);
+    puts.push((enc(Key::FtsStats)?, stats.encode().to_vec()));
+    puts.push((
+        enc(Key::FtsVersion)?,
+        encode_token_version(TOKEN_VERSION).to_vec(),
+    ));
+    Ok(Some(FulltextRebuild {
+        from_version,
+        documents: stats.doc_count,
+        deletes,
+        puts,
+    }))
 }
 
 pub async fn doc_freq(kv: &dyn KvRead, term: &str) -> Result<u32> {

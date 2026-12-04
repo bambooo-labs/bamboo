@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 bamboo-core.workspace = true
+rust-stemmers.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
