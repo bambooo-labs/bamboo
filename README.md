@@ -130,7 +130,17 @@ We tested Bamboo on [LongMemEval](https://github.com/xiaowu0162/longmemeval), a 
   <img alt="Smooth line chart of retrieval recall on LongMemEval-S as more sessions are returned, Bamboo keyword search vs BM25. Bamboo: 76.4% in the top 3, 82.3% in the top 5, 89.3% in the top 10. BM25: 65.4%, 74.2% and 82.3%. At the top 10, Bamboo finds all the evidence for 8.5% more questions." src="docs/assets/bench-half-light.svg">
 </picture>
 
-The chart shows how often Bamboo's word search finds everything needed to answer, compared with the test's standard baseline (BM25). Looking at the 10 best results, Bamboo finds it all for **89.3%** of questions, against 82.3% for the baseline. With very long histories (about 1 million tokens) the gap grows: **70.9% against 57.8%** in the top 5. With meaning-based search running locally through Ollama (`nomic-embed-text`, no internet or API key needed), Bamboo's combined search finds all the evidence in the top 10 for **93.6%** of questions. With the `bge-base` model instead, plain vector search still does a little better than Bamboo's combined search in the top 5 (90.5% against 88.5%).
+The chart shows how often Bamboo's word search finds everything needed to answer, compared with the test's standard baseline (BM25). Looking at the 10 best results, Bamboo finds it all for **89.3%** of questions, against 82.3% for the baseline. With very long histories (about 1 million tokens) the gap grows: **70.9% against 57.8%** in the top 5.
+
+Meaning-based search runs on your own computer, with no internet or API key. We compared four local models on the same test and made the best one, EmbeddingGemma, the default. These are the share of questions where all the evidence is in the 10 best results (from 336 questions kept aside for testing; we chose the model on the others):
+
+| Local search model | Meaning only | Meaning + words (Bamboo's recall) | Time per question (4-core CPU) |
+|---|---|---|---|
+| **EmbeddingGemma** (default) | **99.4%** | **96.1%** | 85 ms |
+| EmbeddingGemma 2 | 96.7% | 95.8% | 43 ms |
+| bge-base | 96.1% | 94.9% | 25 ms |
+| nomic-embed-text | 90.8% | 93.5% | 26 ms |
+| Words only (no model) | – | 89.6% | – |
 
 Then an AI answered every question using what Bamboo found, and another AI graded the answers:
 
