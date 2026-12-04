@@ -29,9 +29,10 @@ Each of the 500 questions comes with its own history of about 48 timestamped cha
 | Held-out questions (336 scored) | Recall_any@1 | Recall_all@3 | Recall_all@5 | Recall_all@10 | NDCG@10 |
 |---|---|---|---|---|---|
 | Before (no stemming, `k1 = 1.2`) | 81.5% | 76.2% | 81.5% | 89.6% | 87.2% |
+| Stemming alone (`k1 = 1.2`) | 85.1% | 78.9% | 85.1% | 92.0% | 89.2% |
 | **Stemming, `k1 = 0.6`** | **84.5%** | **78.0%** | **85.1%** | **92.3%** | **89.3%** |
 
-Over all 419 scored questions, Recall_all@5 goes from 82.3% to 86.2% and Recall_all@10 from 89.3% to 92.4%. The median query is unchanged on this machine: 1.11–1.20 ms before and 1.17–1.26 ms after (two runs each). Stemming alone gave 85.1% at Recall_all@5 on the held-out questions; the lower `k1` mostly helps the top 3 and NDCG. On the tuning questions, Recall_all@5 is flat across `k1` 0.4–1.8 (one question is 1.2 points), so `k1` was chosen on Recall_all@3 and NDCG. Numbers and the full grid are in `results/p2b-b1-keyword.json`.
+Over all 419 scored questions, Recall_all@5 goes from 82.3% to 86.2% and Recall_all@10 from 89.3% to 92.4%. The median query is unchanged on this machine: 1.11–1.20 ms before and 1.17–1.26 ms after (two runs each). The gain comes from stemming: on the held-out questions, stemming with the old `k1 = 1.2` scores the same Recall_all@5 and slightly higher at the top 1 and 3, so the lower `k1` that won on the tuning questions adds nothing measurable there (±0.9 points, within a few questions either way). On the tuning questions, Recall_all@5 stays within two questions (2.4 points) of its best across `k1` 0.4–1.8 and every `b` in the grid, so `k1` was chosen on Recall_all@3 and NDCG. Numbers and the full grid are in `results/p2b-b1-keyword.json`.
 
 ### One document per user turn
 

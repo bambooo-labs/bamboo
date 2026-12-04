@@ -36,6 +36,35 @@
     1.11
    ]
   },
+  "stemming_k1_1.2": {
+   "heldout": {
+    "scored_questions": 336,
+    "recall_any@1": 0.8512,
+    "recall_all@3": 0.7887,
+    "recall_all@5": 0.8512,
+    "recall_all@10": 0.9196,
+    "ndcg_any@5": 0.8765,
+    "ndcg_any@10": 0.8922
+   },
+   "tune": {
+    "scored_questions": 83,
+    "recall_any@1": 0.8554,
+    "recall_all@3": 0.7952,
+    "recall_all@5": 0.9036,
+    "recall_all@10": 0.9277,
+    "ndcg_any@5": 0.8934,
+    "ndcg_any@10": 0.8978
+   },
+   "all": {
+    "scored_questions": 419,
+    "recall_any@1": 0.852,
+    "recall_all@3": 0.79,
+    "recall_all@5": 0.8616,
+    "recall_all@10": 0.9212,
+    "ndcg_any@5": 0.8799,
+    "ndcg_any@10": 0.8933
+   }
+  },
   "stemming_k1_0.6": {
    "heldout": {
     "scored_questions": 336,
@@ -426,5 +455,6 @@
     }
    }
   }
- }
+ },
+ "stemming_k1_1.2_note": "Stemming alone: this change with BM25 k1 = 1.2, b = 0.75 (the previous parameters), from the same bamboo-bench build with only Bm25Params::default changed. Shows how much of the gain comes from stemming and how much from k1."
 }

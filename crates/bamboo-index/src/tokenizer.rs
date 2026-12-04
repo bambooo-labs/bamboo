@@ -5,7 +5,8 @@
 //! Technical tokens keep inner `_`, `-` and `.` (`checkout-api`, `err_504`,
 //! `v1.2`), while those characters are trimmed from token edges. Only tokens
 //! made entirely of ASCII letters are stemmed (`deployments` → `deploy`), so
-//! identifiers, numbers, versions and non-English words are indexed as written.
+//! identifiers, numbers, versions and non-ASCII words are indexed as written.
+//! (Words of other languages written in plain ASCII letters are stemmed too.)
 //!
 //! The same analysis runs at index and query time. Any change to it must bump
 //! [`TOKEN_VERSION`], which makes the writer rebuild the keyword index once;

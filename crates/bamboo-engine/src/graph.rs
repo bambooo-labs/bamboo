@@ -25,6 +25,7 @@ use bamboo_index::bm25::{diff as text_diff, DocTerms};
 use bamboo_index::pieces::MAX_PIECES;
 use bamboo_index::tokenizer::TOKEN_VERSION;
 use bamboo_index::vector::QuantizedVec;
+use bamboo_storage::db::map_slate_err;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -165,79 +166,188 @@ pub async fn fts_version(kv: &dyn KvRead) -> Result<u32> {
     }
 }
 
-/// Writes that bring the keyword index up to the current analysis.
-#[derive(Debug, Default)]
+/// Vertices (or index keys) per batch when [`fulltext_rebuild`] runs.
+pub const REBUILD_CHUNK: usize = 2_048;
+
+/// What [`fulltext_rebuild`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FulltextRebuild {
     /// Version the existing entries were built with.
     pub from_version: u32,
     /// Vertices with indexed text after the rebuild.
     pub documents: u64,
-    pub deletes: Vec<Vec<u8>>,
-    pub puts: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Batches written.
+    pub batches: u64,
 }
 
-/// When `FTS/version` is older than [`TOKEN_VERSION`], recompute `FT/`,
-/// `FT$/`, `FTS/stats` and `FTS/version` from every `V/` record, exactly as
-/// statement writes would have produced them with the current analysis, and
-/// return the writes (stale terms deleted, the rest overwritten). `None` when
-/// the index is already current. The caller commits them as one batch.
-pub async fn fulltext_rebuild(kv: &dyn KvRead) -> Result<Option<FulltextRebuild>> {
+/// When `FTS/version` is older than [`TOKEN_VERSION`], bring `FT/`, `FT$/`
+/// and `FTS/stats` to exactly what statement writes produce with the
+/// current analysis, in batches of `chunk` vertices or keys, so memory stays
+/// bounded by one chunk plus the vocabulary:
+///
+/// 1. each vertex's old-analysis postings that the new analysis no longer
+///    produces are deleted and its new postings written;
+/// 2. `FT$/` is rewritten and terms nothing produces any more are dropped,
+///    as are `FT/` entries for them (left over from an inconsistent index);
+/// 3. `FTS/stats` and `FTS/version` are written last.
+///
+/// Until step 3, readers still see the old version and analyze queries the old
+/// way, against a partly converted index. A crash part-way leaves the
+/// version old, so the next writer runs the whole rebuild again (every step
+/// is idempotent). `None` when the index is already current.
+pub async fn fulltext_rebuild(db: &slatedb::Db, chunk: usize) -> Result<Option<FulltextRebuild>> {
+    let kv: &dyn KvRead = db;
     let from_version = fts_version(kv).await?;
     if from_version >= TOKEN_VERSION {
         return Ok(None);
     }
-    let mut postings: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let chunk = chunk.max(1);
+    let mut report = FulltextRebuild {
+        from_version,
+        ..FulltextRebuild::default()
+    };
     let mut doc_freq: BTreeMap<String, u32> = BTreeMap::new();
     let mut stats = FtsStats::default();
-    for (_, v) in kv.scan_prefix(P_VERTEX, NO_LIMIT).await? {
-        let rec: VertexRecord = decode_record(&v)?;
-        let Some(doc) = rec.text().and_then(DocTerms::analyze) else {
-            continue;
-        };
-        stats.doc_count += 1;
-        stats.total_tokens += u64::from(doc.len);
-        for (term, tf) in &doc.terms {
-            let key = enc(Key::Posting {
-                term: term.clone(),
-                id: rec.id,
-            })?;
-            let p = FtPosting {
-                tf: *tf,
-                field_len: doc.len,
+
+    // 1. Postings, one chunk of vertices per batch.
+    let mut after: Option<Bytes> = None;
+    loop {
+        let page = kv.scan_range(P_VERTEX, after.as_deref(), chunk).await?;
+        let mut batch = RebuildBatch::default();
+        for (_, v) in &page {
+            let rec: VertexRecord = decode_record(v)?;
+            let Some(text) = rec.text() else {
+                continue;
             };
-            postings.insert(key, p.encode().to_vec());
-            *doc_freq.entry(term.clone()).or_insert(0) += 1;
+            let new = DocTerms::analyze(text);
+            if let Some(old) = DocTerms::analyze_version(text, from_version) {
+                for term in old.terms.keys() {
+                    if !new.as_ref().is_some_and(|n| n.terms.contains_key(term)) {
+                        batch.delete(enc(Key::Posting {
+                            term: term.clone(),
+                            id: rec.id,
+                        })?);
+                    }
+                }
+            }
+            let Some(doc) = new else {
+                continue;
+            };
+            stats.doc_count += 1;
+            stats.total_tokens += u64::from(doc.len);
+            for (term, tf) in &doc.terms {
+                let p = FtPosting {
+                    tf: *tf,
+                    field_len: doc.len,
+                };
+                batch.put(
+                    enc(Key::Posting {
+                        term: term.clone(),
+                        id: rec.id,
+                    })?,
+                    p.encode().to_vec(),
+                );
+                *doc_freq.entry(term.clone()).or_insert(0) += 1;
+            }
+        }
+        batch.write(db, &mut report).await?;
+        match page.last() {
+            Some((k, _)) if page.len() == chunk => after = Some(k.clone()),
+            _ => break,
         }
     }
-    let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(postings.len() + doc_freq.len() + 2);
-    let mut deletes = Vec::new();
-    for (k, _) in kv.scan_prefix(P_POSTING, NO_LIMIT).await? {
-        if !postings.contains_key(k.as_ref()) {
-            deletes.push(k.to_vec());
+
+    // 2. Document frequencies, and postings of terms that are gone.
+    sweep(
+        db,
+        P_DOC_FREQ,
+        chunk,
+        &mut report,
+        |k| matches!(Key::decode(k), Ok(Key::DocFreq { term }) if !doc_freq.contains_key(&term)),
+    )
+    .await?;
+    let mut batch = RebuildBatch::default();
+    for (term, n) in &doc_freq {
+        batch.put(
+            enc(Key::DocFreq { term: term.clone() })?,
+            encode_doc_freq(*n).to_vec(),
+        );
+        if batch.len >= chunk {
+            std::mem::take(&mut batch).write(db, &mut report).await?;
         }
     }
-    let mut df_keys = BTreeMap::new();
-    for (term, n) in doc_freq {
-        df_keys.insert(enc(Key::DocFreq { term })?, encode_doc_freq(n).to_vec());
-    }
-    for (k, _) in kv.scan_prefix(P_DOC_FREQ, NO_LIMIT).await? {
-        if !df_keys.contains_key(k.as_ref()) {
-            deletes.push(k.to_vec());
-        }
-    }
-    puts.extend(postings);
-    puts.extend(df_keys);
-    puts.push((enc(Key::FtsStats)?, stats.encode().to_vec()));
-    puts.push((
+    batch.write(db, &mut report).await?;
+    sweep(db, P_POSTING, chunk, &mut report, |k| {
+        matches!(Key::decode(k), Ok(Key::Posting { term, .. }) if !doc_freq.contains_key(&term))
+    })
+    .await?;
+
+    // 3. Statistics and version last.
+    let mut batch = RebuildBatch::default();
+    batch.put(enc(Key::FtsStats)?, stats.encode().to_vec());
+    batch.put(
         enc(Key::FtsVersion)?,
         encode_token_version(TOKEN_VERSION).to_vec(),
-    ));
-    Ok(Some(FulltextRebuild {
-        from_version,
-        documents: stats.doc_count,
-        deletes,
-        puts,
-    }))
+    );
+    batch.write(db, &mut report).await?;
+    report.documents = stats.doc_count;
+    Ok(Some(report))
+}
+
+/// A write batch that counts its operations.
+#[derive(Default)]
+struct RebuildBatch {
+    batch: slatedb::WriteBatch,
+    len: usize,
+}
+
+impl RebuildBatch {
+    fn put(&mut self, k: Vec<u8>, v: Vec<u8>) {
+        self.batch.put(k, v);
+        self.len += 1;
+    }
+
+    fn delete(&mut self, k: Vec<u8>) {
+        self.batch.delete(k);
+        self.len += 1;
+    }
+
+    /// Write and wait until durable (nothing to do when empty).
+    async fn write(self, db: &slatedb::Db, report: &mut FulltextRebuild) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let handle = db.write(self.batch).await.map_err(map_slate_err)?;
+        handle.await_durable().await.map_err(map_slate_err)?;
+        report.batches += 1;
+        Ok(())
+    }
+}
+
+/// Delete, page by page, the keys under `prefix` that `stale` selects.
+async fn sweep(
+    db: &slatedb::Db,
+    prefix: &[u8],
+    chunk: usize,
+    report: &mut FulltextRebuild,
+    stale: impl Fn(&[u8]) -> bool,
+) -> Result<()> {
+    let kv: &dyn KvRead = db;
+    let mut after: Option<Bytes> = None;
+    loop {
+        let page = kv.scan_range(prefix, after.as_deref(), chunk).await?;
+        let mut batch = RebuildBatch::default();
+        for (k, _) in &page {
+            if stale(k) {
+                batch.delete(k.to_vec());
+            }
+        }
+        batch.write(db, report).await?;
+        match page.last() {
+            Some((k, _)) if page.len() == chunk => after = Some(k.clone()),
+            _ => return Ok(()),
+        }
+    }
 }
 
 pub async fn doc_freq(kv: &dyn KvRead, term: &str) -> Result<u32> {

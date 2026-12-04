@@ -12,7 +12,7 @@ use bamboo_core::model::{
 use bamboo_core::{BambooError, IdempotencyKey, ObjectId, ScopeSet};
 use bamboo_engine::graph::{
     fts_version, fulltext_rebuild, get_vertex, hops, label_scan, vertex_visible, Direction,
-    NewEdge, NewVertex, NO_LIMIT,
+    NewEdge, NewVertex, NO_LIMIT, REBUILD_CHUNK,
 };
 use bamboo_engine::kv::KvRead;
 use bamboo_engine::kv::ScanBudget;
@@ -789,6 +789,55 @@ async fn keyword_index(kv: &dyn KvRead) -> BTreeMap<Bytes, Bytes> {
     out
 }
 
+/// Turn a current keyword index back into a version-1 one: no version key,
+/// unstemmed terms, stale statistics, and one stemmed posting missing.
+async fn downgrade_keyword_index(db: &slatedb::Db, ids: &[ObjectId]) {
+    db.delete(Key::FtsVersion.encode().unwrap()).await.unwrap();
+    db.delete(
+        Key::Posting {
+            term: "fail".into(),
+            id: ids[0],
+        }
+        .encode()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    for (term, id) in [("deployments", ids[0]), ("deployed", ids[1])] {
+        db.put(
+            Key::Posting {
+                term: term.into(),
+                id,
+            }
+            .encode()
+            .unwrap(),
+            FtPosting {
+                tf: 1,
+                field_len: 5,
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        db.put(
+            Key::DocFreq { term: term.into() }.encode().unwrap(),
+            encode_doc_freq(1),
+        )
+        .await
+        .unwrap();
+    }
+    db.put(
+        Key::FtsStats.encode().unwrap(),
+        FtsStats {
+            doc_count: 9,
+            total_tokens: 99,
+        }
+        .encode(),
+    )
+    .await
+    .unwrap();
+}
+
 /// A store written before stemming (no `FTS/version`, unstemmed terms) has its
 /// keyword index rebuilt once when a writer opens it, to exactly what
 /// statement writes produce with the current analysis.
@@ -836,52 +885,7 @@ async fn old_keyword_index_is_rebuilt_on_open() {
         "`deployments` and `deployed` share one stemmed term"
     );
 
-    // Turn it into a version-1 index: no version key, unstemmed terms, stale
-    // statistics, and one stemmed posting missing.
-    db.delete(version_key.clone()).await.unwrap();
-    db.delete(
-        Key::Posting {
-            term: "fail".into(),
-            id: ids[0],
-        }
-        .encode()
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-    for (term, id) in [("deployments", ids[0]), ("deployed", ids[1])] {
-        db.put(
-            Key::Posting {
-                term: term.into(),
-                id,
-            }
-            .encode()
-            .unwrap(),
-            FtPosting {
-                tf: 1,
-                field_len: 5,
-            }
-            .encode(),
-        )
-        .await
-        .unwrap();
-        db.put(
-            Key::DocFreq { term: term.into() }.encode().unwrap(),
-            encode_doc_freq(1),
-        )
-        .await
-        .unwrap();
-    }
-    db.put(
-        Key::FtsStats.encode().unwrap(),
-        FtsStats {
-            doc_count: 9,
-            total_tokens: 99,
-        }
-        .encode(),
-    )
-    .await
-    .unwrap();
+    downgrade_keyword_index(&db, &ids).await;
     // ... and a version-1 format, as an older binary wrote it.
     let meta_key = Key::CatalogMeta.encode().unwrap();
     let mut meta: PartitionMeta =
@@ -933,13 +937,25 @@ async fn old_keyword_index_is_rebuilt_on_open() {
         both, want,
         "stemmed: `deployments` and `deployed` both match"
     );
-    assert!(fulltext_rebuild(db.as_ref()).await.unwrap().is_none());
+    assert!(fulltext_rebuild(db.as_ref(), REBUILD_CHUNK)
+        .await
+        .unwrap()
+        .is_none());
     drop(db);
     w2.close().await.unwrap();
 
     // Once current, reopening leaves the index untouched.
     let w3 = open_successor(&store, "w3").await;
     assert_eq!(keyword_index(w3.db().as_ref()).await, expected);
+    // The rebuild goes in bounded batches: one vertex or key at a time gives
+    // the same index.
+    let db = w3.db();
+    downgrade_keyword_index(&db, &ids).await;
+    let r = fulltext_rebuild(db.as_ref(), 1).await.unwrap().unwrap();
+    assert_eq!((r.from_version, r.documents), (1, 2));
+    assert!(r.batches > 10, "{r:?}");
+    assert_eq!(keyword_index(db.as_ref()).await, expected);
+    drop(db);
     // A partition written by a newer format is refused, as an older binary
     // refuses this one now.
     let db = w3.db();

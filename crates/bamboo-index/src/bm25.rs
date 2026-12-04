@@ -5,7 +5,6 @@
 //! BM25(Q, d) = Σ_t ln(1 + (N − n_t + 0.5)/(n_t + 0.5)) · f·(k1+1) / (f + k1·(1 − b + b·|d|/avgdl))
 //! ```
 
-use crate::tokenizer::tokenize;
 use bamboo_core::model::{FtPosting, FtsStats};
 use bamboo_core::ObjectId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -59,7 +58,12 @@ pub struct DocTerms {
 impl DocTerms {
     /// Analyze text; `None` when it yields no indexable tokens.
     pub fn analyze(text: &str) -> Option<DocTerms> {
-        let toks = tokenize(text);
+        Self::analyze_version(text, crate::tokenizer::TOKEN_VERSION)
+    }
+
+    /// Analyze text as an index built at `version` did.
+    pub fn analyze_version(text: &str, version: u32) -> Option<DocTerms> {
+        let toks = crate::tokenizer::tokenize_version(text, version);
         if toks.is_empty() {
             return None;
         }
