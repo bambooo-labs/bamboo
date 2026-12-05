@@ -12,7 +12,12 @@
 //!    list gains `w / (k + r)`, with the vector list weighted twice the
 //!    keyword list and `k = 60` by default. Tied scores share a rank.
 //! 3. **Expansion**: 1..=2 hops over `AO/`/`AI/` from the top `n_seed`
-//!    seeds, skipping edges whose 17-byte hop header fails the temporal filter.
+//!    seeds, following every edge type and skipping edges whose 17-byte hop
+//!    header fails the temporal filter. Each hop keeps `hop_decay` of the
+//!    score. A hop that reaches an `:Entity` linking at most `entity_fanout`
+//!    vertices goes on to that entity's facts within the same hop, so facts
+//!    from different sessions about the same person, service or project
+//!    reach each other.
 //! 4. **Rank**: `0.65·rrf̂` over `:Fact` candidates (recency and confidence
 //!    are explicit options, 0 by default, and otherwise only break ties:
 //!    higher confidence, then the newer fact), attaching entity context and
@@ -81,12 +86,21 @@ pub struct RecallOptions {
     pub w_time: f64,
     /// Weight of the newest-first term when the query asks for the latest.
     pub w_latest: f64,
+    /// Score kept per expansion hop (`HOP_DECAY` by default).
+    pub hop_decay: f64,
+    /// An expansion hop that reaches an `:Entity` continues to the entity's
+    /// facts in the same hop when the entity links at most this many
+    /// vertices; a busier entity is too generic to relate two facts. 0
+    /// turns this off.
+    pub entity_fanout: usize,
 }
 
 /// Default `w_time`.
 pub const DEFAULT_W_TIME: f64 = 0.3;
 /// Default `w_latest`.
 pub const DEFAULT_W_LATEST: f64 = 0.05;
+/// Default `entity_fanout`.
+pub const DEFAULT_ENTITY_FANOUT: usize = 32;
 
 impl Default for RecallOptions {
     fn default() -> Self {
@@ -105,6 +119,8 @@ impl Default for RecallOptions {
             time_phrases: true,
             w_time: DEFAULT_W_TIME,
             w_latest: DEFAULT_W_LATEST,
+            hop_decay: HOP_DECAY,
+            entity_fanout: DEFAULT_ENTITY_FANOUT,
         }
     }
 }
@@ -154,7 +170,7 @@ impl RecallOptions {
                 )))
             }
         };
-        const KNOWN: [&str; 19] = [
+        const KNOWN: [&str; 21] = [
             "k_kw",
             "k_vec",
             "n_seed",
@@ -173,6 +189,8 @@ impl RecallOptions {
             "k",
             "time_phrases",
             "w_time",
+            "hop_decay",
+            "entity_fanout",
             "w_latest",
         ];
         if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
@@ -224,6 +242,8 @@ impl RecallOptions {
             time_phrases,
             w_time: opt_f64(m, "w_time", d.w_time)?,
             w_latest: opt_f64(m, "w_latest", d.w_latest)?,
+            hop_decay: opt_f64(m, "hop_decay", d.hop_decay)?.min(1.0),
+            entity_fanout: opt_usize(m, "entity_fanout", d.entity_fanout)?.min(MAX_HOPS_PER_VERTEX),
         })
     }
 
@@ -766,31 +786,61 @@ async fn rank(
     let mut score: HashMap<ObjectId, f64> = fused.iter().cloned().collect();
     let mut distance: HashMap<ObjectId, u32> = fused.iter().map(|(id, _)| (*id, 0)).collect();
 
-    // 3. Bounded graph expansion from the top seeds.
+    // 3. Bounded graph expansion from the top seeds. A hop that reaches an
+    //    `:Entity` goes on to the entity's other facts within the same hop,
+    //    so facts about the same person, service or project, recorded in
+    //    different sessions, are one hop apart. Each seed credits such a
+    //    fact once, however many entities they share.
     let mut frontier: Vec<(ObjectId, f64)> = fused.iter().take(opts.n_seed).cloned().collect();
     let mut expanded: HashSet<ObjectId> = HashSet::new();
+    let mut entity_facts: HashMap<ObjectId, Option<Vec<ObjectId>>> = HashMap::new();
     for level in 1..=opts.hops.min(MAX_RECALL_HOPS) {
         let mut next = Vec::new();
         for (id, parent_score) in &frontier {
-            if !expanded.insert(*id) {
+            // An entity already crossed has passed its score on.
+            if !expanded.insert(*id) || matches!(entity_facts.get(id), Some(Some(_))) {
                 continue;
             }
             let adj = hops(kv, id, Direction::Both, &[], MAX_HOPS_PER_VERTEX).await?;
             budget.charge(adj.len() as u64)?;
+            let propagated = parent_score * opts.hop_decay;
+            let mut entities = Vec::new();
+            let mut credited: HashSet<ObjectId> = HashSet::from([*id]);
             for h in adj {
                 if !admit.admits(h.header.valid_from, h.header.valid_to) {
                     continue;
                 }
-                if vis.get(&h.neighbor).await?.is_none() {
+                let Some(n) = vis.get(&h.neighbor).await? else {
                     continue;
+                };
+                credited.insert(h.neighbor);
+                if opts.entity_fanout > 0 && n.has_label(ENTITY_LABEL) {
+                    entities.push(h.neighbor);
                 }
-                let propagated = parent_score * HOP_DECAY;
-                distance
-                    .entry(h.neighbor)
-                    .and_modify(|d| *d = (*d).min(level))
-                    .or_insert(level);
-                *score.entry(h.neighbor).or_insert(0.0) += propagated;
-                next.push((h.neighbor, propagated));
+                reach(
+                    &mut score,
+                    &mut distance,
+                    &mut next,
+                    h.neighbor,
+                    level,
+                    propagated,
+                );
+            }
+            for e in entities {
+                if !entity_facts.contains_key(&e) {
+                    let facts =
+                        facts_of_entity(kv, &mut vis, admit, &e, opts.entity_fanout, budget)
+                            .await?;
+                    entity_facts.insert(e, facts);
+                }
+                let Some(Some(facts)) = entity_facts.get(&e) else {
+                    continue;
+                };
+                for f in facts {
+                    if credited.insert(*f) {
+                        reach(&mut score, &mut distance, &mut next, *f, level, propagated);
+                    }
+                }
             }
         }
         frontier = next;
@@ -945,6 +995,54 @@ fn bm25_cost(text: &str, dfs: &HashMap<String, u32>, max_postings: usize) -> u64
         }
     }
     cost
+}
+
+/// Credit `id`, reached at expansion `level`, with `s`.
+fn reach(
+    score: &mut HashMap<ObjectId, f64>,
+    distance: &mut HashMap<ObjectId, u32>,
+    next: &mut Vec<(ObjectId, f64)>,
+    id: ObjectId,
+    level: u32,
+    s: f64,
+) {
+    distance
+        .entry(id)
+        .and_modify(|d| *d = (*d).min(level))
+        .or_insert(level);
+    *score.entry(id).or_insert(0.0) += s;
+    next.push((id, s));
+}
+
+/// The visible `:Fact` neighbours of entity `e` over live edges, or `None`
+/// when `e` links more than `fanout` vertices.
+async fn facts_of_entity(
+    kv: &dyn KvRead,
+    vis: &mut Visible<'_>,
+    admit: Admit,
+    e: &ObjectId,
+    fanout: usize,
+    budget: &ScanBudget,
+) -> Result<Option<Vec<ObjectId>>> {
+    let adj = hops(kv, e, Direction::Both, &[], fanout + 1).await?;
+    budget.charge(adj.len() as u64)?;
+    if adj.len() > fanout {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for h in adj {
+        if !admit.admits(h.header.valid_from, h.header.valid_to) || out.contains(&h.neighbor) {
+            continue;
+        }
+        if vis
+            .get(&h.neighbor)
+            .await?
+            .is_some_and(|v| v.has_label(FACT_LABEL))
+        {
+            out.push(h.neighbor);
+        }
+    }
+    Ok(Some(out))
 }
 
 /// BM25 matches examined when placing an event bound.

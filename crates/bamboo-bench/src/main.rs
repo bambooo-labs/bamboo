@@ -15,6 +15,7 @@
 //! ```
 
 mod embeddings;
+mod entities;
 
 use anyhow::{bail, Context, Result};
 use bamboo_core::config::BambooConfig;
@@ -28,7 +29,7 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -107,6 +108,22 @@ struct Args {
     /// Turn off `memory.recall`'s time phrases (`time_phrases: false`).
     #[arg(long)]
     no_time_phrases: bool,
+    /// Link each document to the names it mentions (`(:Fact)-[:MENTIONS]->
+    /// (:Entity)`, rule-based, see `entities.rs`), so graph expansion has
+    /// something to follow. Report such runs separately: the raw benchmark
+    /// has no entities.
+    #[arg(long)]
+    entities: bool,
+    /// `memory.recall` seeds expanded through the graph (engine default 8).
+    #[arg(long)]
+    n_seed: Option<usize>,
+    /// `memory.recall` score kept per expansion hop (engine default 0.5).
+    #[arg(long)]
+    hop_decay: Option<f64>,
+    /// `memory.recall` busiest entity crossed in one hop (engine default 32;
+    /// 0 turns crossing off).
+    #[arg(long)]
+    entity_fanout: Option<usize>,
     /// Only the first N questions.
     #[arg(long)]
     limit: Option<usize>,
@@ -324,6 +341,9 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
             .await
             .with_context(|| format!("ingesting question {}", q.question_id))?;
     }
+    if args.entities {
+        link_entities(&q, &run).await?;
+    }
     let ingest_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     // 2. Query.
@@ -368,6 +388,17 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
                     o.insert(name.to_string(), Value::Float(v));
                 }
             }
+            for (name, v) in [
+                ("n_seed", args.n_seed),
+                ("entity_fanout", args.entity_fanout),
+            ] {
+                if let Some(v) = v {
+                    o.insert(name.to_string(), Value::Int(v as i64));
+                }
+            }
+            if let Some(v) = args.hop_decay {
+                o.insert("hop_decay".to_string(), Value::Float(v));
+            }
             if args.no_time_phrases {
                 o.insert("time_phrases".to_string(), Value::Bool(false));
             }
@@ -405,6 +436,53 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
         ingest_ms,
         query_ms,
     })
+}
+
+/// Create one `:Entity` per name the question's documents share and link
+/// each document to the names it mentions.
+async fn link_entities<F, Fut>(q: &Question, run: &F) -> Result<()>
+where
+    F: Fn(&str, BTreeMap<String, Value>) -> Fut,
+    Fut: std::future::Future<Output = bamboo_core::error::Result<bamboo_engine::QueryResponse>>,
+{
+    let texts: Vec<&str> = q.docs.iter().map(|d| d.text.as_str()).collect();
+    let per_doc = entities::extract(&texts);
+    let mut links = Vec::new();
+    for (d, names) in q.docs.iter().zip(&per_doc) {
+        for n in names {
+            let mut m = BTreeMap::new();
+            m.insert("f".to_string(), Value::String(d.id.clone()));
+            m.insert("e".to_string(), Value::String(n.clone()));
+            links.push(Value::Map(m));
+        }
+    }
+    if links.is_empty() {
+        return Ok(());
+    }
+    let names: BTreeSet<&String> = per_doc.iter().flatten().collect();
+    let mut p = BTreeMap::new();
+    p.insert(
+        "names".to_string(),
+        Value::List(
+            names
+                .into_iter()
+                .map(|n| Value::String(n.clone()))
+                .collect(),
+        ),
+    );
+    run("UNWIND $names AS n CREATE (:Entity {name: n})", p)
+        .await
+        .with_context(|| format!("creating entities for question {}", q.question_id))?;
+    let mut p = BTreeMap::new();
+    p.insert("links".to_string(), Value::List(links));
+    run(
+        "UNWIND $links AS l MATCH (f:Fact {cid: l.f}), (e:Entity {name: l.e}) \
+         CREATE (f)-[:MENTIONS]->(e)",
+        p,
+    )
+    .await
+    .with_context(|| format!("linking entities for question {}", q.question_id))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -449,6 +527,10 @@ mod tests {
             w_time: None,
             w_latest: None,
             no_time_phrases: false,
+            entities: false,
+            n_seed: None,
+            hop_decay: None,
+            entity_fanout: None,
             limit: None,
             concurrency: 1,
             batch: 2,
@@ -491,6 +573,33 @@ mod tests {
             r.ranked_ids.first().map(String::as_str),
             Some("answer_s2_1")
         );
+    }
+
+    #[tokio::test]
+    async fn entities_let_recall_reach_sessions_about_the_same_name() {
+        let docs = [
+            (
+                "s1",
+                "I parked the blue car near Lakeside Mall this morning.",
+            ),
+            ("s2", "We had lunch at Lakeside Mall with Dana."),
+            ("s3", "The weather is nice today."),
+        ];
+        let mut a = args(Mode::Recall);
+        a.as_of_query_time = false;
+        let plain = rank_question(question(&docs), &a, None).await.unwrap();
+        assert!(!plain.ranked_ids.contains(&"s2".to_string()), "{plain:?}");
+        a.entities = true;
+        let linked = rank_question(question(&docs), &a, None).await.unwrap();
+        assert_eq!(linked.ranked_ids.first().map(String::as_str), Some("s1"));
+        assert!(linked.ranked_ids.contains(&"s2".to_string()), "{linked:?}");
+        assert!(!linked.ranked_ids.contains(&"s3".to_string()));
+        // Crossing turned off: the entity is a dead end again.
+        a.entity_fanout = Some(0);
+        a.n_seed = Some(4);
+        a.hop_decay = Some(0.5);
+        let off = rank_question(question(&docs), &a, None).await.unwrap();
+        assert_eq!(off.ranked_ids, plain.ranked_ids);
     }
 
     #[tokio::test]
