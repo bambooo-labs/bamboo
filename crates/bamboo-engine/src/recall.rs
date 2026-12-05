@@ -8,11 +8,15 @@
 //!    SIMD `int8` scan over `VEC/`. Each branch keeps its top-k *visible*
 //!    candidates — scope and temporal filters are applied before ranking so
 //!    hidden objects never influence results.
-//! 2. **RRF** fusion on the shared UUIDv7.
+//! 2. **Weighted RRF** fusion on the shared UUIDv7: an item at rank `r` of a
+//!    list gains `w / (k + r)`, with the vector list weighted twice the
+//!    keyword list and `k = 60` by default. Tied scores share a rank.
 //! 3. **Expansion**: 1..=2 hops over `AO/`/`AI/` from the top `n_seed`
 //!    seeds, skipping edges whose 17-byte hop header fails the temporal filter.
-//! 4. **Rank**: `0.65·rrf̂ + 0.20·recency + 0.15·confidence` over `:Fact`
-//!    candidates, attaching entity context and `(:Episode)` provenance.
+//! 4. **Rank**: `0.65·rrf̂` over `:Fact` candidates (recency and confidence
+//!    are explicit options, 0 by default, and otherwise only break ties:
+//!    higher confidence, then the newer fact), attaching entity context and
+//!    `(:Episode)` provenance.
 //!    When the query names a time ([`bamboo_index::timephrase`]: "last
 //!    month", "two weeks ago", "before the migration"), facts whose valid
 //!    interval overlaps that window are admitted even if superseded since, and
@@ -32,7 +36,7 @@ use bamboo_core::keys::{ivf_list_prefix, Key, P_VECTOR};
 use bamboo_core::model::{format_micros, Micros, TemporalFilter, Value, VertexRecord};
 use bamboo_core::{ObjectId, ScopeSet};
 use bamboo_index::bm25::{query_terms, query_terms_version, Bm25Accumulator, Bm25Params};
-use bamboo_index::fusion::{final_score, rrf, RankWeights, RRF_K};
+use bamboo_index::fusion::{final_score, weighted_rrf_scored, RankWeights};
 use bamboo_index::timephrase::{self, TimeIntent, TimeWindow};
 use bamboo_index::vector::{encoded_model, QuantizedVec};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -150,7 +154,7 @@ impl RecallOptions {
                 )))
             }
         };
-        const KNOWN: [&str; 16] = [
+        const KNOWN: [&str; 19] = [
             "k_kw",
             "k_vec",
             "n_seed",
@@ -163,6 +167,9 @@ impl RecallOptions {
             "w_recency",
             "w_confidence",
             "half_life_days",
+            "w_keyword",
+            "w_vector",
+            "rrf_k",
             "k",
             "time_phrases",
             "w_time",
@@ -208,6 +215,9 @@ impl RecallOptions {
                 w_recency: opt_f64(m, "w_recency", d.weights.w_recency)?,
                 w_confidence: opt_f64(m, "w_confidence", d.weights.w_confidence)?,
                 half_life_days: opt_f64(m, "half_life_days", d.weights.half_life_days)?,
+                w_keyword: opt_f64(m, "w_keyword", d.weights.w_keyword)?,
+                w_vector: opt_f64(m, "w_vector", d.weights.w_vector)?,
+                rrf_k: opt_f64(m, "rrf_k", d.weights.rrf_k)?,
             },
             vector_model: d.vector_model,
             ivf: None,
@@ -744,8 +754,15 @@ async fn rank(
         .map(|(i, id)| (*id, i + 1))
         .collect();
 
-    // 2. RRF on the shared UUIDv7.
-    let fused = rrf(&[bm_ids.as_slice(), vec_ids.as_slice()], RRF_K);
+    // 2. Weighted RRF on the shared UUIDv7.
+    let w = &opts.weights;
+    let fused = weighted_rrf_scored(
+        &[
+            (bm_top.as_slice(), w.w_keyword),
+            (vec_top.as_slice(), w.w_vector),
+        ],
+        w.rrf_k,
+    );
     let mut score: HashMap<ObjectId, f64> = fused.iter().cloned().collect();
     let mut distance: HashMap<ObjectId, u32> = fused.iter().map(|(id, _)| (*id, 0)).collect();
 
@@ -806,7 +823,13 @@ async fn rank(
     if intent.is_some_and(|t| t.prefer_latest) {
         prefer_latest(&mut ranked, opts.w_latest);
     }
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
+    // Ties: higher confidence, then the newer fact.
+    ranked.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then(b.0.confidence.total_cmp(&a.0.confidence))
+            .then(b.0.valid_from.cmp(&a.0.valid_from))
+            .then(a.0.id.cmp(&b.0.id))
+    });
     let candidates = ranked.len();
 
     // 5. Context + provenance, then greedy token packing. A memory linked

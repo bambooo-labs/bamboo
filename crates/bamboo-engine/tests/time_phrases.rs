@@ -95,6 +95,11 @@ fn off() -> (&'static str, Value) {
     ("time_phrases", Value::Bool(false))
 }
 
+/// The recency weight recall used before it left relevance (0 by default).
+fn recency() -> (&'static str, Value) {
+    ("w_recency", Value::Float(0.2))
+}
+
 fn texts(r: &[(String, f64)]) -> Vec<&str> {
     r.iter().map(|x| x.0.as_str()).collect()
 }
@@ -153,10 +158,15 @@ async fn queries_without_a_time_phrase_rank_exactly_as_before() {
 #[tokio::test]
 async fn a_window_ranks_facts_from_that_time_first() {
     let e = hiking().await;
-    // Without the phrase, recency puts the newest hike first.
-    let plain = recall(&e, "Where did I go hiking two weeks ago?", &[off()])
-        .await
-        .unwrap();
+    // With an explicit recency weight (0 by default) and no phrase, the
+    // newest hike comes first.
+    let plain = recall(
+        &e,
+        "Where did I go hiking two weeks ago?",
+        &[off(), recency()],
+    )
+    .await
+    .unwrap();
     assert_eq!(plain[0].0, "I went hiking at Mount Tam");
     // Two weeks before 2023-04-18 is 2023-04-04, ± 3.5 days: Big Sur.
     let r = recall(&e, "Where did I go hiking two weeks ago?", &[])
@@ -178,7 +188,7 @@ async fn a_window_ranks_facts_from_that_time_first() {
     let r = recall(
         &e,
         "Where did I go hiking two weeks ago?",
-        &[("w_time", Value::Float(0.0))],
+        &[("w_time", Value::Float(0.0)), recency()],
     )
     .await
     .unwrap();
@@ -188,9 +198,13 @@ async fn a_window_ranks_facts_from_that_time_first() {
 #[tokio::test]
 async fn an_event_bound_uses_the_events_time() {
     let e = hiking().await;
-    let plain = recall(&e, "What did I cook before the migration?", &[off()])
-        .await
-        .unwrap();
+    let plain = recall(
+        &e,
+        "What did I cook before the migration?",
+        &[off(), recency()],
+    )
+    .await
+    .unwrap();
     assert_eq!(plain[0].0, "I cooked ramen for the team");
     let r = recall(&e, "What did I cook before the migration?", &[])
         .await
@@ -280,6 +294,54 @@ async fn latest_prefers_the_newest_fact() {
         score(&r, "My phone is a Nokia"),
         score(&base, "My phone is a Nokia")
     );
+}
+
+#[tokio::test]
+async fn recency_and_confidence_only_break_ties_by_default() {
+    let e = engine().await;
+    for (from, conf) in [
+        ("2023-01-01T00:00:00Z", 1.0),
+        ("2023-03-01T00:00:00Z", 1.0),
+        ("2023-02-01T00:00:00Z", 0.5),
+    ] {
+        run(
+            &e,
+            "CREATE (f:Fact {text: 'standup is at ten', valid_from: $f, confidence: $c}) RETURN f",
+            &[("f", s(from)), ("c", Value::Float(conf))],
+        )
+        .await
+        .unwrap();
+    }
+    // Same text, same relevance: higher confidence first, then the newer.
+    let r = recall(&e, "when is standup", &[]).await.unwrap();
+    assert_eq!(r.len(), 3);
+    assert!(r.iter().all(|x| x.1 == r[0].1), "{r:?}");
+    let rows = standup(&e, &[]).await;
+    let conf: Vec<f64> = rows.iter().map(|r| r[1].as_f64().unwrap()).collect();
+    assert_eq!(conf, [1.0, 1.0, 0.5]);
+    assert!(rows[0][0].as_str().unwrap() > rows[1][0].as_str().unwrap());
+    // As explicit options they are part of the score again.
+    let rows = standup(&e, &[("w_confidence", Value::Float(0.15)), recency()]).await;
+    let scores: Vec<f64> = rows.iter().map(|r| r[2].as_f64().unwrap()).collect();
+    assert!(scores[0] > scores[1] && scores[1] > scores[2], "{scores:?}");
+}
+
+/// `(valid_from, confidence, score)` rows for the standup question.
+async fn standup(e: &Engine, extra: &[(&str, Value)]) -> Vec<Vec<serde_json::Value>> {
+    let mut o: BTreeMap<String, Value> = BTreeMap::new();
+    o.insert("as_of".into(), s(NOW));
+    for (k, v) in extra {
+        o.insert(k.to_string(), v.clone());
+    }
+    run(
+        e,
+        "CALL memory.recall('when is standup', null, $o) YIELD fact, score \
+         RETURN fact.valid_from AS f, fact.confidence AS c, score",
+        &[("o", Value::Map(o))],
+    )
+    .await
+    .unwrap()
+    .rows
 }
 
 #[tokio::test]

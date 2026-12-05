@@ -73,9 +73,26 @@ struct Args {
     /// measured from when the question was asked rather than from today.
     #[arg(long)]
     as_of_query_time: bool,
-    /// `memory.recall` weight of the recency term (engine default 0.20).
+    /// Like `--as-of-query-time`, but never before the question's last
+    /// session: LongMemEval dates some sessions later on the question's day
+    /// than the question, and an exact `as_of` would hide them.
+    #[arg(long, conflicts_with = "as_of_query_time")]
+    as_of_after_history: bool,
+    /// `memory.recall` weight of the recency term (engine default 0).
     #[arg(long)]
     w_recency: Option<f64>,
+    /// `memory.recall` weight of the confidence term (engine default 0).
+    #[arg(long)]
+    w_confidence: Option<f64>,
+    /// `memory.recall` fusion weight of the keyword list (engine default 1).
+    #[arg(long)]
+    w_keyword: Option<f64>,
+    /// `memory.recall` fusion weight of the vector list (engine default 2).
+    #[arg(long)]
+    w_vector: Option<f64>,
+    /// `memory.recall` fusion `k` (engine default 60).
+    #[arg(long)]
+    rrf_k: Option<f64>,
     /// `memory.recall` recency half-life in days (engine default 30).
     #[arg(long)]
     half_life_days: Option<f64>,
@@ -101,7 +118,7 @@ struct Args {
     batch: usize,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Question {
     question_id: String,
     query: String,
@@ -112,7 +129,7 @@ struct Question {
     docs: Vec<Doc>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Doc {
     id: String,
     text: String,
@@ -244,6 +261,28 @@ fn lookup<'a>(emb: &'a Embeddings, h: Option<&str>, what: &str) -> Result<&'a [f
         .with_context(|| format!("no embedding for {what} (hash {h})"))
 }
 
+/// The question time, or with `after_history` the later of it and the
+/// question's newest session.
+fn as_of(q: &Question, after_history: bool) -> Result<Option<String>> {
+    let Some(t) = &q.query_time else {
+        return Ok(None);
+    };
+    if !after_history {
+        return Ok(Some(t.clone()));
+    }
+    let parse = |s: &str| {
+        bamboo_core::model::parse_rfc3339(s).with_context(|| format!("bad timestamp {s:?}"))
+    };
+    let mut best = (parse(t)?, t.clone());
+    for d in &q.docs {
+        let at = parse(&d.ts)?;
+        if at > best.0 {
+            best = (at, d.ts.clone());
+        }
+    }
+    Ok(Some(best.1))
+}
+
 async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Result<Ranked> {
     let cfg = engine_config(emb.map_or(768, Embeddings::dims));
     let engine = open_engine(&cfg).await?;
@@ -317,6 +356,10 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
             o.insert("token_budget".to_string(), Value::Int(1 << 40));
             for (name, v) in [
                 ("w_recency", args.w_recency),
+                ("w_confidence", args.w_confidence),
+                ("w_keyword", args.w_keyword),
+                ("w_vector", args.w_vector),
+                ("rrf_k", args.rrf_k),
                 ("half_life_days", args.half_life_days),
                 ("w_time", args.w_time),
                 ("w_latest", args.w_latest),
@@ -328,9 +371,9 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
             if args.no_time_phrases {
                 o.insert("time_phrases".to_string(), Value::Bool(false));
             }
-            if args.as_of_query_time {
-                if let Some(t) = &q.query_time {
-                    o.insert("as_of".to_string(), Value::String(t.clone()));
+            if args.as_of_query_time || args.as_of_after_history {
+                if let Some(t) = as_of(&q, args.as_of_after_history)? {
+                    o.insert("as_of".to_string(), Value::String(t));
                 }
             }
             p.insert("opts".to_string(), Value::Map(o));
@@ -396,7 +439,12 @@ mod tests {
             embeddings: None,
             hops: 1,
             as_of_query_time: true,
+            as_of_after_history: false,
             w_recency: None,
+            w_confidence: None,
+            w_keyword: None,
+            w_vector: None,
+            rrf_k: None,
             half_life_days: None,
             w_time: None,
             w_latest: None,
@@ -443,6 +491,38 @@ mod tests {
             r.ranked_ids.first().map(String::as_str),
             Some("answer_s2_1")
         );
+    }
+
+    #[tokio::test]
+    async fn as_of_after_history_keeps_sessions_dated_after_the_question() {
+        let mut q = question(&DOCS);
+        // The answer session is dated later on the question's day.
+        q.docs[1].ts = "2023-05-31T08:00:00Z".into();
+        q.query_time = Some("2023-05-31T07:00:00Z".into());
+        assert_eq!(
+            as_of(&q, true).unwrap().as_deref(),
+            Some("2023-05-31T08:00:00Z")
+        );
+        assert_eq!(
+            as_of(&q, false).unwrap().as_deref(),
+            Some("2023-05-31T07:00:00Z")
+        );
+        let exact = rank_question(q.clone(), &args(Mode::Recall), None)
+            .await
+            .unwrap();
+        assert!(!exact.ranked_ids.contains(&"answer_s2_1".to_string()));
+        let mut a = args(Mode::Recall);
+        a.as_of_query_time = false;
+        a.as_of_after_history = true;
+        let after = rank_question(q.clone(), &a, None).await.unwrap();
+        assert_eq!(
+            after.ranked_ids.first().map(String::as_str),
+            Some("answer_s2_1")
+        );
+        q.query_time = None;
+        assert_eq!(as_of(&q, true).unwrap(), None);
+        q.query_time = Some("yesterday".into());
+        assert!(as_of(&q, true).is_err());
     }
 
     #[tokio::test]

@@ -132,6 +132,9 @@ fn recall_options_overrides() {
         ("w_recency", Value::Int(0)),
         ("w_confidence", Value::Float(0.25)),
         ("half_life_days", Value::Int(7)),
+        ("w_keyword", Value::Float(1.5)),
+        ("w_vector", Value::Int(3)),
+        ("rrf_k", Value::Int(60)),
         ("as_of", Value::String("2026-11-19T14:30:00Z".into())),
     ])
     .unwrap();
@@ -146,7 +149,10 @@ fn recall_options_overrides() {
             w_rrf: 0.5,
             w_recency: 0.0,
             w_confidence: 0.25,
-            half_life_days: 7.0
+            half_life_days: 7.0,
+            w_keyword: 1.5,
+            w_vector: 3.0,
+            rrf_k: 60.0,
         }
     );
     let t = parse_rfc3339("2026-11-19T14:30:00Z").unwrap();
@@ -206,7 +212,15 @@ fn recall_integer_options_reject_negatives_and_non_integers() {
 
 #[test]
 fn recall_weights_must_be_finite_and_non_negative() {
-    for k in ["w_rrf", "w_recency", "w_confidence", "half_life_days"] {
+    for k in [
+        "w_rrf",
+        "w_recency",
+        "w_confidence",
+        "half_life_days",
+        "w_keyword",
+        "w_vector",
+        "rrf_k",
+    ] {
         for bad in [
             Value::Float(-0.1),
             Value::Int(-1),
