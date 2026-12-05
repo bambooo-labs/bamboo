@@ -262,6 +262,45 @@ The weight grid (every point run through the engine; bold is the chosen one):
 
 `w_time` and `w_latest` were re-tuned together with the vector weight: `w_time` goes from 0.3 to 0.2 and `w_latest` from 0.05 to 0 (off; pass it to rank the newest fact first). Numbers, per-type tables for every system, the grid and an offline replay of the fusion (`fusion_grid.py`) are in `results/p2b-b2-fusion.json`.
 
+## Graph expansion across sessions
+
+`memory.recall` expands its top results through the graph. When a hop from one of the top `entity_seeds` results reaches an `:Entity` (a person, place or product) linked to at most `entity_fanout` facts the caller can see, it goes on to those facts in the same hop, so a session that mentions "Lakeside Mall" can bring in another session about Lakeside Mall that shares no words with the question. Such a fact gains `entity_decay` times the best seed that reaches it.
+
+**This measurement uses extraction.** LongMemEval's transcripts carry no entities, so the harness adds them with its own rule-based step (`bamboo-bench --entities`, `crates/bamboo-bench/src/entities.rs`): a name is a run of up to four capitalised words within a sentence or line, and only names found in at least two sessions of a question are kept. It uses no model and is not part of Bamboo; in use, entities come from whatever writes the memories. Over the 419 scored questions it keeps a median of 11 names and 51 mentions per question, links 67% of sessions (median) and 79.2% of evidence sessions, and links two or more evidence sessions in 90 of the 121 multi-session questions.
+
+Same setup as above (session corpus, EmbeddingGemma vectors, `--mode recall --k 1000 --as-of-after-history`, the fusion defaults). The settings were chosen on the tuning questions only, by the same rule.
+
+| System (held-out, 336 scored) | Recall_all@1 | @3 | @5 | @10 | NDCG@10 | Tuning @5 | Tuning NDCG@10 |
+|---|---|---|---|---|---|---|---|
+| `memory.recall`, no entities | 28.0% | 83.0% | 92.3% | 97.9% | 94.9% | 95.2% | 94.8% |
+| `memory.recall`, with extracted entities | 28.0% | 83.0% | 92.3% | 97.9% | 94.9% | 95.2% | 94.8% |
+
+What this shows:
+
+- **No gain on this data.** With the chosen settings, crossing entities changes no score on either the tuning or the held-out questions, in any question type (multi-session stays at 87.5% Recall_all@5). It reorders the top 5 of 15 questions without changing whether their evidence is there. The goal of a multi-session gain on held-out questions is **not met**.
+- **Wider crossing costs.** Crossing busier entities (`entity_fanout` 16) or a larger gain (0.1) scores lower at Recall_all@5 on both splits.
+- **Without entities nothing changes.** On the raw transcripts, and with entities written but `entity_fanout: 0`, every question ranks exactly as with the fusion defaults (also covered by tests).
+- **Earlier numbers are superseded.** A first run showed one held-out multi-session question gained. It was made before three fixes: an entity's fanout now counts only the facts the caller can see, a fact reached directly gains nothing more through an entity, and the extraction now ends a sentence at a line break. With them, that gain is gone.
+
+The settings grid (bold is the chosen one, now the defaults; it ties crossing off on every metric):
+
+| `entity_seeds` | `entity_fanout` | `entity_decay` | Tuning @5 | Tuning @10 | Tuning NDCG@10 | Held-out @5 | Held-out @10 |
+|---|---|---|---|---|---|---|---|
+| **2** | **4** | **0.05** | 95.2% | 98.8% | 94.8% | 92.3% | 97.9% |
+| 2 | 4 | 0.1 | 95.2% | 98.8% | 94.7% | 92.0% | 97.6% |
+| 2 | 8 | 0.05 | 94.0% | 98.8% | 94.8% | 92.3% | 97.9% |
+| 2 | 8 | 0.1 | 94.0% | 98.8% | 94.8% | 91.7% | 97.6% |
+| 2 | 16 | 0.05 | 94.0% | 98.8% | 94.8% | 92.0% | 97.6% |
+| 2 | 16 | 0.1 | 92.8% | 98.8% | 94.7% | 90.2% | 97.3% |
+| 3 | 4 | 0.05 | 95.2% | 98.8% | 94.8% | 92.3% | 97.9% |
+| 3 | 4 | 0.1 | 95.2% | 98.8% | 94.7% | 92.3% | 97.9% |
+| 3 | 8 | 0.05 | 94.0% | 98.8% | 94.8% | 92.3% | 97.9% |
+| 3 | 8 | 0.1 | 94.0% | 98.8% | 94.8% | 92.0% | 97.9% |
+| 3 | 16 | 0.05 | 94.0% | 98.8% | 94.8% | 92.0% | 97.6% |
+| 3 | 16 | 0.1 | 91.6% | 97.6% | 94.5% | 90.5% | 97.3% |
+
+Numbers, per-type tables, the extraction statistics and the grid are in `results/p2b-b4-expansion.json`.
+
 ## Answer accuracy: measured with DeepSeek
 
 Bamboo's answer accuracy was measured on **all 500 questions** of `LongMemEval_S`, with **DeepSeek-V4.1-Flash**, DeepSeek's latest Flash model, as both the answering and the grading model (API model `deepseek-flash`, temperature 0, low reasoning effort, an 8,000-token answer budget). The model was confirmed through DeepSeek's `/models` endpoint and the served build fingerprint, which was the same for all 2,000 requests; `run_qa_compat.py` records both in `run_meta.json`. `qa/run_qa_compat.py` reuses LongMemEval's own code for everything else:
@@ -319,7 +358,7 @@ It has been run end to end on all 500 questions against a local stand-in for the
 ## Not yet measured
 
 - **Vectors at turn level and on `LongMemEval_M`.** The session corpus above is measured; turns (~94k texts) and the 1M-token sweep need longer embedding runs. For the benchmark, `embed_local.py` (fastembed), `embed_endpoint.py` (any OpenAI-compatible endpoint, such as Ollama) and `embed_openai.py` (OpenAI API) produce them.
-- **Graph expansion and `memory.invalidate`.** Raw transcripts contain no entities or supersession links. Measuring these needs an LLM extraction step first.
+- **`memory.invalidate`, and graph expansion with model-extracted entities.** Raw transcripts contain no supersession links, and graph expansion above is measured with the harness's rule-based entity extraction only. Both need an LLM extraction step.
 - **Answer accuracy with GPT-4o**, LongMemEval's standard answering and grading model. `qa/run_qa.sh` is ready and tested end to end; it needs OpenAI credits. Accuracy with DeepSeek has been measured; see above.
 
 ## Reproducing
@@ -460,6 +499,22 @@ venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/fuse.
 venv/bin/python fusion_grid.py /path/to/longmemeval out/corpus_session.jsonl out/keyword.ranks.jsonl out/vector.ranks.jsonl out/fusion_grid.json
 ```
 
+### Graph expansion across sessions
+
+```bash
+for es in 2 3; do for f in 4 8 16; do for d in 0.05 0.1; do
+  $B --input out/corpus_session.jsonl --output out/ent_${es}_${f}_${d}.ranks.jsonl --mode recall --k 1000 \
+    --embeddings out/emb_gemma.bin --as-of-after-history --entities --entity-seeds $es --entity-fanout $f --entity-decay $d
+  venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/ent_${es}_${f}_${d}.ranks.jsonl session \
+    out/ent_${es}_${f}_${d}_tune --split tune
+done; done; done
+# the chosen settings are the defaults; judge them on the rest, with and without --entities:
+$B --input out/corpus_session.jsonl --output out/ent.ranks.jsonl --mode recall --k 1000 --embeddings out/emb_gemma.bin --as-of-after-history --entities
+venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/ent.ranks.jsonl session out/ent_heldout --split heldout
+```
+
+With `--entities`, each line of the rankings also carries what the extraction kept for that question (`entities`: names, mentions and the linked sessions). `--entity-fanout 0` writes the entities but turns crossing off.
+
 ### Embedding model comparison
 
 ```bash
@@ -526,7 +581,7 @@ venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/keywo
 | `lme_common.py` | Shared corpus construction and scoring helpers. |
 | `length_sweep.py` | Rebuilds each history at nested token budgets, always keeping the evidence sessions. |
 | `baseline_bm25_prepared.py` | LongMemEval's `flat-bm25` over any prepared corpus, written as rankings for `score.py`. |
-| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` and `results/nomic_results.json` hold the vector comparisons, `results/recall_by_k.json` the per-cut-off recall; `results/p2b-b1-keyword.json` holds the stemming and BM25 tuning results. |
+| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` and `results/nomic_results.json` hold the vector comparisons, `results/recall_by_k.json` the per-cut-off recall; `results/p2b-b1-keyword.json` holds the stemming and BM25 tuning results, `results/p2b-b2-fusion.json` the fusion weights and `results/p2b-b4-expansion.json` graph expansion. |
 | `qa/run_qa.sh` | Answer accuracy: retrieval log, then LongMemEval's reader and GPT-4o judge, then a summary. `--mock` runs it for free and estimates the cost. |
 | `qa/make_retrieval_log.py` | Converts Bamboo rankings into LongMemEval's retrieval-log format. |
 | `qa/summarize_qa.py` | Overall, task-averaged and per-type accuracy (as `print_qa_metrics.py` computes them). |

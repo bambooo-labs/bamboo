@@ -15,6 +15,7 @@
 //! ```
 
 mod embeddings;
+mod entities;
 
 use anyhow::{bail, Context, Result};
 use bamboo_core::config::BambooConfig;
@@ -111,6 +112,29 @@ struct Args {
     /// Turn off `memory.recall`'s time phrases (`time_phrases: false`).
     #[arg(long)]
     no_time_phrases: bool,
+    /// Link each document to the names it mentions (`(:Fact)-[:MENTIONS]->
+    /// (:Entity)`, rule-based, see `entities.rs`), so graph expansion has
+    /// something to follow. Report such runs separately: the raw benchmark
+    /// has no entities.
+    #[arg(long)]
+    entities: bool,
+    /// `memory.recall` seeds expanded through the graph (engine default 8).
+    #[arg(long)]
+    n_seed: Option<usize>,
+    /// `memory.recall` score kept per expansion hop (engine default 0.5).
+    #[arg(long)]
+    hop_decay: Option<f64>,
+    /// `memory.recall` busiest entity crossed in one hop (engine default 4;
+    /// 0 turns crossing off).
+    #[arg(long)]
+    entity_fanout: Option<usize>,
+    /// `memory.recall` share of the best seed's score a fact reached through
+    /// an entity gains (engine default 0.05).
+    #[arg(long)]
+    entity_decay: Option<f64>,
+    /// `memory.recall` top seeds that cross entities (engine default 2).
+    #[arg(long)]
+    entity_seeds: Option<usize>,
     /// Only the first N questions.
     #[arg(long)]
     limit: Option<usize>,
@@ -150,6 +174,21 @@ struct Ranked {
     scores: Vec<f64>,
     ingest_ms: f64,
     query_ms: f64,
+    /// What `--entities` extracted for this question; absent without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entities: Option<Extracted>,
+}
+
+/// The harness's own entity extraction for one question, reported apart
+/// from recall so a gain can be traced to it.
+#[derive(Debug, Default, Serialize)]
+struct Extracted {
+    /// Distinct names kept (each in at least two documents).
+    names: usize,
+    /// `MENTIONS` edges written.
+    links: usize,
+    /// Documents that mention at least one kept name.
+    linked_ids: Vec<String>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -328,6 +367,11 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
             .await
             .with_context(|| format!("ingesting question {}", q.question_id))?;
     }
+    let entities = if args.entities {
+        Some(link_entities(&q, &run).await?)
+    } else {
+        None
+    };
     let ingest_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     // 2. Query.
@@ -372,6 +416,23 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
                     o.insert(name.to_string(), Value::Float(v));
                 }
             }
+            for (name, v) in [
+                ("n_seed", args.n_seed),
+                ("entity_fanout", args.entity_fanout),
+                ("entity_seeds", args.entity_seeds),
+            ] {
+                if let Some(v) = v {
+                    o.insert(name.to_string(), Value::Int(v as i64));
+                }
+            }
+            for (name, v) in [
+                ("hop_decay", args.hop_decay),
+                ("entity_decay", args.entity_decay),
+            ] {
+                if let Some(v) = v {
+                    o.insert(name.to_string(), Value::Float(v));
+                }
+            }
             if args.no_time_phrases {
                 o.insert("time_phrases".to_string(), Value::Bool(false));
             }
@@ -408,7 +469,80 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
         scores,
         ingest_ms,
         query_ms,
+        entities,
     })
+}
+
+/// Create one `:Entity` per name the question's documents share and link
+/// each document to the names it mentions.
+async fn link_entities<F, Fut>(q: &Question, run: &F) -> Result<Extracted>
+where
+    F: Fn(&str, BTreeMap<String, Value>) -> Fut,
+    Fut: std::future::Future<Output = bamboo_core::error::Result<bamboo_engine::QueryResponse>>,
+{
+    let texts: Vec<&str> = q.docs.iter().map(|d| d.text.as_str()).collect();
+    let per_doc = entities::extract(&texts);
+    // Dated like the documents, so an `as_of` at the question's time sees
+    // them: a link when its document was written, an entity at its first
+    // mention.
+    let mut links = Vec::new();
+    let mut first: BTreeMap<&str, (bamboo_core::model::Micros, &str)> = BTreeMap::new();
+    for (d, names) in q.docs.iter().zip(&per_doc) {
+        let at = bamboo_core::model::parse_rfc3339(&d.ts)
+            .with_context(|| format!("timestamp of document {}", d.id))?;
+        for n in names {
+            let mut m = BTreeMap::new();
+            m.insert("f".to_string(), Value::String(d.id.clone()));
+            m.insert("e".to_string(), Value::String(n.clone()));
+            m.insert("ts".to_string(), Value::String(d.ts.clone()));
+            links.push(Value::Map(m));
+            let e = first.entry(n.as_str()).or_insert((at, d.ts.as_str()));
+            if at < e.0 {
+                *e = (at, d.ts.as_str());
+            }
+        }
+    }
+    let extracted = Extracted {
+        names: first.len(),
+        links: links.len(),
+        linked_ids: q
+            .docs
+            .iter()
+            .zip(&per_doc)
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(d, _)| d.id.clone())
+            .collect(),
+    };
+    if links.is_empty() {
+        return Ok(extracted);
+    }
+    let names = first
+        .into_iter()
+        .map(|(n, (_, ts))| {
+            let mut m = BTreeMap::new();
+            m.insert("name".to_string(), Value::String(n.to_string()));
+            m.insert("ts".to_string(), Value::String(ts.to_string()));
+            Value::Map(m)
+        })
+        .collect();
+    let mut p = BTreeMap::new();
+    p.insert("names".to_string(), Value::List(names));
+    run(
+        "UNWIND $names AS n CREATE (:Entity {name: n.name, valid_from: n.ts})",
+        p,
+    )
+    .await
+    .with_context(|| format!("creating entities for question {}", q.question_id))?;
+    let mut p = BTreeMap::new();
+    p.insert("links".to_string(), Value::List(links));
+    run(
+        "UNWIND $links AS l MATCH (f:Fact {cid: l.f}), (e:Entity {name: l.e}) \
+         CREATE (f)-[:MENTIONS {valid_from: l.ts}]->(e)",
+        p,
+    )
+    .await
+    .with_context(|| format!("linking entities for question {}", q.question_id))?;
+    Ok(extracted)
 }
 
 #[cfg(test)]
@@ -453,6 +587,12 @@ mod tests {
             w_time: None,
             w_latest: None,
             no_time_phrases: false,
+            entities: false,
+            n_seed: None,
+            hop_decay: None,
+            entity_fanout: None,
+            entity_decay: None,
+            entity_seeds: None,
             limit: None,
             concurrency: 1,
             batch: 2,
@@ -495,6 +635,36 @@ mod tests {
             r.ranked_ids.first().map(String::as_str),
             Some("answer_s2_1")
         );
+    }
+
+    #[tokio::test]
+    async fn entities_let_recall_reach_sessions_about_the_same_name() {
+        let docs = [
+            (
+                "s1",
+                "I parked the blue car near Lakeside Mall this morning.",
+            ),
+            ("s2", "We had lunch at Lakeside Mall with Dana."),
+            ("s3", "The weather is nice today."),
+        ];
+        let mut a = args(Mode::Recall);
+        let plain = rank_question(question(&docs), &a, None).await.unwrap();
+        assert!(!plain.ranked_ids.contains(&"s2".to_string()), "{plain:?}");
+        a.entities = true;
+        let linked = rank_question(question(&docs), &a, None).await.unwrap();
+        assert_eq!(linked.ranked_ids.first().map(String::as_str), Some("s1"));
+        assert!(linked.ranked_ids.contains(&"s2".to_string()), "{linked:?}");
+        assert!(!linked.ranked_ids.contains(&"s3".to_string()));
+        assert!(plain.entities.is_none());
+        let x = linked.entities.as_ref().unwrap();
+        assert_eq!((x.names, x.links), (1, 2), "{x:?}");
+        assert_eq!(x.linked_ids, ["s1", "s2"]);
+        // Crossing turned off: the entity is a dead end again.
+        a.entity_fanout = Some(0);
+        a.n_seed = Some(4);
+        a.hop_decay = Some(0.5);
+        let off = rank_question(question(&docs), &a, None).await.unwrap();
+        assert_eq!(off.ranked_ids, plain.ranked_ids);
     }
 
     #[tokio::test]

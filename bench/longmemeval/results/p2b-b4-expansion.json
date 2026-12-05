@@ -1,0 +1,826 @@
+{
+  "description": "memory.recall graph expansion across shared entities on LongMemEval_S (cleaned), one document per session, EmbeddingGemma (google/embeddinggemma-300m, 768 dimensions, embed_local.py) for the vector list, B2 fusion defaults. bamboo-bench --mode recall --k 1000 --as-of-after-history. LongMemEval's transcripts carry no entities, so every entity here comes from the harness's rule-based extraction (--entities, see 'extraction'); the gain is labelled as using it. Scored with LongMemEval's eval_utils.py through lme_common.score. Fractions, as LongMemEval reports them.",
+  "split": "tune = questions at positions 0, 5, 10, ... of the prepared file (bakeoff.split_of; 83 scored); heldout = the rest (336 scored). Settings were chosen on tune only.",
+  "selection": "among the grid points with crossing on: highest tune recall_all@5, then recall_all@10, then ndcg_any@10",
+  "chosen": {
+    "entity_seeds": 2,
+    "entity_fanout": 4,
+    "entity_decay": 0.05,
+    "hop_decay": 0.5,
+    "grid_point": "es2_f4_d0.05"
+  },
+  "done_when": "a multi-session gain on held-out questions, labelled as using extraction; with no entities in a store, results are unchanged",
+  "settings_note": "the chosen setting ties crossing off on every tuning metric; it stays the default because it is the best crossing setting by the selection rule and costs nothing measured here",
+  "outcome": "not met. With the review fixes (an entity's fanout counts only what the caller can see, no second gain for facts reached directly, line breaks end sentences in the extraction) crossing entities changes no score on this data: the chosen setting has held-out multi-session recall_all@5 0.875 against 0.875 without entities, all held-out recall_all@5 0.9226 against 0.9226, recall_all@10 0.9792 against 0.9792, and the same on the tuning questions. It reorders the top 5 of 15 questions without changing whether their evidence is there. Without entities the ranks are identical to the B2 defaults (no-entity check). An earlier run, before those fixes, showed one held-out multi-session question gained; that run is superseded.",
+  "heldout_questions_changed_at_recall_all@5": {},
+  "no_entity_check": "b4v2/tuned_noent and b4v2/ent_off rank every question exactly as the B2 defaults run",
+  "systems": {
+    "without_entities": {
+      "what": "memory.recall with the new defaults on the raw transcripts (no :Entity vertices). Ranks are identical to the B2 defaults run (results/p2b-b2-fusion.json, recall_after): a store without entities ranks as before.",
+      "heldout": {
+        "all": {
+          "ndcg_any@1": 0.9077,
+          "ndcg_any@10": 0.9491,
+          "ndcg_any@3": 0.9272,
+          "ndcg_any@5": 0.94,
+          "recall_all@1": 0.2798,
+          "recall_all@10": 0.9792,
+          "recall_all@3": 0.8304,
+          "recall_all@5": 0.9226,
+          "recall_any@1": 0.9077,
+          "recall_any@10": 0.997,
+          "recall_any@3": 0.9821,
+          "recall_any@5": 0.994,
+          "scored_questions": 336
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 0.9655,
+          "ndcg_any@10": 0.9497,
+          "ndcg_any@3": 0.9387,
+          "ndcg_any@5": 0.943,
+          "recall_all@1": 0.0172,
+          "recall_all@10": 0.9483,
+          "recall_all@3": 0.8966,
+          "recall_all@5": 0.9138,
+          "recall_any@1": 0.9655,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 58
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.9167,
+          "ndcg_any@10": 0.9285,
+          "ndcg_any@3": 0.8855,
+          "ndcg_any@5": 0.9103,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.9792,
+          "recall_all@3": 0.6354,
+          "recall_all@5": 0.875,
+          "recall_any@1": 0.9167,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9896,
+          "recall_any@5": 1.0,
+          "scored_questions": 96
+        },
+        "single-session-assistant": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 1.0,
+          "ndcg_any@3": 1.0,
+          "ndcg_any@5": 1.0,
+          "recall_all@1": 1.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 5
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.75,
+          "ndcg_any@10": 0.9094,
+          "ndcg_any@3": 0.8596,
+          "ndcg_any@5": 0.8955,
+          "recall_all@1": 0.75,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.875,
+          "recall_all@5": 0.9583,
+          "recall_any@1": 0.75,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.875,
+          "recall_any@5": 0.9583,
+          "scored_questions": 24
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9608,
+          "ndcg_any@10": 0.9804,
+          "ndcg_any@3": 0.9804,
+          "ndcg_any@5": 0.9804,
+          "recall_all@1": 0.9608,
+          "recall_all@10": 0.9804,
+          "recall_all@3": 0.9804,
+          "recall_all@5": 0.9804,
+          "recall_any@1": 0.9608,
+          "recall_any@10": 0.9804,
+          "recall_any@3": 0.9804,
+          "recall_any@5": 0.9804,
+          "scored_questions": 51
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.8725,
+          "ndcg_any@10": 0.9594,
+          "ndcg_any@3": 0.9457,
+          "ndcg_any@5": 0.9534,
+          "recall_all@1": 0.2059,
+          "recall_all@10": 0.9902,
+          "recall_all@3": 0.8824,
+          "recall_all@5": 0.9314,
+          "recall_any@1": 0.8725,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9902,
+          "recall_any@5": 1.0,
+          "scored_questions": 102
+        }
+      },
+      "tuning": {
+        "all": {
+          "ndcg_any@1": 0.9036,
+          "ndcg_any@10": 0.9484,
+          "ndcg_any@3": 0.9264,
+          "ndcg_any@5": 0.9422,
+          "recall_all@1": 0.2651,
+          "recall_all@10": 0.988,
+          "recall_all@3": 0.8675,
+          "recall_all@5": 0.9518,
+          "recall_any@1": 0.9036,
+          "recall_any@10": 0.988,
+          "recall_any@3": 0.9639,
+          "recall_any@5": 0.988,
+          "scored_questions": 83
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 0.9797,
+          "ndcg_any@3": 0.9643,
+          "ndcg_any@5": 0.9797,
+          "recall_all@1": 0.0714,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.9286,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 14
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.88,
+          "ndcg_any@10": 0.9376,
+          "ndcg_any@3": 0.9105,
+          "ndcg_any@5": 0.9246,
+          "recall_all@1": 0.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.76,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.88,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 25
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.6667,
+          "ndcg_any@10": 0.8333,
+          "ndcg_any@3": 0.6667,
+          "ndcg_any@5": 0.8333,
+          "recall_all@1": 0.6667,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.6667,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.6667,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.6667,
+          "recall_any@5": 1.0,
+          "scored_questions": 6
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9231,
+          "ndcg_any@10": 0.9716,
+          "ndcg_any@3": 0.9716,
+          "ndcg_any@5": 0.9716,
+          "recall_all@1": 0.9231,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.9231,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 13
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.92,
+          "ndcg_any@10": 0.9571,
+          "ndcg_any@3": 0.96,
+          "ndcg_any@5": 0.9495,
+          "recall_all@1": 0.2,
+          "recall_all@10": 0.96,
+          "recall_all@3": 0.92,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.92,
+          "recall_any@10": 0.96,
+          "recall_any@3": 0.96,
+          "recall_any@5": 0.96,
+          "scored_questions": 25
+        }
+      }
+    },
+    "entities_crossing_off": {
+      "what": "harness entity extraction on, entity_fanout 0: the entities are written but not crossed. Identical ranks to without_entities.",
+      "heldout": {
+        "all": {
+          "ndcg_any@1": 0.9077,
+          "ndcg_any@10": 0.9491,
+          "ndcg_any@3": 0.9272,
+          "ndcg_any@5": 0.94,
+          "recall_all@1": 0.2798,
+          "recall_all@10": 0.9792,
+          "recall_all@3": 0.8304,
+          "recall_all@5": 0.9226,
+          "recall_any@1": 0.9077,
+          "recall_any@10": 0.997,
+          "recall_any@3": 0.9821,
+          "recall_any@5": 0.994,
+          "scored_questions": 336
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 0.9655,
+          "ndcg_any@10": 0.9497,
+          "ndcg_any@3": 0.9387,
+          "ndcg_any@5": 0.943,
+          "recall_all@1": 0.0172,
+          "recall_all@10": 0.9483,
+          "recall_all@3": 0.8966,
+          "recall_all@5": 0.9138,
+          "recall_any@1": 0.9655,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 58
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.9167,
+          "ndcg_any@10": 0.9285,
+          "ndcg_any@3": 0.8855,
+          "ndcg_any@5": 0.9103,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.9792,
+          "recall_all@3": 0.6354,
+          "recall_all@5": 0.875,
+          "recall_any@1": 0.9167,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9896,
+          "recall_any@5": 1.0,
+          "scored_questions": 96
+        },
+        "single-session-assistant": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 1.0,
+          "ndcg_any@3": 1.0,
+          "ndcg_any@5": 1.0,
+          "recall_all@1": 1.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 5
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.75,
+          "ndcg_any@10": 0.9094,
+          "ndcg_any@3": 0.8596,
+          "ndcg_any@5": 0.8955,
+          "recall_all@1": 0.75,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.875,
+          "recall_all@5": 0.9583,
+          "recall_any@1": 0.75,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.875,
+          "recall_any@5": 0.9583,
+          "scored_questions": 24
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9608,
+          "ndcg_any@10": 0.9804,
+          "ndcg_any@3": 0.9804,
+          "ndcg_any@5": 0.9804,
+          "recall_all@1": 0.9608,
+          "recall_all@10": 0.9804,
+          "recall_all@3": 0.9804,
+          "recall_all@5": 0.9804,
+          "recall_any@1": 0.9608,
+          "recall_any@10": 0.9804,
+          "recall_any@3": 0.9804,
+          "recall_any@5": 0.9804,
+          "scored_questions": 51
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.8725,
+          "ndcg_any@10": 0.9594,
+          "ndcg_any@3": 0.9457,
+          "ndcg_any@5": 0.9534,
+          "recall_all@1": 0.2059,
+          "recall_all@10": 0.9902,
+          "recall_all@3": 0.8824,
+          "recall_all@5": 0.9314,
+          "recall_any@1": 0.8725,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9902,
+          "recall_any@5": 1.0,
+          "scored_questions": 102
+        }
+      },
+      "tuning": {
+        "all": {
+          "ndcg_any@1": 0.9036,
+          "ndcg_any@10": 0.9484,
+          "ndcg_any@3": 0.9264,
+          "ndcg_any@5": 0.9422,
+          "recall_all@1": 0.2651,
+          "recall_all@10": 0.988,
+          "recall_all@3": 0.8675,
+          "recall_all@5": 0.9518,
+          "recall_any@1": 0.9036,
+          "recall_any@10": 0.988,
+          "recall_any@3": 0.9639,
+          "recall_any@5": 0.988,
+          "scored_questions": 83
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 0.9797,
+          "ndcg_any@3": 0.9643,
+          "ndcg_any@5": 0.9797,
+          "recall_all@1": 0.0714,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.9286,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 14
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.88,
+          "ndcg_any@10": 0.9376,
+          "ndcg_any@3": 0.9105,
+          "ndcg_any@5": 0.9246,
+          "recall_all@1": 0.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.76,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.88,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 25
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.6667,
+          "ndcg_any@10": 0.8333,
+          "ndcg_any@3": 0.6667,
+          "ndcg_any@5": 0.8333,
+          "recall_all@1": 0.6667,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.6667,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.6667,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.6667,
+          "recall_any@5": 1.0,
+          "scored_questions": 6
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9231,
+          "ndcg_any@10": 0.9716,
+          "ndcg_any@3": 0.9716,
+          "ndcg_any@5": 0.9716,
+          "recall_all@1": 0.9231,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.9231,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 13
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.92,
+          "ndcg_any@10": 0.9571,
+          "ndcg_any@3": 0.96,
+          "ndcg_any@5": 0.9495,
+          "recall_all@1": 0.2,
+          "recall_all@10": 0.96,
+          "recall_all@3": 0.92,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.92,
+          "recall_any@10": 0.96,
+          "recall_any@3": 0.96,
+          "recall_any@5": 0.96,
+          "scored_questions": 25
+        }
+      }
+    },
+    "entities_crossing_on": {
+      "what": "harness entity extraction on, the new defaults: entity_seeds 2, entity_fanout 4, entity_decay 0.05, hop_decay 0.5",
+      "heldout": {
+        "all": {
+          "ndcg_any@1": 0.9077,
+          "ndcg_any@10": 0.9491,
+          "ndcg_any@3": 0.9272,
+          "ndcg_any@5": 0.94,
+          "recall_all@1": 0.2798,
+          "recall_all@10": 0.9792,
+          "recall_all@3": 0.8304,
+          "recall_all@5": 0.9226,
+          "recall_any@1": 0.9077,
+          "recall_any@10": 0.997,
+          "recall_any@3": 0.9821,
+          "recall_any@5": 0.994,
+          "scored_questions": 336
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 0.9655,
+          "ndcg_any@10": 0.9497,
+          "ndcg_any@3": 0.9387,
+          "ndcg_any@5": 0.943,
+          "recall_all@1": 0.0172,
+          "recall_all@10": 0.9483,
+          "recall_all@3": 0.8966,
+          "recall_all@5": 0.9138,
+          "recall_any@1": 0.9655,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 58
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.9167,
+          "ndcg_any@10": 0.9284,
+          "ndcg_any@3": 0.8855,
+          "ndcg_any@5": 0.9103,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.9792,
+          "recall_all@3": 0.6354,
+          "recall_all@5": 0.875,
+          "recall_any@1": 0.9167,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9896,
+          "recall_any@5": 1.0,
+          "scored_questions": 96
+        },
+        "single-session-assistant": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 1.0,
+          "ndcg_any@3": 1.0,
+          "ndcg_any@5": 1.0,
+          "recall_all@1": 1.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 5
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.75,
+          "ndcg_any@10": 0.9094,
+          "ndcg_any@3": 0.8596,
+          "ndcg_any@5": 0.8955,
+          "recall_all@1": 0.75,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.875,
+          "recall_all@5": 0.9583,
+          "recall_any@1": 0.75,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.875,
+          "recall_any@5": 0.9583,
+          "scored_questions": 24
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9608,
+          "ndcg_any@10": 0.9804,
+          "ndcg_any@3": 0.9804,
+          "ndcg_any@5": 0.9804,
+          "recall_all@1": 0.9608,
+          "recall_all@10": 0.9804,
+          "recall_all@3": 0.9804,
+          "recall_all@5": 0.9804,
+          "recall_any@1": 0.9608,
+          "recall_any@10": 0.9804,
+          "recall_any@3": 0.9804,
+          "recall_any@5": 0.9804,
+          "scored_questions": 51
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.8725,
+          "ndcg_any@10": 0.9594,
+          "ndcg_any@3": 0.9457,
+          "ndcg_any@5": 0.9534,
+          "recall_all@1": 0.2059,
+          "recall_all@10": 0.9902,
+          "recall_all@3": 0.8824,
+          "recall_all@5": 0.9314,
+          "recall_any@1": 0.8725,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9902,
+          "recall_any@5": 1.0,
+          "scored_questions": 102
+        }
+      },
+      "tuning": {
+        "all": {
+          "ndcg_any@1": 0.9036,
+          "ndcg_any@10": 0.9482,
+          "ndcg_any@3": 0.9264,
+          "ndcg_any@5": 0.9422,
+          "recall_all@1": 0.2651,
+          "recall_all@10": 0.988,
+          "recall_all@3": 0.8675,
+          "recall_all@5": 0.9518,
+          "recall_any@1": 0.9036,
+          "recall_any@10": 0.988,
+          "recall_any@3": 0.9639,
+          "recall_any@5": 0.988,
+          "scored_questions": 83
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 0.9797,
+          "ndcg_any@3": 0.9643,
+          "ndcg_any@5": 0.9797,
+          "recall_all@1": 0.0714,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.9286,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 14
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.88,
+          "ndcg_any@10": 0.9372,
+          "ndcg_any@3": 0.9105,
+          "ndcg_any@5": 0.9246,
+          "recall_all@1": 0.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.76,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.88,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 25
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.6667,
+          "ndcg_any@10": 0.8333,
+          "ndcg_any@3": 0.6667,
+          "ndcg_any@5": 0.8333,
+          "recall_all@1": 0.6667,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.6667,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.6667,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.6667,
+          "recall_any@5": 1.0,
+          "scored_questions": 6
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9231,
+          "ndcg_any@10": 0.9716,
+          "ndcg_any@3": 0.9716,
+          "ndcg_any@5": 0.9716,
+          "recall_all@1": 0.9231,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.9231,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 13
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.92,
+          "ndcg_any@10": 0.9571,
+          "ndcg_any@3": 0.96,
+          "ndcg_any@5": 0.9495,
+          "recall_all@1": 0.2,
+          "recall_all@10": 0.96,
+          "recall_all@3": 0.92,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.92,
+          "recall_any@10": 0.96,
+          "recall_any@3": 0.96,
+          "recall_any@5": 0.96,
+          "scored_questions": 25
+        }
+      }
+    }
+  },
+  "extraction": {
+    "what": "bamboo-bench --entities (crates/bamboo-bench/src/entities.rs): rule-based, no model. A name is a run of up to four capitalised words; a sentence-initial word counts only if the question's documents also capitalise it mid-sentence; names in fewer than two documents are dropped. Each kept name becomes one :Entity and each mention a (:Fact)-[:MENTIONS]->(:Entity) edge. This is the benchmark harness's own extraction, not part of Bamboo: in use, entities come from whatever writes the memories. Counts over the scored questions.",
+    "scored_questions": 419,
+    "names_per_question": {
+      "median": 11,
+      "mean": 11.8,
+      "max": 47
+    },
+    "mentions_per_question": {
+      "median": 51,
+      "mean": 55.8
+    },
+    "share_of_sessions_linked": {
+      "median": 0.6667,
+      "mean": 0.6322
+    },
+    "share_of_evidence_sessions_linked": 0.7922,
+    "multi_session_questions_with_two_or_more_evidence_sessions_linked": "90 of 121"
+  },
+  "expansion_grid": {
+    "es2_f16_d0.05": {
+      "entity_seeds": 2,
+      "entity_fanout": 16,
+      "entity_decay": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9482
+      },
+      "heldout": {
+        "recall_all@5": 0.9196,
+        "recall_all@10": 0.9762,
+        "ndcg_any@10": 0.9478
+      }
+    },
+    "es2_f16_d0.1": {
+      "entity_seeds": 2,
+      "entity_fanout": 16,
+      "entity_decay": 0.1,
+      "tuning": {
+        "recall_all@5": 0.9277,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.947
+      },
+      "heldout": {
+        "recall_all@5": 0.9018,
+        "recall_all@10": 0.9732,
+        "ndcg_any@10": 0.9449
+      }
+    },
+    "es2_f4_d0.05": {
+      "entity_seeds": 2,
+      "entity_fanout": 4,
+      "entity_decay": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9518,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9482
+      },
+      "heldout": {
+        "recall_all@5": 0.9226,
+        "recall_all@10": 0.9792,
+        "ndcg_any@10": 0.9491
+      }
+    },
+    "es2_f4_d0.1": {
+      "entity_seeds": 2,
+      "entity_fanout": 4,
+      "entity_decay": 0.1,
+      "tuning": {
+        "recall_all@5": 0.9518,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9474
+      },
+      "heldout": {
+        "recall_all@5": 0.9196,
+        "recall_all@10": 0.9762,
+        "ndcg_any@10": 0.948
+      }
+    },
+    "es2_f8_d0.05": {
+      "entity_seeds": 2,
+      "entity_fanout": 8,
+      "entity_decay": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9482
+      },
+      "heldout": {
+        "recall_all@5": 0.9226,
+        "recall_all@10": 0.9792,
+        "ndcg_any@10": 0.9491
+      }
+    },
+    "es2_f8_d0.1": {
+      "entity_seeds": 2,
+      "entity_fanout": 8,
+      "entity_decay": 0.1,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9476
+      },
+      "heldout": {
+        "recall_all@5": 0.9167,
+        "recall_all@10": 0.9762,
+        "ndcg_any@10": 0.9478
+      }
+    },
+    "es3_f16_d0.05": {
+      "entity_seeds": 3,
+      "entity_fanout": 16,
+      "entity_decay": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9482
+      },
+      "heldout": {
+        "recall_all@5": 0.9196,
+        "recall_all@10": 0.9762,
+        "ndcg_any@10": 0.9479
+      }
+    },
+    "es3_f16_d0.1": {
+      "entity_seeds": 3,
+      "entity_fanout": 16,
+      "entity_decay": 0.1,
+      "tuning": {
+        "recall_all@5": 0.9157,
+        "recall_all@10": 0.9759,
+        "ndcg_any@10": 0.9448
+      },
+      "heldout": {
+        "recall_all@5": 0.9048,
+        "recall_all@10": 0.9732,
+        "ndcg_any@10": 0.9447
+      }
+    },
+    "es3_f4_d0.05": {
+      "entity_seeds": 3,
+      "entity_fanout": 4,
+      "entity_decay": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9518,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9482
+      },
+      "heldout": {
+        "recall_all@5": 0.9226,
+        "recall_all@10": 0.9792,
+        "ndcg_any@10": 0.9492
+      }
+    },
+    "es3_f4_d0.1": {
+      "entity_seeds": 3,
+      "entity_fanout": 4,
+      "entity_decay": 0.1,
+      "tuning": {
+        "recall_all@5": 0.9518,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9474
+      },
+      "heldout": {
+        "recall_all@5": 0.9226,
+        "recall_all@10": 0.9792,
+        "ndcg_any@10": 0.9487
+      }
+    },
+    "es3_f8_d0.05": {
+      "entity_seeds": 3,
+      "entity_fanout": 8,
+      "entity_decay": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9482
+      },
+      "heldout": {
+        "recall_all@5": 0.9226,
+        "recall_all@10": 0.9792,
+        "ndcg_any@10": 0.9491
+      }
+    },
+    "es3_f8_d0.1": {
+      "entity_seeds": 3,
+      "entity_fanout": 8,
+      "entity_decay": 0.1,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9476
+      },
+      "heldout": {
+        "recall_all@5": 0.9196,
+        "recall_all@10": 0.9792,
+        "ndcg_any@10": 0.9486
+      }
+    }
+  }
+}
