@@ -45,6 +45,10 @@ pub struct Authenticator {
     issued: Option<Arc<IssuedTokens>>,
     /// Allowed non-loopback browser origins (`scheme://host[:port]`, lowercase).
     origins: Vec<String>,
+    /// `[[gateway.team_quotas]]`.
+    quotas: Option<Arc<crate::limit::TeamQuotas>>,
+    /// `[[gateway.cert_principals]]` by certificate common name (mTLS).
+    certs: HashMap<String, Caller>,
 }
 
 /// `scheme://host[:port]` of a URL, lowercased, without a trailing slash or path.
@@ -209,6 +213,7 @@ impl Authenticator {
                 teams: Default::default(),
                 company: true,
                 admin: cfg.anonymous_admin,
+                inherited: Default::default(),
             },
             partitions: None,
         });
@@ -220,11 +225,28 @@ impl Authenticator {
             .collect();
         origins.sort();
         origins.dedup();
+        let certs = cfg
+            .cert_principals
+            .iter()
+            .map(|c| {
+                let t = TokenConfig {
+                    token: String::new(),
+                    principal: c.principal.clone(),
+                    teams: c.teams.clone(),
+                    company: c.company,
+                    admin: c.admin,
+                    partitions: c.partitions.clone(),
+                };
+                (c.common_name.clone(), caller_of(&t))
+            })
+            .collect();
         Authenticator {
             tokens: cfg.tokens.clone(),
             anonymous,
             issued: None,
             origins,
+            quotas: crate::limit::TeamQuotas::new(&cfg.team_quotas).map(Arc::new),
+            certs,
         }
     }
 
@@ -266,6 +288,37 @@ impl Authenticator {
         authorization: Option<&str>,
         peer: Option<IpAddr>,
     ) -> Result<Caller> {
+        self.resolve_request(authorization, peer, None).await
+    }
+
+    /// [`Authenticator::resolve_from`] for a request that may have come
+    /// with a verified client certificate (`cert`: its common name). A
+    /// bearer token wins; without one, a certificate named in
+    /// `[[gateway.cert_principals]]` acts as that principal. Then the
+    /// caller's team quotas are charged (`RATE_LIMITED` when one is spent).
+    pub async fn resolve_request(
+        &self,
+        authorization: Option<&str>,
+        peer: Option<IpAddr>,
+        cert: Option<&str>,
+    ) -> Result<Caller> {
+        let caller = match (authorization, cert.and_then(|cn| self.certs.get(cn))) {
+            (None, Some(c)) => c.clone(),
+            _ => self.identify(authorization, peer).await?,
+        };
+        if let Some(q) = &self.quotas {
+            if !caller.scope.admin {
+                q.take(&caller.scope.teams).map_err(|t| {
+                    BambooError::RateLimited(format!(
+                        "team `{t}` has used its request quota; try again shortly"
+                    ))
+                })?;
+            }
+        }
+        Ok(caller)
+    }
+
+    async fn identify(&self, authorization: Option<&str>, peer: Option<IpAddr>) -> Result<Caller> {
         let err = match self.authenticate(authorization) {
             Ok(c) => return Ok(c),
             Err(e) => e,

@@ -50,6 +50,30 @@ pub struct AppState {
     pub embedder: Option<Arc<dyn bamboo_engine::embed::Embedder>>,
     /// OAuth sign-in for remote MCP clients (when anonymous access is off).
     pub oauth: Option<Arc<crate::oauth::OAuth>>,
+    /// Company sign-in on the OAuth page (`[gateway.oidc]`); needs `oauth`.
+    pub oidc: Option<Arc<crate::oidc::Oidc>>,
+}
+
+/// Carries a verified client certificate's common name from the TLS layer
+/// to the handlers. Whatever a client sends under this name is removed
+/// first ([`client_cert_header`]).
+pub const CLIENT_CN_HEADER: &str = "x-bamboo-client-cn";
+
+/// The verified client certificate's common name, if any.
+pub fn client_cn(headers: &HeaderMap) -> Option<&str> {
+    headers.get(CLIENT_CN_HEADER).and_then(|v| v.to_str().ok())
+}
+
+async fn client_cert_header(mut req: axum::extract::Request) -> axum::extract::Request {
+    req.headers_mut().remove(CLIENT_CN_HEADER);
+    let cn = req
+        .extensions()
+        .get::<crate::tls::ClientCert>()
+        .and_then(|c| c.0.clone());
+    if let Some(v) = cn.and_then(|cn| axum::http::HeaderValue::from_str(&cn).ok()) {
+        req.headers_mut().insert(CLIENT_CN_HEADER, v);
+    }
+    req
 }
 
 /// JSON request body of `POST /v1/cypher`.
@@ -179,7 +203,10 @@ async fn cypher(
     };
     let write = bamboo_engine::classify(&body.query).unwrap_or(false);
     let result: Result<crate::service::GatewayResponse> = async {
-        let caller = st.auth.resolve_from(auth, ip(&peer)).await?;
+        let caller = st
+            .auth
+            .resolve_request(auth, ip(&peer), client_cn(&headers))
+            .await?;
         let mut partitions = body.partitions.clone();
         if let Some(p) = &body.partition {
             partitions.push(p.clone());
@@ -252,7 +279,10 @@ async fn recall(
         }
     };
     let result = async {
-        let caller = st.auth.resolve_from(auth, ip(&peer)).await?;
+        let caller = st
+            .auth
+            .resolve_request(auth, ip(&peer), client_cn(&headers))
+            .await?;
         let mut partitions = body.partitions;
         if let Some(p) = body.partition {
             partitions.push(p);
@@ -314,7 +344,10 @@ async fn remember(
             .map(str::to_string)
     });
     let result = async {
-        let caller = st.auth.resolve_from(auth, ip(&peer)).await?;
+        let caller = st
+            .auth
+            .resolve_request(auth, ip(&peer), client_cn(&headers))
+            .await?;
         crate::remember::remember(
             st.svc.as_ref(),
             &caller,
@@ -371,7 +404,11 @@ where
     let auth = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    let result = match st.auth.resolve_from(auth, ip(peer)).await {
+    let result = match st
+        .auth
+        .resolve_request(auth, ip(peer), client_cn(headers))
+        .await
+    {
         Ok(caller) => f(caller).await,
         Err(e) => Err(e),
     };
@@ -462,7 +499,11 @@ async fn mcp(
     let auth = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    let caller = match st.auth.resolve_from(auth, ip(&peer)).await {
+    let caller = match st
+        .auth
+        .resolve_request(auth, ip(&peer), client_cn(&headers))
+        .await
+    {
         Ok(c) => c,
         Err(e @ BambooError::Unauthenticated(_)) => {
             let mut r = error_response(&e);
@@ -572,9 +613,12 @@ pub fn app(state: AppState) -> axum::Router {
             get(crate::oauth::authorize_get).post(crate::oauth::authorize_post),
         )
         .route("/oauth/token", post(crate::oauth::token))
+        .route("/oauth/oidc/start", get(crate::oidc::start))
+        .route("/oauth/oidc/callback", get(crate::oidc::callback))
         .route("/v1/health", get(health))
         .route("/v1/metrics", get(metrics))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(axum::middleware::map_request(client_cert_header))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             check_origin,

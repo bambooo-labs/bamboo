@@ -26,6 +26,10 @@ pub const CLIENT_PREFIX: &str = "bmc_";
 pub const CODE_PREFIX: &str = "bmo_";
 /// How long an authorization code may be redeemed.
 pub const CODE_TTL_MICROS: Micros = 5 * 60 * 1_000_000;
+/// Company-login states look like `bml_` + 64 hex.
+pub const LOGIN_PREFIX: &str = "bml_";
+/// How long a person has to finish signing in at the company's provider.
+pub const LOGIN_TTL_MICROS: Micros = 10 * 60 * 1_000_000;
 
 /// A registered OAuth client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +52,20 @@ pub const UNUSED_CLIENT_TTL_MICROS: Micros = 24 * 3600 * 1_000_000;
 pub struct GcReport {
     pub codes: usize,
     pub clients: usize,
+    pub logins: usize,
+}
+
+/// A sign-in through the company's identity provider (OIDC) that has been
+/// started but not finished: the OAuth request it will answer, and the
+/// nonce and PKCE verifier sent to the provider.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingLogin {
+    pub request: std::collections::BTreeMap<String, String>,
+    pub nonce: String,
+    pub verifier: String,
+    pub expires_at: Micros,
+    #[serde(default)]
+    pub used: bool,
 }
 
 /// What an authorization code grants once redeemed.
@@ -90,6 +108,62 @@ impl OAuthStore {
 
     fn code_path(hash: &str) -> Path {
         Path::from(format!("{OAUTH_DIR}/codes/{hash}.json"))
+    }
+
+    fn login_path(hash: &str) -> Path {
+        Path::from(format!("{OAUTH_DIR}/logins/{hash}.json"))
+    }
+
+    /// Store a pending company login and return its one-time `state`.
+    pub async fn start_login(&self, mut login: PendingLogin) -> Result<String> {
+        let secret = random_hex(32)?;
+        login.used = false;
+        self.store
+            .put_opts(
+                &Self::login_path(&hash_secret(&secret)),
+                PutPayload::from(serde_json::to_vec(&login)?),
+                PutOptions::from(PutMode::Create),
+            )
+            .await
+            .map_err(map_os_err)?;
+        Ok(format!("{LOGIN_PREFIX}{secret}"))
+    }
+
+    /// Take the pending login for `state`, once: `None` when it does not
+    /// exist, has expired or was already taken.
+    pub async fn finish_login(&self, state: &str) -> Result<Option<PendingLogin>> {
+        let Some(secret) = state.strip_prefix(LOGIN_PREFIX).filter(|s| is_hex(s, 64)) else {
+            return Ok(None);
+        };
+        let path = Self::login_path(&hash_secret(secret));
+        let (mut login, etag): (PendingLogin, _) = match self.store.get(&path).await {
+            Ok(r) => {
+                let etag = r.meta.e_tag.clone();
+                (
+                    serde_json::from_slice(&r.bytes().await.map_err(map_os_err)?)?,
+                    etag,
+                )
+            }
+            Err(slatedb::object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(map_os_err(e)),
+        };
+        if login.used || login.expires_at < now_micros() {
+            return Ok(None);
+        }
+        login.used = true;
+        let opts = PutOptions::from(PutMode::Update(UpdateVersion {
+            e_tag: etag,
+            version: None,
+        }));
+        match self
+            .store
+            .put_opts(&path, PutPayload::from(serde_json::to_vec(&login)?), opts)
+            .await
+        {
+            Ok(_) => Ok(Some(login)),
+            Err(slatedb::object_store::Error::Precondition { .. }) => Ok(None),
+            Err(e) => Err(map_os_err(e)),
+        }
     }
 
     /// Register a client (inputs are validated by the caller).
@@ -175,6 +249,28 @@ impl OAuthStore {
             if stale {
                 self.delete(&m.location).await?;
                 report.codes += 1;
+            }
+        }
+        let logins: Vec<_> = self
+            .store
+            .list(Some(&Path::from(format!("{OAUTH_DIR}/logins"))))
+            .try_collect()
+            .await
+            .map_err(map_os_err)?;
+        for m in logins {
+            let stale = match self.store.get(&m.location).await {
+                Ok(r) => {
+                    let bytes = r.bytes().await.map_err(map_os_err)?;
+                    serde_json::from_slice::<PendingLogin>(&bytes)
+                        .map(|l| l.used || l.expires_at < now)
+                        .unwrap_or(true)
+                }
+                Err(slatedb::object_store::Error::NotFound { .. }) => false,
+                Err(e) => return Err(map_os_err(e)),
+            };
+            if stale {
+                self.delete(&m.location).await?;
+                report.logins += 1;
             }
         }
         let clients: Vec<_> = self
@@ -269,6 +365,13 @@ impl OAuthStore {
     }
 }
 
+impl PendingLogin {
+    /// A login that expires [`LOGIN_TTL_MICROS`] from now.
+    pub fn expires_from_now() -> Micros {
+        now_micros() + LOGIN_TTL_MICROS
+    }
+}
+
 impl AuthCode {
     /// A grant that expires [`CODE_TTL_MICROS`] from now.
     pub fn expires_from_now() -> Micros {
@@ -341,7 +444,8 @@ mod tests {
             r,
             GcReport {
                 codes: 1,
-                clients: 0
+                clients: 0,
+                logins: 0
             }
         );
         assert!(s.client(&unused.client_id).await.unwrap().is_some());
@@ -352,7 +456,8 @@ mod tests {
             r,
             GcReport {
                 codes: 1,
-                clients: 1
+                clients: 1,
+                logins: 0
             }
         );
         assert!(s.client(&unused.client_id).await.unwrap().is_none());
@@ -361,6 +466,43 @@ mod tests {
             "used clients stay"
         );
         assert_eq!(s.redeem(&live).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_company_login_finishes_once_and_expires() {
+        let s = OAuthStore::new(Arc::new(InMemory::new()));
+        let login = PendingLogin {
+            request: [("client_id".to_string(), "bmc_x".to_string())].into(),
+            nonce: "n".into(),
+            verifier: "v".into(),
+            expires_at: PendingLogin::expires_from_now(),
+            used: false,
+        };
+        let state = s.start_login(login.clone()).await.unwrap();
+        assert!(state.starts_with(LOGIN_PREFIX));
+        let got = s.finish_login(&state).await.unwrap().unwrap();
+        assert_eq!(got.request, login.request);
+        assert_eq!(s.finish_login(&state).await.unwrap(), None, "one time");
+        for bad in [
+            "",
+            "bml_zz",
+            "bmo_00",
+            &format!("{LOGIN_PREFIX}{}", "0".repeat(64)),
+        ] {
+            assert_eq!(s.finish_login(bad).await.unwrap(), None, "{bad}");
+        }
+        let old = s
+            .start_login(PendingLogin {
+                expires_at: now_micros() - 1,
+                ..login.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(s.finish_login(&old).await.unwrap(), None, "expired");
+        let live = s.start_login(login).await.unwrap();
+        let r = s.gc(now_micros()).await.unwrap();
+        assert_eq!(r.logins, 2, "the finished and the expired one");
+        assert!(s.finish_login(&live).await.unwrap().is_some());
     }
 
     #[tokio::test]

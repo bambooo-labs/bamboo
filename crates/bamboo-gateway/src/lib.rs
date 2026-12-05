@@ -28,6 +28,7 @@ pub mod limit;
 pub mod mcp;
 pub mod metrics;
 pub mod oauth;
+pub mod oidc;
 pub mod remember;
 pub mod router;
 pub mod service;

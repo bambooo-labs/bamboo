@@ -54,8 +54,12 @@ impl std::fmt::Display for Guard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Visible(principal={}, teams={:?}, company={}, temporal={:?})",
-            self.scope.principal, self.scope.teams, self.scope.company, self.temporal
+            "Visible(principal={}, teams={:?}, inherited={:?}, company={}, temporal={:?})",
+            self.scope.principal,
+            self.scope.teams,
+            self.scope.inherited,
+            self.scope.company,
+            self.temporal
         )
     }
 }
@@ -86,6 +90,11 @@ pub enum Procedure {
     Dismiss,
     Consolidate,
     Audit,
+    OrgSetTeam,
+    OrgAddMember,
+    OrgRemoveMember,
+    OrgTeams,
+    OrgMembers,
 }
 
 impl Procedure {
@@ -101,6 +110,11 @@ impl Procedure {
             "memory.dismiss" => Some(Procedure::Dismiss),
             "memory.consolidate" => Some(Procedure::Consolidate),
             "memory.audit" => Some(Procedure::Audit),
+            "org.setteam" => Some(Procedure::OrgSetTeam),
+            "org.addmember" => Some(Procedure::OrgAddMember),
+            "org.removemember" => Some(Procedure::OrgRemoveMember),
+            "org.teams" => Some(Procedure::OrgTeams),
+            "org.members" => Some(Procedure::OrgMembers),
             _ => None,
         }
     }
@@ -117,6 +131,11 @@ impl Procedure {
             Procedure::Dismiss => "memory.dismiss",
             Procedure::Consolidate => "memory.consolidate",
             Procedure::Audit => "memory.audit",
+            Procedure::OrgSetTeam => "org.setTeam",
+            Procedure::OrgAddMember => "org.addMember",
+            Procedure::OrgRemoveMember => "org.removeMember",
+            Procedure::OrgTeams => "org.teams",
+            Procedure::OrgMembers => "org.members",
         }
     }
 
@@ -128,6 +147,9 @@ impl Procedure {
                 | Procedure::Approve
                 | Procedure::Dismiss
                 | Procedure::Consolidate
+                | Procedure::OrgSetTeam
+                | Procedure::OrgAddMember
+                | Procedure::OrgRemoveMember
         )
     }
 
@@ -143,6 +165,11 @@ impl Procedure {
             Procedure::Dismiss => "memory.dismiss(suggestion_id :: STRING)",
             Procedure::Consolidate => "memory.consolidate(options = {} :: MAP)",
             Procedure::Audit => "memory.audit(options = {} :: MAP)",
+            Procedure::OrgSetTeam => "org.setTeam(team :: STRING, parent = null :: STRING?)",
+            Procedure::OrgAddMember => "org.addMember(principal :: STRING, team :: STRING)",
+            Procedure::OrgRemoveMember => "org.removeMember(principal :: STRING, team :: STRING)",
+            Procedure::OrgTeams => "org.teams()",
+            Procedure::OrgMembers => "org.members(team = null :: STRING?)",
         }
     }
 
@@ -190,6 +217,11 @@ impl Procedure {
                 "deleted",
                 "ids_omitted",
             ],
+            Procedure::OrgSetTeam | Procedure::OrgTeams => &["team", "parent"],
+            Procedure::OrgAddMember | Procedure::OrgRemoveMember => {
+                &["principal", "team", "changed"]
+            }
+            Procedure::OrgMembers => &["principal", "team"],
         }
     }
 
@@ -204,10 +236,14 @@ impl Procedure {
             Procedure::Dismiss => (1, 1),
             Procedure::Consolidate => (0, 1),
             Procedure::Audit => (0, 1),
+            Procedure::OrgSetTeam => (1, 2),
+            Procedure::OrgAddMember | Procedure::OrgRemoveMember => (2, 2),
+            Procedure::OrgTeams => (0, 0),
+            Procedure::OrgMembers => (0, 1),
         }
     }
 
-    pub fn all() -> [Procedure; 10] {
+    pub fn all() -> [Procedure; 15] {
         [
             Procedure::Recall,
             Procedure::Keyword,
@@ -219,6 +255,11 @@ impl Procedure {
             Procedure::Dismiss,
             Procedure::Consolidate,
             Procedure::Audit,
+            Procedure::OrgSetTeam,
+            Procedure::OrgAddMember,
+            Procedure::OrgRemoveMember,
+            Procedure::OrgTeams,
+            Procedure::OrgMembers,
         ]
     }
 }

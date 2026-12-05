@@ -236,6 +236,7 @@ async fn http_api_end_to_end() {
         metrics: metrics.clone(),
         embedder: None,
         oauth: None,
+        oidc: None,
     });
     let create = json!({"query": "CREATE (f:Fact {text: $t, visibility: 'company'}) RETURN id(f) AS id", "params": {"t": "checkout-api ERR_504"}});
     let (s, j) = http(&app, "POST", "/v1/cypher", None, Some(create.clone()), &[]).await;
@@ -371,6 +372,7 @@ async fn prompt_ready_recall_over_http_and_grpc() {
         metrics: Arc::new(Metrics::default()),
         embedder: None,
         oauth: None,
+        oidc: None,
     });
     let (s, r) = http(
         &app,
@@ -567,6 +569,7 @@ async fn remember_text_and_recall_by_meaning() {
         metrics: Arc::new(Metrics::default()),
         embedder: Some(topics.clone()),
         oauth: None,
+        oidc: None,
     });
     let first = json!({
         "text": "Card charges were declined at the till",
@@ -740,6 +743,7 @@ async fn suggested_memories_over_http_and_mcp() {
         metrics: Arc::new(Metrics::default()),
         embedder: Some(topics.clone()),
         oauth: None,
+        oidc: None,
     });
     let alice = Some("alice-token");
     let bob = Some("bob-token");
@@ -940,6 +944,7 @@ async fn remember_without_embeddings_still_stores_text() {
         metrics: Arc::new(Metrics::default()),
         embedder: None,
         oauth: None,
+        oidc: None,
     });
     let (s, a) = http(
         &app,
@@ -999,6 +1004,7 @@ async fn mcp_over_http() {
         metrics: Arc::new(Metrics::default()),
         embedder: None,
         oauth: None,
+        oidc: None,
     });
     let rpc = |id: i64, method: &str, params: J| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
     let tok = Some("agent-token");
@@ -1264,6 +1270,7 @@ async fn issued_tokens_authenticate_and_revoke() {
         metrics: Arc::new(Metrics::default()),
         embedder: None,
         oauth: None,
+        oidc: None,
     });
     let tokens = TokenStore::new(store.clone());
     let issued = tokens

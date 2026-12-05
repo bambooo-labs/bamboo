@@ -58,6 +58,8 @@ pub struct Router {
     readers: Vec<String>,
     engine_token: String,
     clients: Mutex<HashMap<String, pb::bamboo_client::BambooClient<Channel>>>,
+    /// Service TLS for `https://` engine endpoints.
+    tls: Option<crate::tls::Connector>,
 }
 
 impl std::fmt::Debug for Router {
@@ -87,7 +89,15 @@ impl Router {
             readers,
             engine_token,
             clients: Mutex::new(HashMap::new()),
+            tls: None,
         }
+    }
+
+    /// Reach `https://` engine endpoints over TLS with this client config
+    /// (service certificate and the CA that signs engine certificates).
+    pub fn with_tls(mut self, cfg: Arc<tokio_rustls::rustls::ClientConfig>) -> Self {
+        self.tls = Some(crate::tls::Connector::new(cfg));
+        self
     }
 
     async fn client(&self, endpoint: &str) -> Result<pb::bamboo_client::BambooClient<Channel>> {
@@ -95,10 +105,19 @@ impl Router {
         if let Some(cl) = c.get(endpoint) {
             return Ok(cl.clone());
         }
-        let ch = Endpoint::from_shared(endpoint.to_string())
+        let ep = Endpoint::from_shared(endpoint.to_string())
             .map_err(|e| BambooError::Config(format!("bad endpoint `{endpoint}`: {e}")))?
-            .connect_timeout(std::time::Duration::from_secs(2))
-            .connect_lazy();
+            .connect_timeout(std::time::Duration::from_secs(2));
+        let ch = if endpoint.starts_with("https://") {
+            let tls = self.tls.clone().ok_or_else(|| {
+                BambooError::Config(format!(
+                    "`{endpoint}` uses TLS: set gateway.tls_cert, tls_key and tls_client_ca"
+                ))
+            })?;
+            ep.connect_with_connector_lazy(tls)
+        } else {
+            ep.connect_lazy()
+        };
         let cl = pb::bamboo_client::BambooClient::new(ch);
         c.insert(endpoint.to_string(), cl.clone());
         Ok(cl)

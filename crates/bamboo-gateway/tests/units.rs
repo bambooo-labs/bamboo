@@ -526,6 +526,7 @@ fn harness(cfg: GatewayConfig) -> Harness {
         metrics: metrics.clone(),
         embedder: None,
         oauth: None,
+        oidc: None,
     });
     Harness {
         mock,

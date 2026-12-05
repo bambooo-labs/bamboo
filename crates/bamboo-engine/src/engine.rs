@@ -202,6 +202,20 @@ impl Engine {
         Ok((name, h))
     }
 
+    /// `scope` with the memberships and inherited teams recorded in the
+    /// partition (see [`crate::org`]).
+    async fn membership_scope(&self, scope: &ScopeSet, h: &PartitionHandle) -> Result<ScopeSet> {
+        if scope.admin {
+            return Ok(scope.clone());
+        }
+        let kv: Arc<dyn KvRead> = match (&h.writer, &h.reader) {
+            (Some(w), _) => w.snapshot()?,
+            (None, Some(r)) => r.kv(),
+            (None, None) => return Ok(scope.clone()),
+        };
+        crate::org::effective_scope(kv.as_ref(), scope).await
+    }
+
     async fn schema(&self, h: &PartitionHandle) -> Result<Schema> {
         if let Some(w) = &h.writer {
             return Ok(w.schema().await);
@@ -215,6 +229,7 @@ impl Engine {
     /// Plan `req` for `scope` (exposed for EXPLAIN and tests).
     pub async fn plan(&self, scope: &ScopeSet, req: &QueryRequest) -> Result<LogicalPlan> {
         let (_, h) = self.resolve(req.partition.as_deref())?;
+        let scope = &self.membership_scope(scope, h).await?;
         let schema = self.schema(h).await?;
         let stmt = bamboo_cypher::parse(&req.query)?;
         plan(&stmt, &self.plan_context(scope, req, &schema))
@@ -394,6 +409,9 @@ impl Engine {
     /// Execute one Cypher statement for `scope`.
     pub async fn execute(&self, scope: &ScopeSet, req: QueryRequest) -> Result<QueryResponse> {
         let (partition, h) = self.resolve(req.partition.as_deref())?;
+        // Teams come from the token and from the partition's `MB/` records,
+        // read now, so a move between teams applies to the next statement.
+        let scope = &self.membership_scope(scope, h).await?;
         let schema = self.schema(h).await?;
         let stmt = bamboo_cypher::parse(&req.query)?;
         let plan = plan(&stmt, &self.plan_context(scope, &req, &schema))?;
