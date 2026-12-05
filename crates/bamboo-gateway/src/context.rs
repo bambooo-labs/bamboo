@@ -154,7 +154,7 @@ pub async fn recall(
         facts.push(fact_of_row(&resp.columns, row)?);
     }
     // Partitions were packed separately: merge by score and pack once more.
-    facts.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+    order(&mut facts);
     let mut used = 0usize;
     facts.retain(|f| {
         if used + f.tokens > budget {
@@ -352,6 +352,19 @@ fn attr(s: &str) -> String {
     out
 }
 
+/// Best first. Ties break as in the engine: higher confidence, then the newer
+/// fact (an unparsable `valid_from` counts as oldest), then the id.
+fn order(facts: &mut [RecallFact]) {
+    let time = |f: &RecallFact| parse_rfc3339(&f.valid_from).ok();
+    facts.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(b.confidence.total_cmp(&a.confidence))
+            .then(time(b).cmp(&time(a)))
+            .then(a.id.cmp(&b.id))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +386,30 @@ mod tests {
     }
 
     const T: i64 = 1_795_000_000_000_000;
+
+    #[test]
+    fn ties_keep_the_engine_order() {
+        // Same score: higher confidence first, then the newer fact.
+        let mk = |id: &str, from: &str, confidence: f64| RecallFact {
+            id: id.into(),
+            score: 0.5,
+            valid_from: from.into(),
+            confidence,
+            ..fact(1, "same text")
+        };
+        let mut facts = vec![
+            mk("a", "2023-01-01T00:00:00Z", 1.0),
+            mk("c", "2023-02-01T00:00:00Z", 0.5),
+            mk("b", "2023-03-01T00:00:00Z", 1.0),
+            RecallFact {
+                score: 0.9,
+                ..mk("d", "2022-01-01T00:00:00Z", 0.1)
+            },
+        ];
+        order(&mut facts);
+        let ids: Vec<&str> = facts.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["d", "b", "a", "c"]);
+    }
 
     #[test]
     fn renders_numbered_cited_facts() {

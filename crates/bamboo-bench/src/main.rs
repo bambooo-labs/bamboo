@@ -76,7 +76,10 @@ struct Args {
     as_of_query_time: bool,
     /// Like `--as-of-query-time`, but never before the question's last
     /// session: LongMemEval dates some sessions later on the question's day
-    /// than the question, and an exact `as_of` would hide them.
+    /// than the question, and an exact `as_of` would hide them. `as_of` is
+    /// also the reference time for recency and for time phrases, so when a
+    /// session is later than the question, "yesterday" or "two weeks ago" is
+    /// resolved from that session's time rather than the question's.
     #[arg(long, conflicts_with = "as_of_query_time")]
     as_of_after_history: bool,
     /// `memory.recall` weight of the recency term (engine default 0).

@@ -16,7 +16,10 @@ replays recall's ranking step offline for every combination:
 Tied scores share a rank, as in `weighted_rrf_scored`, and `w_keyword` stays
 1 (only the ratio matters). Age is measured from the later of the question's
 time and its newest session, as `bamboo-bench --as-of-after-history` does.
-Graph expansion is left out: the LongMemEval corpus has no edges.
+Ties break newest session first, as in the engine. Graph expansion is left
+out (the LongMemEval corpus has no edges), and so are time phrases (`w_time`,
+`w_latest`), so the replay can differ from engine runs on questions that
+contain one; confirm a chosen setting with real runs.
 
 The best setting is chosen on the tuning questions only (every fifth in
 dataset order, as `bakeoff.py` splits them) by recall_all@5, then
@@ -89,7 +92,9 @@ def rank(kw, vec, k, w_vector, w_recency, half_life, ref, ts):
             age = max(ref - ts[d], 0) / 86_400_000_000
             f += w_recency * math.exp(-lam * age)
         out.append((f, d))
-    out.sort(key=lambda t: (-t[0], t[1]))
+    # Ties break as in the engine: the newer session first (confidence is
+    # the same for every LongMemEval session), then the id.
+    out.sort(key=lambda t: (-t[0], -ts.get(t[1], 0), t[1]))
     return [d for _, d in out]
 
 

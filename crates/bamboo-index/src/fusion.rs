@@ -2,14 +2,14 @@
 //! Weighted Reciprocal Rank Fusion and the final ranker.
 //!
 //! ```text
-//! rrf(u)   = Σ_r w_r / (k + rank_r(u))       (ranks are 1-based; k = 60, w_keyword = 1, w_vector = 2)
+//! rrf(u)   = Σ_r w_r / (k + rank_r(u))       (ranks are 1-based; k = 60, w_keyword = 1, w_vector = 3)
 //! final(f) = 0.65·rrf̂(f) + w_recency·exp(−λ·Δt_days) + w_confidence·confidence(f),  λ = ln2 / half-life
 //! ```
 //!
 //! Relevance comes from the fusion alone: `w_recency` and `w_confidence`
 //! default to 0, and the caller breaks ties by confidence, then by the newer
 //! fact. Both stay available as explicit options. The weights were chosen on
-//! LongMemEval's tuning questions (`bench/longmemeval/fusion_grid.py`); see
+//! LongMemEval's tuning questions with engine runs (`bench/longmemeval/fusion_grid.py` replays the fusion offline); see
 //! `docs/REFERENCE.md` (Recall ranking) for the numbers and how to re-tune.
 
 use std::collections::HashMap;
