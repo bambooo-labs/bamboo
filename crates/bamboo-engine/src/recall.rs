@@ -9,8 +9,8 @@
 //!    candidates — scope and temporal filters are applied before ranking so
 //!    hidden objects never influence results.
 //! 2. **Weighted RRF** fusion on the shared UUIDv7: an item at rank `r` of a
-//!    list gains `w / (k + r)`, with the vector list weighted twice the
-//!    keyword list and `k = 60` by default. Tied scores share a rank.
+//!    list gains `w / (k + r)`, with the vector list weighted three times
+//!    the keyword list and `k = 60` by default. Tied scores share a rank.
 //! 3. **Expansion**: 1..=2 hops over `AO/`/`AI/` from the top `n_seed`
 //!    seeds, following every edge type and skipping edges whose 17-byte hop
 //!    header fails the temporal filter. Each hop keeps `hop_decay` of the
@@ -102,10 +102,11 @@ pub struct RecallOptions {
     pub entity_seeds: usize,
 }
 
-/// Default `w_time`.
-pub const DEFAULT_W_TIME: f64 = 0.3;
-/// Default `w_latest`.
-pub const DEFAULT_W_LATEST: f64 = 0.05;
+/// Default `w_time` (re-tuned with weighted fusion).
+pub const DEFAULT_W_TIME: f64 = 0.2;
+/// Default `w_latest`: off. Ranking the newest fact first scored no better
+/// on the tuning questions; pass `w_latest` to turn it on.
+pub const DEFAULT_W_LATEST: f64 = 0.0;
 /// Default `entity_fanout`.
 pub const DEFAULT_ENTITY_FANOUT: usize = 8;
 /// Default `entity_decay`.

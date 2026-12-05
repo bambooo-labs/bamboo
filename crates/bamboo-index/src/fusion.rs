@@ -25,8 +25,9 @@ pub const RRF_K: f64 = 60.0;
 pub const DEFAULT_RRF_K: f64 = RRF_K;
 /// Default weight of the keyword (BM25) list.
 pub const DEFAULT_W_KEYWORD: f64 = 1.0;
-/// Default weight of the vector list.
-pub const DEFAULT_W_VECTOR: f64 = 2.0;
+/// Default weight of the vector list (chosen on the LongMemEval tuning
+/// questions with EmbeddingGemma; see `bench/longmemeval`).
+pub const DEFAULT_W_VECTOR: f64 = 3.0;
 
 /// Fuse ranked lists with equal weights; returns `(item, score)` sorted by
 /// descending score, ties broken by ascending item.

@@ -1,0 +1,2271 @@
+{
+  "description": "memory.recall on LongMemEval_S (cleaned), one document per session, EmbeddingGemma (google/embeddinggemma-300m, 768 dimensions, embed_local.py) for the vector list. bamboo-bench --mode recall --k 1000 --as-of-after-history: as_of is the later of the question's date and its newest session, so the time-travel filter hides nothing (in LongMemEval_S some evidence sessions are dated after their question). Scored with LongMemEval's eval_utils.py through lme_common.score. Fractions, as LongMemEval reports them.",
+  "split": "tune = questions at positions 0, 5, 10, ... of the prepared file (bakeoff.split_of; 83 scored); heldout = the rest (336 scored). Weights were chosen on tune only; heldout numbers are reported for every grid point but chose nothing.",
+  "selection": "highest tune recall_all@5, then recall_all@10, then ndcg_any@10",
+  "chosen": {
+    "w_keyword": 1.0,
+    "w_vector": 3.0,
+    "w_time": 0.2,
+    "w_latest": 0.0,
+    "rrf_k": 60,
+    "grid_point": "v3_t0.2_l0"
+  },
+  "done_when": "hybrid >= the better single method on held-out questions",
+  "outcome": "not met at recall_all@5: the chosen hybrid has 0.9226 against vector-only 0.9613, and no grid point reaches vector-only (best 0.9524). Met at recall_all@10 for every grid point with w_time <= 0.1 (0.9970 against 0.9940), but the chosen point (w_time 0.2) has 0.9792. On the tuning questions the hybrid leads (0.9518 against 0.9277). The hybrid improves on the previous recall defaults at every cut-off.",
+  "systems": {
+    "keyword_only": {
+      "what": "memory.keyword (BM25 only)",
+      "heldout": {
+        "all": {
+          "ndcg_any@1": 0.8452,
+          "ndcg_any@10": 0.8933,
+          "ndcg_any@3": 0.8593,
+          "ndcg_any@5": 0.8759,
+          "recall_all@1": 0.2232,
+          "recall_all@10": 0.9226,
+          "recall_all@3": 0.7798,
+          "recall_all@5": 0.8512,
+          "recall_any@1": 0.8452,
+          "recall_any@10": 0.9792,
+          "recall_any@3": 0.9286,
+          "recall_any@5": 0.9464,
+          "scored_questions": 336
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 0.9655,
+          "ndcg_any@10": 0.9747,
+          "ndcg_any@3": 0.9592,
+          "ndcg_any@5": 0.9721,
+          "recall_all@1": 0.0172,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.931,
+          "recall_all@5": 0.9828,
+          "recall_any@1": 0.9655,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 58
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.8854,
+          "ndcg_any@10": 0.8685,
+          "ndcg_any@3": 0.8256,
+          "ndcg_any@5": 0.844,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.8542,
+          "recall_all@3": 0.6042,
+          "recall_all@5": 0.7396,
+          "recall_any@1": 0.8854,
+          "recall_any@10": 0.9896,
+          "recall_any@3": 0.9688,
+          "recall_any@5": 0.9688,
+          "scored_questions": 96
+        },
+        "single-session-assistant": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 1.0,
+          "ndcg_any@3": 1.0,
+          "ndcg_any@5": 1.0,
+          "recall_all@1": 1.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 5
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.4167,
+          "ndcg_any@10": 0.6682,
+          "ndcg_any@3": 0.5526,
+          "ndcg_any@5": 0.6122,
+          "recall_all@1": 0.4167,
+          "recall_all@10": 0.875,
+          "recall_all@3": 0.5833,
+          "recall_all@5": 0.7083,
+          "recall_any@1": 0.4167,
+          "recall_any@10": 0.875,
+          "recall_any@3": 0.5833,
+          "recall_any@5": 0.7083,
+          "scored_questions": 24
+        },
+        "single-session-user": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 1.0,
+          "ndcg_any@3": 1.0,
+          "ndcg_any@5": 1.0,
+          "recall_all@1": 1.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 51
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.7549,
+          "ndcg_any@10": 0.8648,
+          "ndcg_any@3": 0.8291,
+          "ndcg_any@5": 0.8452,
+          "recall_all@1": 0.0784,
+          "recall_all@10": 0.9118,
+          "recall_all@3": 0.7843,
+          "recall_all@5": 0.8333,
+          "recall_any@1": 0.7549,
+          "recall_any@10": 0.9706,
+          "recall_any@3": 0.8922,
+          "recall_any@5": 0.9216,
+          "scored_questions": 102
+        }
+      },
+      "tuning": {
+        "all": {
+          "ndcg_any@1": 0.8675,
+          "ndcg_any@10": 0.904,
+          "ndcg_any@3": 0.8819,
+          "ndcg_any@5": 0.8985,
+          "recall_all@1": 0.2289,
+          "recall_all@10": 0.9277,
+          "recall_all@3": 0.8193,
+          "recall_all@5": 0.9036,
+          "recall_any@1": 0.8675,
+          "recall_any@10": 0.9639,
+          "recall_any@3": 0.9398,
+          "recall_any@5": 0.9639,
+          "scored_questions": 83
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 0.9286,
+          "ndcg_any@10": 0.9511,
+          "ndcg_any@3": 0.9511,
+          "ndcg_any@5": 0.9511,
+          "recall_all@1": 0.0714,
+          "recall_all@10": 0.9286,
+          "recall_all@3": 0.9286,
+          "recall_all@5": 0.9286,
+          "recall_any@1": 0.9286,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 14
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.92,
+          "ndcg_any@10": 0.9006,
+          "ndcg_any@3": 0.8417,
+          "ndcg_any@5": 0.8876,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.96,
+          "recall_all@3": 0.64,
+          "recall_all@5": 0.88,
+          "recall_any@1": 0.92,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.96,
+          "recall_any@5": 1.0,
+          "scored_questions": 25
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.3333,
+          "ndcg_any@10": 0.7718,
+          "ndcg_any@3": 0.7718,
+          "ndcg_any@5": 0.7718,
+          "recall_all@1": 0.3333,
+          "recall_all@10": 0.8333,
+          "recall_all@3": 0.8333,
+          "recall_all@5": 0.8333,
+          "recall_any@1": 0.3333,
+          "recall_any@10": 0.8333,
+          "recall_any@3": 0.8333,
+          "recall_any@5": 0.8333,
+          "scored_questions": 6
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9231,
+          "ndcg_any@10": 0.9716,
+          "ndcg_any@3": 0.9716,
+          "ndcg_any@5": 0.9716,
+          "recall_all@1": 0.9231,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.9231,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 13
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.88,
+          "ndcg_any@10": 0.8776,
+          "ndcg_any@3": 0.863,
+          "ndcg_any@5": 0.8723,
+          "recall_all@1": 0.16,
+          "recall_all@10": 0.88,
+          "recall_all@3": 0.84,
+          "recall_all@5": 0.88,
+          "recall_any@1": 0.88,
+          "recall_any@10": 0.92,
+          "recall_any@3": 0.88,
+          "recall_any@5": 0.92,
+          "scored_questions": 25
+        }
+      }
+    },
+    "vector_only": {
+      "what": "memory.vector (EmbeddingGemma only)",
+      "heldout": {
+        "all": {
+          "ndcg_any@1": 0.881,
+          "ndcg_any@10": 0.9604,
+          "ndcg_any@3": 0.9445,
+          "ndcg_any@5": 0.9554,
+          "recall_all@1": 0.253,
+          "recall_all@10": 0.994,
+          "recall_all@3": 0.872,
+          "recall_all@5": 0.9613,
+          "recall_any@1": 0.881,
+          "recall_any@10": 0.997,
+          "recall_any@3": 0.9851,
+          "recall_any@5": 0.9911,
+          "scored_questions": 336
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 0.9483,
+          "ndcg_any@10": 0.9798,
+          "ndcg_any@3": 0.9755,
+          "ndcg_any@5": 0.9798,
+          "recall_all@1": 0.0172,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.9828,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.9483,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 58
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.9271,
+          "ndcg_any@10": 0.957,
+          "ndcg_any@3": 0.9308,
+          "ndcg_any@5": 0.9501,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.9896,
+          "recall_all@3": 0.7188,
+          "recall_all@5": 0.9583,
+          "recall_any@1": 0.9271,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9896,
+          "recall_any@5": 0.9896,
+          "scored_questions": 96
+        },
+        "single-session-assistant": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 1.0,
+          "ndcg_any@3": 1.0,
+          "ndcg_any@5": 1.0,
+          "recall_all@1": 1.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 5
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.7917,
+          "ndcg_any@10": 0.943,
+          "ndcg_any@3": 0.943,
+          "ndcg_any@5": 0.943,
+          "recall_all@1": 0.7917,
+          "recall_all@10": 0.9583,
+          "recall_all@3": 0.9583,
+          "recall_all@5": 0.9583,
+          "recall_any@1": 0.7917,
+          "recall_any@10": 0.9583,
+          "recall_any@3": 0.9583,
+          "recall_any@5": 0.9583,
+          "scored_questions": 24
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9216,
+          "ndcg_any@10": 1.0,
+          "ndcg_any@3": 1.0,
+          "ndcg_any@5": 1.0,
+          "recall_all@1": 0.9216,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.9216,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 51
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.7941,
+          "ndcg_any@10": 0.935,
+          "ndcg_any@3": 0.9097,
+          "ndcg_any@5": 0.9248,
+          "recall_all@1": 0.1275,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.8627,
+          "recall_all@5": 0.9216,
+          "recall_any@1": 0.7941,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9706,
+          "recall_any@5": 0.9902,
+          "scored_questions": 102
+        }
+      },
+      "tuning": {
+        "all": {
+          "ndcg_any@1": 0.8795,
+          "ndcg_any@10": 0.9322,
+          "ndcg_any@3": 0.8895,
+          "ndcg_any@5": 0.9173,
+          "recall_all@1": 0.253,
+          "recall_all@10": 0.988,
+          "recall_all@3": 0.8072,
+          "recall_all@5": 0.9277,
+          "recall_any@1": 0.8795,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9518,
+          "recall_any@5": 0.9759,
+          "scored_questions": 83
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 0.9649,
+          "ndcg_any@3": 0.9511,
+          "ndcg_any@5": 0.9511,
+          "recall_all@1": 0.0714,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.9286,
+          "recall_all@5": 0.9286,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 14
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.84,
+          "ndcg_any@10": 0.9101,
+          "ndcg_any@3": 0.8543,
+          "ndcg_any@5": 0.9047,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.96,
+          "recall_all@3": 0.68,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.84,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 25
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.8333,
+          "ndcg_any@10": 0.9167,
+          "ndcg_any@3": 0.8333,
+          "ndcg_any@5": 0.9167,
+          "recall_all@1": 0.8333,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.8333,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.8333,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.8333,
+          "recall_any@5": 1.0,
+          "scored_questions": 6
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.8462,
+          "ndcg_any@10": 0.9528,
+          "ndcg_any@3": 0.9231,
+          "ndcg_any@5": 0.9231,
+          "recall_all@1": 0.8462,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.9231,
+          "recall_all@5": 0.9231,
+          "recall_any@1": 0.8462,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9231,
+          "recall_any@5": 0.9231,
+          "scored_questions": 13
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.88,
+          "ndcg_any@10": 0.929,
+          "ndcg_any@3": 0.8861,
+          "ndcg_any@5": 0.908,
+          "recall_all@1": 0.16,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.8,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.88,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.92,
+          "recall_any@5": 0.96,
+          "scored_questions": 25
+        }
+      }
+    },
+    "recall_before": {
+      "what": "memory.recall with the previous weights (on this build, so tied scores share a rank): equal-weight RRF (k 60), final score 0.65 rrf + 0.20 recency + 0.15 confidence, w_time 0.3, w_latest 0.05",
+      "heldout": {
+        "all": {
+          "ndcg_any@1": 0.8423,
+          "ndcg_any@10": 0.8944,
+          "ndcg_any@3": 0.8561,
+          "ndcg_any@5": 0.8769,
+          "recall_all@1": 0.2381,
+          "recall_all@10": 0.9256,
+          "recall_all@3": 0.7232,
+          "recall_all@5": 0.8333,
+          "recall_any@1": 0.8423,
+          "recall_any@10": 0.997,
+          "recall_any@3": 0.9702,
+          "recall_any@5": 0.9821,
+          "scored_questions": 336
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 0.8621,
+          "ndcg_any@10": 0.7697,
+          "ndcg_any@3": 0.7064,
+          "ndcg_any@5": 0.7342,
+          "recall_all@1": 0.0172,
+          "recall_all@10": 0.8103,
+          "recall_all@3": 0.4828,
+          "recall_all@5": 0.6034,
+          "recall_any@1": 0.8621,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 58
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.8958,
+          "ndcg_any@10": 0.8865,
+          "ndcg_any@3": 0.8484,
+          "ndcg_any@5": 0.8694,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.875,
+          "recall_all@3": 0.6042,
+          "recall_all@5": 0.7917,
+          "recall_any@1": 0.8958,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9792,
+          "recall_any@5": 0.9896,
+          "scored_questions": 96
+        },
+        "single-session-assistant": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 1.0,
+          "ndcg_any@3": 1.0,
+          "ndcg_any@5": 1.0,
+          "recall_all@1": 1.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 5
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.5,
+          "ndcg_any@10": 0.865,
+          "ndcg_any@3": 0.7763,
+          "ndcg_any@5": 0.818,
+          "recall_all@1": 0.5,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.7917,
+          "recall_all@5": 0.875,
+          "recall_any@1": 0.5,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.7917,
+          "recall_any@5": 0.875,
+          "scored_questions": 24
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.8627,
+          "ndcg_any@10": 0.9706,
+          "ndcg_any@3": 0.9608,
+          "ndcg_any@5": 0.9706,
+          "recall_all@1": 0.8627,
+          "recall_all@10": 0.9804,
+          "recall_all@3": 0.9608,
+          "recall_all@5": 0.9804,
+          "recall_any@1": 0.8627,
+          "recall_any@10": 0.9804,
+          "recall_any@3": 0.9608,
+          "recall_any@5": 0.9804,
+          "scored_questions": 51
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.8431,
+          "ndcg_any@10": 0.9364,
+          "ndcg_any@3": 0.9077,
+          "ndcg_any@5": 0.9261,
+          "recall_all@1": 0.1765,
+          "recall_all@10": 0.9902,
+          "recall_all@3": 0.8235,
+          "recall_all@5": 0.9118,
+          "recall_any@1": 0.8431,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9902,
+          "recall_any@5": 0.9902,
+          "scored_questions": 102
+        }
+      },
+      "tuning": {
+        "all": {
+          "ndcg_any@1": 0.7831,
+          "ndcg_any@10": 0.8993,
+          "ndcg_any@3": 0.8657,
+          "ndcg_any@5": 0.8825,
+          "recall_all@1": 0.1807,
+          "recall_all@10": 0.9398,
+          "recall_all@3": 0.7831,
+          "recall_all@5": 0.8675,
+          "recall_any@1": 0.7831,
+          "recall_any@10": 0.988,
+          "recall_any@3": 0.9639,
+          "recall_any@5": 0.9759,
+          "scored_questions": 83
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 0.7143,
+          "ndcg_any@10": 0.7865,
+          "ndcg_any@3": 0.7011,
+          "ndcg_any@5": 0.7368,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.8571,
+          "recall_all@3": 0.4286,
+          "recall_all@5": 0.5714,
+          "recall_any@1": 0.7143,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 14
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.88,
+          "ndcg_any@10": 0.9157,
+          "ndcg_any@3": 0.8957,
+          "ndcg_any@5": 0.9099,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.96,
+          "recall_all@3": 0.76,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.88,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 25
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.3333,
+          "ndcg_any@10": 0.8274,
+          "ndcg_any@3": 0.7718,
+          "ndcg_any@5": 0.7718,
+          "recall_all@1": 0.3333,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.8333,
+          "recall_all@5": 0.8333,
+          "recall_any@1": 0.3333,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.8333,
+          "recall_any@5": 0.8333,
+          "scored_questions": 6
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.6154,
+          "ndcg_any@10": 0.9331,
+          "ndcg_any@3": 0.8947,
+          "ndcg_any@5": 0.9331,
+          "recall_all@1": 0.6154,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.9231,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.6154,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9231,
+          "recall_any@5": 1.0,
+          "scored_questions": 13
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.92,
+          "ndcg_any@10": 0.9455,
+          "ndcg_any@3": 0.9352,
+          "ndcg_any@5": 0.9368,
+          "recall_all@1": 0.2,
+          "recall_all@10": 0.92,
+          "recall_all@3": 0.92,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.92,
+          "recall_any@10": 0.96,
+          "recall_any@3": 0.96,
+          "recall_any@5": 0.96,
+          "scored_questions": 25
+        }
+      }
+    },
+    "recall_after": {
+      "what": "memory.recall with the new defaults: weighted RRF (k 60, keyword 1, vector 3, tied scores share a rank), recency and confidence only break ties, w_time 0.2, w_latest 0",
+      "heldout": {
+        "all": {
+          "ndcg_any@1": 0.9077,
+          "ndcg_any@10": 0.9491,
+          "ndcg_any@3": 0.9272,
+          "ndcg_any@5": 0.94,
+          "recall_all@1": 0.2798,
+          "recall_all@10": 0.9792,
+          "recall_all@3": 0.8304,
+          "recall_all@5": 0.9226,
+          "recall_any@1": 0.9077,
+          "recall_any@10": 0.997,
+          "recall_any@3": 0.9821,
+          "recall_any@5": 0.994,
+          "scored_questions": 336
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 0.9655,
+          "ndcg_any@10": 0.9497,
+          "ndcg_any@3": 0.9387,
+          "ndcg_any@5": 0.943,
+          "recall_all@1": 0.0172,
+          "recall_all@10": 0.9483,
+          "recall_all@3": 0.8966,
+          "recall_all@5": 0.9138,
+          "recall_any@1": 0.9655,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 58
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.9167,
+          "ndcg_any@10": 0.9285,
+          "ndcg_any@3": 0.8855,
+          "ndcg_any@5": 0.9103,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.9792,
+          "recall_all@3": 0.6354,
+          "recall_all@5": 0.875,
+          "recall_any@1": 0.9167,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9896,
+          "recall_any@5": 1.0,
+          "scored_questions": 96
+        },
+        "single-session-assistant": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 1.0,
+          "ndcg_any@3": 1.0,
+          "ndcg_any@5": 1.0,
+          "recall_all@1": 1.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 5
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.75,
+          "ndcg_any@10": 0.9094,
+          "ndcg_any@3": 0.8596,
+          "ndcg_any@5": 0.8955,
+          "recall_all@1": 0.75,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.875,
+          "recall_all@5": 0.9583,
+          "recall_any@1": 0.75,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.875,
+          "recall_any@5": 0.9583,
+          "scored_questions": 24
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9608,
+          "ndcg_any@10": 0.9804,
+          "ndcg_any@3": 0.9804,
+          "ndcg_any@5": 0.9804,
+          "recall_all@1": 0.9608,
+          "recall_all@10": 0.9804,
+          "recall_all@3": 0.9804,
+          "recall_all@5": 0.9804,
+          "recall_any@1": 0.9608,
+          "recall_any@10": 0.9804,
+          "recall_any@3": 0.9804,
+          "recall_any@5": 0.9804,
+          "scored_questions": 51
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.8725,
+          "ndcg_any@10": 0.9594,
+          "ndcg_any@3": 0.9457,
+          "ndcg_any@5": 0.9534,
+          "recall_all@1": 0.2059,
+          "recall_all@10": 0.9902,
+          "recall_all@3": 0.8824,
+          "recall_all@5": 0.9314,
+          "recall_any@1": 0.8725,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.9902,
+          "recall_any@5": 1.0,
+          "scored_questions": 102
+        }
+      },
+      "tuning": {
+        "all": {
+          "ndcg_any@1": 0.9036,
+          "ndcg_any@10": 0.9484,
+          "ndcg_any@3": 0.9264,
+          "ndcg_any@5": 0.9422,
+          "recall_all@1": 0.2651,
+          "recall_all@10": 0.988,
+          "recall_all@3": 0.8675,
+          "recall_all@5": 0.9518,
+          "recall_any@1": 0.9036,
+          "recall_any@10": 0.988,
+          "recall_any@3": 0.9639,
+          "recall_any@5": 0.988,
+          "scored_questions": 83
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 0.9797,
+          "ndcg_any@3": 0.9643,
+          "ndcg_any@5": 0.9797,
+          "recall_all@1": 0.0714,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.9286,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 14
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.88,
+          "ndcg_any@10": 0.9376,
+          "ndcg_any@3": 0.9105,
+          "ndcg_any@5": 0.9246,
+          "recall_all@1": 0.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.76,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.88,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 25
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.6667,
+          "ndcg_any@10": 0.8333,
+          "ndcg_any@3": 0.6667,
+          "ndcg_any@5": 0.8333,
+          "recall_all@1": 0.6667,
+          "recall_all@10": 1.0,
+          "recall_all@3": 0.6667,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.6667,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.6667,
+          "recall_any@5": 1.0,
+          "scored_questions": 6
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9231,
+          "ndcg_any@10": 0.9716,
+          "ndcg_any@3": 0.9716,
+          "ndcg_any@5": 0.9716,
+          "recall_all@1": 0.9231,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.9231,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 13
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.92,
+          "ndcg_any@10": 0.9571,
+          "ndcg_any@3": 0.96,
+          "ndcg_any@5": 0.9495,
+          "recall_all@1": 0.2,
+          "recall_all@10": 0.96,
+          "recall_all@3": 0.92,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.92,
+          "recall_any@10": 0.96,
+          "recall_any@3": 0.96,
+          "recall_any@5": 0.96,
+          "scored_questions": 25
+        }
+      }
+    },
+    "recall_after_keyword_only": {
+      "what": "memory.recall with the new defaults, without embeddings",
+      "heldout": {
+        "all": {
+          "ndcg_any@1": 0.8452,
+          "ndcg_any@10": 0.8879,
+          "ndcg_any@3": 0.8524,
+          "ndcg_any@5": 0.873,
+          "recall_all@1": 0.2262,
+          "recall_all@10": 0.9077,
+          "recall_all@3": 0.7589,
+          "recall_all@5": 0.8393,
+          "recall_any@1": 0.8452,
+          "recall_any@10": 0.9821,
+          "recall_any@3": 0.9345,
+          "recall_any@5": 0.9613,
+          "scored_questions": 336
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 0.9655,
+          "ndcg_any@10": 0.9384,
+          "ndcg_any@3": 0.9161,
+          "ndcg_any@5": 0.9327,
+          "recall_all@1": 0.0172,
+          "recall_all@10": 0.9483,
+          "recall_all@3": 0.8448,
+          "recall_all@5": 0.9138,
+          "recall_any@1": 0.9655,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 58
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.875,
+          "ndcg_any@10": 0.853,
+          "ndcg_any@3": 0.8061,
+          "ndcg_any@5": 0.8271,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.8229,
+          "recall_all@3": 0.5625,
+          "recall_all@5": 0.6979,
+          "recall_any@1": 0.875,
+          "recall_any@10": 0.9896,
+          "recall_any@3": 0.9583,
+          "recall_any@5": 0.9688,
+          "scored_questions": 96
+        },
+        "single-session-assistant": {
+          "ndcg_any@1": 1.0,
+          "ndcg_any@10": 1.0,
+          "ndcg_any@3": 1.0,
+          "ndcg_any@5": 1.0,
+          "recall_all@1": 1.0,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 1.0,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 5
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.4167,
+          "ndcg_any@10": 0.6682,
+          "ndcg_any@3": 0.5526,
+          "ndcg_any@5": 0.6122,
+          "recall_all@1": 0.4167,
+          "recall_all@10": 0.875,
+          "recall_all@3": 0.5833,
+          "recall_all@5": 0.7083,
+          "recall_any@1": 0.4167,
+          "recall_any@10": 0.875,
+          "recall_any@3": 0.5833,
+          "recall_any@5": 0.7083,
+          "scored_questions": 24
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9608,
+          "ndcg_any@10": 0.9804,
+          "ndcg_any@3": 0.9804,
+          "ndcg_any@5": 0.9804,
+          "recall_all@1": 0.9608,
+          "recall_all@10": 0.9804,
+          "recall_all@3": 0.9804,
+          "recall_all@5": 0.9804,
+          "recall_any@1": 0.9608,
+          "recall_any@10": 0.9804,
+          "recall_any@3": 0.9804,
+          "recall_any@5": 0.9804,
+          "scored_questions": 51
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.7843,
+          "ndcg_any@10": 0.892,
+          "ndcg_any@3": 0.859,
+          "ndcg_any@5": 0.8837,
+          "recall_all@1": 0.1078,
+          "recall_all@10": 0.9314,
+          "recall_all@3": 0.8137,
+          "recall_all@5": 0.8824,
+          "recall_any@1": 0.7843,
+          "recall_any@10": 0.9902,
+          "recall_any@3": 0.9314,
+          "recall_any@5": 0.9804,
+          "scored_questions": 102
+        }
+      },
+      "tuning": {
+        "all": {
+          "ndcg_any@1": 0.8675,
+          "ndcg_any@10": 0.9229,
+          "ndcg_any@3": 0.906,
+          "ndcg_any@5": 0.9174,
+          "recall_all@1": 0.2289,
+          "recall_all@10": 0.9398,
+          "recall_all@3": 0.8434,
+          "recall_all@5": 0.9157,
+          "recall_any@1": 0.8675,
+          "recall_any@10": 0.9759,
+          "recall_any@3": 0.9639,
+          "recall_any@5": 0.9759,
+          "scored_questions": 83
+        },
+        "knowledge-update": {
+          "ndcg_any@1": 0.9286,
+          "ndcg_any@10": 0.9511,
+          "ndcg_any@3": 0.9511,
+          "ndcg_any@5": 0.9511,
+          "recall_all@1": 0.0714,
+          "recall_all@10": 0.9286,
+          "recall_all@3": 0.9286,
+          "recall_all@5": 0.9286,
+          "recall_any@1": 0.9286,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 14
+        },
+        "multi-session": {
+          "ndcg_any@1": 0.92,
+          "ndcg_any@10": 0.9006,
+          "ndcg_any@3": 0.8417,
+          "ndcg_any@5": 0.8876,
+          "recall_all@1": 0.0,
+          "recall_all@10": 0.96,
+          "recall_all@3": 0.64,
+          "recall_all@5": 0.88,
+          "recall_any@1": 0.92,
+          "recall_any@10": 1.0,
+          "recall_any@3": 0.96,
+          "recall_any@5": 1.0,
+          "scored_questions": 25
+        },
+        "single-session-preference": {
+          "ndcg_any@1": 0.3333,
+          "ndcg_any@10": 0.7718,
+          "ndcg_any@3": 0.7718,
+          "ndcg_any@5": 0.7718,
+          "recall_all@1": 0.3333,
+          "recall_all@10": 0.8333,
+          "recall_all@3": 0.8333,
+          "recall_all@5": 0.8333,
+          "recall_any@1": 0.3333,
+          "recall_any@10": 0.8333,
+          "recall_any@3": 0.8333,
+          "recall_any@5": 0.8333,
+          "scored_questions": 6
+        },
+        "single-session-user": {
+          "ndcg_any@1": 0.9231,
+          "ndcg_any@10": 0.9716,
+          "ndcg_any@3": 0.9716,
+          "ndcg_any@5": 0.9716,
+          "recall_all@1": 0.9231,
+          "recall_all@10": 1.0,
+          "recall_all@3": 1.0,
+          "recall_all@5": 1.0,
+          "recall_any@1": 0.9231,
+          "recall_any@10": 1.0,
+          "recall_any@3": 1.0,
+          "recall_any@5": 1.0,
+          "scored_questions": 13
+        },
+        "temporal-reasoning": {
+          "ndcg_any@1": 0.88,
+          "ndcg_any@10": 0.9404,
+          "ndcg_any@3": 0.943,
+          "ndcg_any@5": 0.9351,
+          "recall_all@1": 0.16,
+          "recall_all@10": 0.92,
+          "recall_all@3": 0.92,
+          "recall_all@5": 0.92,
+          "recall_any@1": 0.88,
+          "recall_any@10": 0.96,
+          "recall_any@3": 0.96,
+          "recall_any@5": 0.96,
+          "scored_questions": 25
+        }
+      }
+    }
+  },
+  "weight_grid": {
+    "v2_t0.1_l0.05": {
+      "w_vector": 2.0,
+      "w_time": 0.1,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.9568
+      },
+      "heldout": {
+        "recall_all@5": 0.9405,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9493
+      }
+    },
+    "v2_t0.1_l0": {
+      "w_vector": 2.0,
+      "w_time": 0.1,
+      "w_latest": 0.0,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.9616
+      },
+      "heldout": {
+        "recall_all@5": 0.9435,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9523
+      }
+    },
+    "v2_t0.2_l0.05": {
+      "w_vector": 2.0,
+      "w_time": 0.2,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9531
+      },
+      "heldout": {
+        "recall_all@5": 0.9167,
+        "recall_all@10": 0.9821,
+        "ndcg_any@10": 0.942
+      }
+    },
+    "v2_t0.2_l0": {
+      "w_vector": 2.0,
+      "w_time": 0.2,
+      "w_latest": 0.0,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9579
+      },
+      "heldout": {
+        "recall_all@5": 0.9196,
+        "recall_all@10": 0.9792,
+        "ndcg_any@10": 0.9454
+      }
+    },
+    "v2_t0_l0.05": {
+      "w_vector": 2.0,
+      "w_time": 0.0,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9277,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.943
+      },
+      "heldout": {
+        "recall_all@5": 0.9435,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9475
+      }
+    },
+    "v2_t0_l0": {
+      "w_vector": 2.0,
+      "w_time": 0.0,
+      "w_latest": 0.0,
+      "tuning": {
+        "recall_all@5": 0.9277,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.9478
+      },
+      "heldout": {
+        "recall_all@5": 0.9464,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9513
+      }
+    },
+    "v3_t0.1_l0.05": {
+      "w_vector": 3.0,
+      "w_time": 0.1,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.9497
+      },
+      "heldout": {
+        "recall_all@5": 0.9464,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9527
+      }
+    },
+    "v3_t0.1_l0": {
+      "w_vector": 3.0,
+      "w_time": 0.1,
+      "w_latest": 0.0,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.9521
+      },
+      "heldout": {
+        "recall_all@5": 0.9494,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9563
+      }
+    },
+    "v3_t0.2_l0.05": {
+      "w_vector": 3.0,
+      "w_time": 0.2,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9518,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9459
+      },
+      "heldout": {
+        "recall_all@5": 0.9196,
+        "recall_all@10": 0.9821,
+        "ndcg_any@10": 0.946
+      }
+    },
+    "v3_t0.2_l0": {
+      "w_vector": 3.0,
+      "w_time": 0.2,
+      "w_latest": 0.0,
+      "tuning": {
+        "recall_all@5": 0.9518,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9484
+      },
+      "heldout": {
+        "recall_all@5": 0.9226,
+        "recall_all@10": 0.9792,
+        "ndcg_any@10": 0.9491
+      }
+    },
+    "v3_t0_l0.05": {
+      "w_vector": 3.0,
+      "w_time": 0.0,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9277,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.9359
+      },
+      "heldout": {
+        "recall_all@5": 0.9464,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9528
+      }
+    },
+    "v3_t0_l0": {
+      "w_vector": 3.0,
+      "w_time": 0.0,
+      "w_latest": 0.0,
+      "tuning": {
+        "recall_all@5": 0.9277,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.9383
+      },
+      "heldout": {
+        "recall_all@5": 0.9494,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9564
+      }
+    },
+    "v4_t0.1_l0.05": {
+      "w_vector": 4.0,
+      "w_time": 0.1,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9277,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.9474
+      },
+      "heldout": {
+        "recall_all@5": 0.9494,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9532
+      }
+    },
+    "v4_t0.1_l0": {
+      "w_vector": 4.0,
+      "w_time": 0.1,
+      "w_latest": 0.0,
+      "tuning": {
+        "recall_all@5": 0.9277,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.9496
+      },
+      "heldout": {
+        "recall_all@5": 0.9524,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9585
+      }
+    },
+    "v4_t0.2_l0.05": {
+      "w_vector": 4.0,
+      "w_time": 0.2,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9434
+      },
+      "heldout": {
+        "recall_all@5": 0.9226,
+        "recall_all@10": 0.9821,
+        "ndcg_any@10": 0.946
+      }
+    },
+    "v4_t0.2_l0": {
+      "w_vector": 4.0,
+      "w_time": 0.2,
+      "w_latest": 0.0,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9456
+      },
+      "heldout": {
+        "recall_all@5": 0.9256,
+        "recall_all@10": 0.9792,
+        "ndcg_any@10": 0.9508
+      }
+    },
+    "v4_t0_l0.05": {
+      "w_vector": 4.0,
+      "w_time": 0.0,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9277,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.9339
+      },
+      "heldout": {
+        "recall_all@5": 0.9494,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9542
+      }
+    },
+    "v4_t0_l0": {
+      "w_vector": 4.0,
+      "w_time": 0.0,
+      "w_latest": 0.0,
+      "tuning": {
+        "recall_all@5": 0.9277,
+        "recall_all@10": 1.0,
+        "ndcg_any@10": 0.9361
+      },
+      "heldout": {
+        "recall_all@5": 0.9524,
+        "recall_all@10": 0.997,
+        "ndcg_any@10": 0.9595
+      }
+    },
+    "v1_t0.3_l0.05": {
+      "w_vector": 1.0,
+      "w_time": 0.3,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9277,
+        "recall_all@10": 0.9639,
+        "ndcg_any@10": 0.9423
+      },
+      "heldout": {
+        "recall_all@5": 0.8988,
+        "recall_all@10": 0.9554,
+        "ndcg_any@10": 0.93
+      }
+    },
+    "v1.5_t0.3_l0.05": {
+      "w_vector": 1.5,
+      "w_time": 0.3,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9277,
+        "recall_all@10": 0.988,
+        "ndcg_any@10": 0.9511
+      },
+      "heldout": {
+        "recall_all@5": 0.8958,
+        "recall_all@10": 0.9643,
+        "ndcg_any@10": 0.937
+      }
+    },
+    "v8_t0.3_l0.05": {
+      "w_vector": 8.0,
+      "w_time": 0.3,
+      "w_latest": 0.05,
+      "tuning": {
+        "recall_all@5": 0.9398,
+        "recall_all@10": 0.9759,
+        "ndcg_any@10": 0.937
+      },
+      "heldout": {
+        "recall_all@5": 0.9256,
+        "recall_all@10": 0.9732,
+        "ndcg_any@10": 0.9469
+      }
+    }
+  },
+  "fusion_simulation": {
+    "what": "fusion_grid.py: offline replay of the fusion and final score on the bake-off's keyword and vector rankings (no time phrases, no graph). Explored k and the vector weight before the engine runs; not used to choose the defaults.",
+    "name": "EmbeddingGemma + keyword fusion",
+    "split": "every fifth question in dataset order (index % 5 == 0) is for tuning; the rest are held out",
+    "selection": "highest tuning recall_all@5, then recall_all@10, then ndcg_any@10",
+    "half_life_days": 30.0,
+    "baselines": {
+      "keyword": {
+        "tuning": {
+          "recall_all@5": 90.36,
+          "recall_all@10": 92.77,
+          "ndcg_any@10": 90.4,
+          "n": 83
+        },
+        "heldout": {
+          "recall_all@5": 85.12,
+          "recall_all@10": 92.26,
+          "ndcg_any@10": 89.33,
+          "n": 336
+        }
+      },
+      "vector": {
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 98.8,
+          "ndcg_any@10": 93.22,
+          "n": 83
+        },
+        "heldout": {
+          "recall_all@5": 96.13,
+          "recall_all@10": 99.4,
+          "ndcg_any@10": 96.04,
+          "n": 336
+        }
+      }
+    },
+    "best": {
+      "k": 10.0,
+      "w_keyword": 1.0,
+      "w_vector": 1.5,
+      "w_recency": 0.2,
+      "tuning": {
+        "recall_all@5": 95.18,
+        "recall_all@10": 100.0,
+        "ndcg_any@10": 94.96,
+        "n": 83
+      },
+      "heldout": {
+        "recall_all@5": 94.94,
+        "recall_all@10": 99.4,
+        "ndcg_any@10": 95.1,
+        "n": 336
+      }
+    },
+    "grid": [
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 95.18,
+          "ndcg_any@10": 92.83,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 96.39,
+          "ndcg_any@10": 92.99,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 95.18,
+          "ndcg_any@10": 92.84,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 97.59,
+          "ndcg_any@10": 94.0,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 98.8,
+          "ndcg_any@10": 94.43,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.51,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 98.8,
+          "ndcg_any@10": 93.95,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.34,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.46,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 95.18,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.5,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.49,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.44,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.38,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.23,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.14,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.09,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.16,
+          "n": 83
+        }
+      },
+      {
+        "k": 1.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.97,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 91.57,
+          "recall_all@10": 92.77,
+          "ndcg_any@10": 92.03,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 91.57,
+          "recall_all@10": 93.98,
+          "ndcg_any@10": 92.28,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 95.18,
+          "ndcg_any@10": 91.69,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 97.59,
+          "ndcg_any@10": 93.64,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.09,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.57,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.93,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.98,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 95.18,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.96,
+          "n": 83
+        },
+        "heldout": {
+          "recall_all@5": 94.94,
+          "recall_all@10": 99.4,
+          "ndcg_any@10": 95.1,
+          "n": 336
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 91.57,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 95.41,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 95.33,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.77,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.79,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.38,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.22,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.12,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.96,
+          "n": 83
+        }
+      },
+      {
+        "k": 10.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.93,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 91.57,
+          "recall_all@10": 93.98,
+          "ndcg_any@10": 92.44,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 95.18,
+          "ndcg_any@10": 91.12,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 89.16,
+          "recall_all@10": 96.39,
+          "ndcg_any@10": 90.56,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 97.59,
+          "ndcg_any@10": 93.23,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.27,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 91.57,
+          "recall_all@10": 98.8,
+          "ndcg_any@10": 91.98,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.68,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.62,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 92.22,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.81,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.11,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 92.48,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 91.57,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.83,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.36,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 92.43,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.27,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 95.18,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.87,
+          "n": 83
+        }
+      },
+      {
+        "k": 30.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 91.57,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 92.59,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 91.57,
+          "recall_all@10": 93.98,
+          "ndcg_any@10": 92.44,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 90.36,
+          "recall_all@10": 96.39,
+          "ndcg_any@10": 90.84,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 0.5,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 85.54,
+          "recall_all@10": 93.98,
+          "ndcg_any@10": 89.57,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 95.18,
+          "ndcg_any@10": 92.65,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 91.57,
+          "recall_all@10": 96.39,
+          "ndcg_any@10": 91.69,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 84.34,
+          "recall_all@10": 95.18,
+          "ndcg_any@10": 89.69,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 91.57,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.48,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 91.57,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 92.81,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 1.5,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 85.54,
+          "recall_all@10": 96.39,
+          "ndcg_any@10": 89.82,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 94.76,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 93.98,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 92.82,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 2.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 87.95,
+          "recall_all@10": 96.39,
+          "ndcg_any@10": 89.51,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.85,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 95.18,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 92.8,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 3.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 87.95,
+          "recall_all@10": 96.39,
+          "ndcg_any@10": 89.7,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.0,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.63,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.1,
+        "tuning": {
+          "recall_all@5": 92.77,
+          "recall_all@10": 100.0,
+          "ndcg_any@10": 93.06,
+          "n": 83
+        }
+      },
+      {
+        "k": 60.0,
+        "w_keyword": 1.0,
+        "w_vector": 4.0,
+        "w_recency": 0.2,
+        "tuning": {
+          "recall_all@5": 86.75,
+          "recall_all@10": 96.39,
+          "ndcg_any@10": 89.52,
+          "n": 83
+        }
+      }
+    ]
+  }
+}

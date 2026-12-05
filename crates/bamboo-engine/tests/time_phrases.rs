@@ -266,10 +266,12 @@ async fn latest_prefers_the_newest_fact() {
     fact(&e, "My phone is an iPhone", "2023-04-01T00:00:00Z").await;
     fact(&e, "My phone is a Nokia", "2022-06-01T00:00:00Z").await;
     let no_recency = ("w_recency", Value::Float(0.0));
+    // Off by default; a caller who wants it passes a weight.
+    let latest = ("w_latest", Value::Float(0.05));
     let r = recall(
         &e,
         "What is my latest phone?",
-        std::slice::from_ref(&no_recency),
+        &[no_recency.clone(), latest.clone()],
     )
     .await
     .unwrap();
@@ -281,15 +283,16 @@ async fn latest_prefers_the_newest_fact() {
             "My phone is a Nokia"
         ]
     );
-    let base = recall(&e, "What is my latest phone?", &[no_recency.clone(), off()])
-        .await
-        .unwrap();
+    let base = recall(
+        &e,
+        "What is my latest phone?",
+        &[no_recency.clone(), latest, off()],
+    )
+    .await
+    .unwrap();
     let score = |r: &[(String, f64)], t: &str| r.iter().find(|x| x.0 == t).unwrap().1;
     let gain = score(&r, "My phone is an iPhone") - score(&base, "My phone is an iPhone");
-    assert!(
-        (gain - bamboo_engine::recall::DEFAULT_W_LATEST).abs() < 1e-9,
-        "{gain}"
-    );
+    assert!((gain - 0.05).abs() < 1e-9, "{gain}");
     assert_eq!(
         score(&r, "My phone is a Nokia"),
         score(&base, "My phone is a Nokia")
