@@ -29,6 +29,7 @@ pub mod executor;
 pub mod graph;
 pub mod ivf;
 pub mod kv;
+pub mod org;
 pub mod procedures;
 pub mod reader;
 pub mod recall;

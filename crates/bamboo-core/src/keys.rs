@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! Slash-delimited SlateDB key encoders/decoders for all 16 key prefixes.
+//! Slash-delimited SlateDB key encoders/decoders for all 17 key prefixes.
 //!
 //! | Prefix  | Format                                            |
 //! |---------|---------------------------------------------------|
@@ -19,6 +19,7 @@
 //! | `SG/`   | `SG/{uuid}`                                       |
 //! | `VI/`   | `VI/meta`, `VI/{version}/…` (see [`Key`])          |
 //! | `AU/`   | `AU/t/{!seq}{uuid}`, `AU/a/{len}{actor}{!seq}{uuid}` |
+//! | `MB/`   | `MB/t/{team}`, `MB/m/{principal}/{team}`, `MB/r/{team}/{principal}` |
 //!
 //! Every UUID segment is the fixed 36-byte canonical encoding, so segments that
 //! may contain arbitrary bytes (sortable property values, idempotency keys) are
@@ -52,6 +53,70 @@ pub const P_AUDIT: &[u8] = b"AU/";
 pub const P_AUDIT_TIME: &[u8] = b"AU/t/";
 /// Per-principal index of audit entries: `AU/a/{len}{actor}{!seq}{uuid}`.
 pub const P_AUDIT_ACTOR: &[u8] = b"AU/a/";
+
+/// Organisation membership, kept apart from memories: teams with their
+/// parent (`MB/t/{team}`), and who belongs to which team, both ways
+/// (`MB/m/{principal}/{team}`, `MB/r/{team}/{principal}`).
+pub const P_MEMBERSHIP: &[u8] = b"MB/";
+/// Team records: `MB/t/{team}`.
+pub const P_MB_TEAM: &[u8] = b"MB/t/";
+/// Memberships by principal: `MB/m/{principal}/{team}`.
+pub const P_MB_MEMBER: &[u8] = b"MB/m/";
+/// Memberships by team: `MB/r/{team}/{principal}`.
+pub const P_MB_ROSTER: &[u8] = b"MB/r/";
+
+fn mb_key(prefix: &[u8], parts: &[(&str, &str)]) -> Result<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    for (i, (kind, s)) in parts.iter().enumerate() {
+        validate_token(kind, s)?;
+        if i > 0 {
+            out.push(b'/');
+        }
+        out.extend_from_slice(s.as_bytes());
+    }
+    Ok(out)
+}
+
+/// `MB/t/{team}`.
+pub fn team_key(team: &str) -> Result<Vec<u8>> {
+    mb_key(P_MB_TEAM, &[("team", team)])
+}
+
+/// `MB/m/{principal}/{team}`.
+pub fn member_key(principal: &str, team: &str) -> Result<Vec<u8>> {
+    mb_key(P_MB_MEMBER, &[("principal", principal), ("team", team)])
+}
+
+/// `MB/m/{principal}/`: the teams a principal belongs to.
+pub fn member_prefix(principal: &str) -> Result<Vec<u8>> {
+    let mut k = mb_key(P_MB_MEMBER, &[("principal", principal)])?;
+    k.push(b'/');
+    Ok(k)
+}
+
+/// `MB/r/{team}/{principal}`.
+pub fn roster_key(team: &str, principal: &str) -> Result<Vec<u8>> {
+    mb_key(P_MB_ROSTER, &[("team", team), ("principal", principal)])
+}
+
+/// `MB/r/{team}/`: a team's members.
+pub fn roster_prefix(team: &str) -> Result<Vec<u8>> {
+    let mut k = mb_key(P_MB_ROSTER, &[("team", team)])?;
+    k.push(b'/');
+    Ok(k)
+}
+
+/// The last `/`-separated segment of an `MB/` key (the team of an
+/// `MB/m/` key, the principal of an `MB/r/` key, the team of `MB/t/`).
+pub fn mb_last_segment(key: &[u8]) -> Result<String> {
+    let s = std::str::from_utf8(key)
+        .map_err(|_| BambooError::InvalidKey("membership key is not UTF-8".into()))?;
+    s.rsplit('/')
+        .next()
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| BambooError::InvalidKey("malformed membership key".into()))
+}
 
 /// Longest principal name kept in an `AU/a/` key.
 pub const MAX_AUDIT_ACTOR_LEN: usize = u16::MAX as usize;

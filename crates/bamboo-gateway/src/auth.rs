@@ -209,6 +209,7 @@ impl Authenticator {
                 teams: Default::default(),
                 company: true,
                 admin: cfg.anonymous_admin,
+                inherited: Default::default(),
             },
             partitions: None,
         });

@@ -1383,6 +1383,11 @@ impl<'a> Executor<'a> {
                 | Procedure::Dismiss => self.call_suggestion(proc, &a, guard).await?,
                 Procedure::Consolidate => self.call_consolidate(&a, guard).await?,
                 Procedure::Audit => self.call_audit(&a, guard).await?,
+                Procedure::OrgSetTeam
+                | Procedure::OrgAddMember
+                | Procedure::OrgRemoveMember
+                | Procedure::OrgTeams
+                | Procedure::OrgMembers => self.call_org(proc, &a, guard).await?,
             };
             for res in results {
                 let mut nr = r.clone();
@@ -1711,6 +1716,79 @@ impl<'a> Executor<'a> {
 
     /// `memory.audit(options)`: committed writes visible to the caller
     /// (every write for an administrator, otherwise their own), newest first.
+    /// `org.*`: the team tree and memberships under `MB/` (administrators only).
+    async fn call_org(
+        &mut self,
+        proc: Procedure,
+        a: &[RtValue],
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        use crate::org;
+        let name = proc.name();
+        if !guard.scope.admin {
+            return Err(BambooError::Forbidden(format!(
+                "{name} needs an administrator"
+            )));
+        }
+        let text = |i: usize, what: &str| -> Result<Option<String>> {
+            match a.get(i) {
+                None | Some(RtValue::Null) => Ok(None),
+                Some(RtValue::Str(s)) => Ok(Some(s.clone())),
+                Some(_) => Err(type_err(format!("{name} {what} must be a string"))),
+            }
+        };
+        let need = |v: Option<String>, what: &str| {
+            v.ok_or_else(|| type_err(format!("{name} needs the {what}")))
+        };
+        let opt = |v: Option<String>| v.map_or(RtValue::Null, RtValue::Str);
+        let mut rows = Vec::new();
+        match proc {
+            Procedure::OrgSetTeam => {
+                let team = need(text(0, "team")?, "team")?;
+                let parent = text(1, "parent")?;
+                org::set_team(self.tx()?, &team, parent.as_deref()).await?;
+                rows.push(BTreeMap::from([
+                    ("team", RtValue::Str(team)),
+                    ("parent", opt(parent)),
+                ]));
+            }
+            Procedure::OrgAddMember | Procedure::OrgRemoveMember => {
+                let principal = need(text(0, "principal")?, "principal")?;
+                let team = need(text(1, "team")?, "team")?;
+                let changed = if proc == Procedure::OrgAddMember {
+                    org::add_member(self.tx()?, &principal, &team).await?
+                } else {
+                    org::remove_member(self.tx()?, &principal, &team).await?
+                };
+                rows.push(BTreeMap::from([
+                    ("principal", RtValue::Str(principal)),
+                    ("team", RtValue::Str(team)),
+                    ("changed", RtValue::Bool(changed)),
+                ]));
+            }
+            Procedure::OrgTeams => {
+                let kv = self.kv();
+                for (team, parent) in org::teams(&kv).await? {
+                    rows.push(BTreeMap::from([
+                        ("team", RtValue::Str(team)),
+                        ("parent", opt(parent)),
+                    ]));
+                }
+            }
+            _ => {
+                let team = text(0, "team")?;
+                let kv = self.kv();
+                for (principal, team) in org::members(&kv, team.as_deref()).await? {
+                    rows.push(BTreeMap::from([
+                        ("principal", RtValue::Str(principal)),
+                        ("team", RtValue::Str(team)),
+                    ]));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     async fn call_audit(
         &mut self,
         a: &[RtValue],

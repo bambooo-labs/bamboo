@@ -87,6 +87,7 @@ impl GrpcService {
                         teams: p.teams.into_iter().collect(),
                         company: p.company,
                         admin: p.admin,
+                        inherited: Default::default(),
                     },
                     partitions: None,
                 })
