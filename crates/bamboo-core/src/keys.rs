@@ -132,8 +132,8 @@ pub fn audit_actor_prefix(actor: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// All 16 prefixes, in declaration order.
-pub const ALL_PREFIXES: [&[u8]; 16] = [
+/// All 17 prefixes, in declaration order.
+pub const ALL_PREFIXES: [&[u8]; 17] = [
     P_VERTEX,
     P_EDGE,
     P_ADJ_OUT,
@@ -150,6 +150,7 @@ pub const ALL_PREFIXES: [&[u8]; 16] = [
     P_SUGGESTION,
     P_VECTOR_INDEX,
     P_AUDIT,
+    P_MEMBERSHIP,
 ];
 
 /// Maximum byte length of a label, relationship type, index name or term.

@@ -517,12 +517,27 @@ async fn run_front_ends(
             cfg.gateway.tls(),
         ))
     });
+    // Company sign-in sits on the same sign-in page.
+    let oidc = match (&oauth, cfg.gateway.oidc.enabled()) {
+        (Some(_), true) => Some(Arc::new(bamboo_gateway::oidc::Oidc::new(
+            cfg.gateway.oidc.clone(),
+        )?)),
+        (None, true) => {
+            tracing::warn!("[gateway.oidc] is ignored while anonymous access is on");
+            None
+        }
+        _ => None,
+    };
     // Hourly cleanup of spent sign-in codes and never-used clients.
     let gc = oauth.as_ref().map(|o| o.spawn_gc());
     let tls = if cfg.gateway.tls() {
-        Some(bamboo_gateway::tls::load(
+        // With a client CA, clients may also present a certificate (mTLS).
+        Some(bamboo_gateway::tls::server_config(
             &cfg.gateway.tls_cert,
             &cfg.gateway.tls_key,
+            &cfg.gateway.tls_client_ca,
+            false,
+            &[b"h2", b"http/1.1"],
         )?)
     } else {
         None
@@ -536,6 +551,7 @@ async fn run_front_ends(
         metrics: metrics.clone(),
         embedder: embedder.clone(),
         oauth,
+        oidc,
     };
     let grpc = GrpcService::new(svc, GrpcAuth::Users(auth), metrics).with_embedder(embedder);
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -623,6 +639,10 @@ async fn run(cli: Cli) -> Result<()> {
                 cfg.gateway.reader_endpoints.clone(),
                 cfg.gateway.engine_token.clone(),
             );
+            let router = match service_tls(&cfg)? {
+                Some(c) => router.with_tls(c),
+                None => router,
+            };
             run_front_ends(
                 &cfg,
                 embedder(&cfg)?,
@@ -647,7 +667,8 @@ async fn run(cli: Cli) -> Result<()> {
             let cache = cache(&cfg).await?;
             let (listener, addr) = bind(&listen).await?;
             let endpoint = if cfg.gateway.advertise_endpoint.is_empty() {
-                format!("http://{addr}")
+                let scheme = if mutual_tls(&cfg) { "https" } else { "http" };
+                format!("{scheme}://{addr}")
             } else {
                 cfg.gateway.advertise_endpoint.clone()
             };
@@ -1325,12 +1346,51 @@ async fn serve_engine(
         },
         Arc::new(Metrics::default()),
     );
+    let tls = if mutual_tls(cfg) {
+        Some(bamboo_gateway::tls::server_config(
+            &cfg.gateway.tls_cert,
+            &cfg.gateway.tls_key,
+            &cfg.gateway.tls_client_ca,
+            true,
+            &[b"h2"],
+        )?)
+    } else {
+        None
+    };
     println!(
-        "READY role={role} grpc={addr} startup_ms={}",
+        "READY role={role} grpc={addr} tls={} startup_ms={}",
+        tls.is_some(),
         started.elapsed().as_millis()
     );
-    serve_grpc(listener, grpc, on_shutdown(shutdown_channel())).await?;
+    match tls {
+        Some(t) => {
+            bamboo_gateway::tls::serve_grpc_tls(listener, grpc, t, on_shutdown(shutdown_channel()))
+                .await?
+        }
+        None => serve_grpc(listener, grpc, on_shutdown(shutdown_channel())).await?,
+    }
     Ok(())
+}
+
+/// Do services talk to each other over mutual TLS? Needs a certificate, its
+/// key and the CA that signs every service's certificate.
+fn mutual_tls(cfg: &BambooConfig) -> bool {
+    cfg.gateway.tls() && !cfg.gateway.tls_client_ca.trim().is_empty()
+}
+
+/// The gateway's side of service TLS: present its certificate to engines
+/// and trust only engine certificates the CA signed.
+fn service_tls(
+    cfg: &BambooConfig,
+) -> Result<Option<Arc<bamboo_gateway::tls::rustls::ClientConfig>>> {
+    if !mutual_tls(cfg) {
+        return Ok(None);
+    }
+    Ok(Some(bamboo_gateway::tls::client_config(
+        &cfg.gateway.tls_cert,
+        &cfg.gateway.tls_key,
+        &cfg.gateway.tls_client_ca,
+    )?))
 }
 
 fn main() -> std::process::ExitCode {

@@ -93,9 +93,87 @@ impl Limiter {
     }
 }
 
+/// Request quotas per team (`[[gateway.team_quotas]]`): each team has a
+/// budget of `requests_per_minute` that refills evenly over the minute,
+/// shared by everyone whose token names the team.
+#[derive(Debug)]
+pub struct TeamQuotas {
+    /// team -> (per minute, level, last refill)
+    teams: Mutex<HashMap<String, (f64, f64, Instant)>>,
+}
+
+impl TeamQuotas {
+    /// `None` when no quota is configured.
+    pub fn new(quotas: &[bamboo_core::config::TeamQuota]) -> Option<Self> {
+        let now = Instant::now();
+        let teams: HashMap<_, _> = quotas
+            .iter()
+            .filter(|q| q.requests_per_minute > 0)
+            .map(|q| {
+                let rpm = f64::from(q.requests_per_minute);
+                (q.team.clone(), (rpm, rpm, now))
+            })
+            .collect();
+        (!teams.is_empty()).then(|| TeamQuotas {
+            teams: Mutex::new(teams),
+        })
+    }
+
+    /// Spend one request from the quota of every team in `teams` that has
+    /// one. Nothing is spent unless every quota has room; on refusal the
+    /// first team that is out of budget is returned.
+    pub fn take<'a>(&self, teams: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
+        let now = Instant::now();
+        let mut map = match self.teams.lock() {
+            Ok(m) => m,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut hit = Vec::new();
+        for t in teams {
+            if let Some((rpm, level, at)) = map.get_mut(t) {
+                *level = (*level + now.duration_since(*at).as_secs_f64() * *rpm / 60.0).min(*rpm);
+                *at = now;
+                if *level < 1.0 {
+                    return Err(t.clone());
+                }
+                hit.push(t);
+            }
+        }
+        for t in hit {
+            if let Some((_, level, _)) = map.get_mut(t) {
+                *level -= 1.0;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_quotas_are_shared_and_all_or_nothing() {
+        use bamboo_core::config::TeamQuota;
+        assert!(TeamQuotas::new(&[]).is_none());
+        let q = TeamQuotas::new(&[
+            TeamQuota {
+                team: "a".into(),
+                requests_per_minute: 2,
+            },
+            TeamQuota {
+                team: "b".into(),
+                requests_per_minute: 1,
+            },
+        ])
+        .unwrap();
+        let (a, b, c) = ("a".to_string(), "b".to_string(), "c".to_string());
+        assert!(q.take([&c]).is_ok(), "no quota for c");
+        assert!(q.take([&a, &b]).is_ok());
+        assert_eq!(q.take([&a, &b]), Err("b".into()));
+        assert!(q.take([&a]).is_ok(), "a was not charged by the refusal");
+        assert_eq!(q.take([&a]), Err("a".into()));
+    }
 
     #[test]
     fn budgets_refill_and_are_per_address() {
