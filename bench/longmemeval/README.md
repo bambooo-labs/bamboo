@@ -264,49 +264,40 @@ The weight grid (every point run through the engine; bold is the chosen one):
 
 ## Graph expansion across sessions
 
-`memory.recall` expands its top results through the graph. When a hop from one of the top `entity_seeds` results reaches an `:Entity` (a person, place or product) linked to at most `entity_fanout` facts, it goes on to those facts in the same hop, so a session that mentions "Lakeside Mall" can bring in another session about Lakeside Mall that shares no words with the question. Such a fact gains `entity_decay` times the best seed that reaches it.
+`memory.recall` expands its top results through the graph. When a hop from one of the top `entity_seeds` results reaches an `:Entity` (a person, place or product) linked to at most `entity_fanout` facts the caller can see, it goes on to those facts in the same hop, so a session that mentions "Lakeside Mall" can bring in another session about Lakeside Mall that shares no words with the question. Such a fact gains `entity_decay` times the best seed that reaches it.
 
-**This measurement uses extraction.** LongMemEval's transcripts carry no entities, so the harness adds them with its own rule-based step (`bamboo-bench --entities`, `crates/bamboo-bench/src/entities.rs`): a name is a run of up to four capitalised words, and only names found in at least two sessions of a question are kept. It uses no model and is not part of Bamboo; in use, entities come from whatever writes the memories. Over the 419 scored questions it keeps a median of 12 names and 56 mentions per question, links 70% of sessions (median) and 81.6% of evidence sessions, and links two or more evidence sessions in 92 of the 121 multi-session questions.
+**This measurement uses extraction.** LongMemEval's transcripts carry no entities, so the harness adds them with its own rule-based step (`bamboo-bench --entities`, `crates/bamboo-bench/src/entities.rs`): a name is a run of up to four capitalised words within a sentence or line, and only names found in at least two sessions of a question are kept. It uses no model and is not part of Bamboo; in use, entities come from whatever writes the memories. Over the 419 scored questions it keeps a median of 11 names and 51 mentions per question, links 67% of sessions (median) and 79.2% of evidence sessions, and links two or more evidence sessions in 90 of the 121 multi-session questions.
 
 Same setup as above (session corpus, EmbeddingGemma vectors, `--mode recall --k 1000 --as-of-after-history`, the fusion defaults). The settings were chosen on the tuning questions only, by the same rule.
 
 | System (held-out, 336 scored) | Recall_all@1 | @3 | @5 | @10 | NDCG@10 | Tuning @5 | Tuning NDCG@10 |
 |---|---|---|---|---|---|---|---|
 | `memory.recall`, no entities | 28.0% | 83.0% | 92.3% | 97.9% | 94.9% | 95.2% | 94.8% |
-| **`memory.recall`, with extracted entities** | 28.0% | 83.0% | 92.9% | 98.2% | 94.7% | 95.2% | 94.2% |
-
-| Question type (held-out) | n | @5, no entities | @5, entities | @10, no entities | @10, entities |
-|---|---|---|---|---|---|
-| single-session-user | 51 | 98.0% | 98.0% | 98.0% | 98.0% |
-| single-session-assistant | 5 | 100.0% | 100.0% | 100.0% | 100.0% |
-| single-session-preference | 24 | 95.8% | 95.8% | 100.0% | 100.0% |
-| multi-session | 96 | 87.5% | 88.5% | 97.9% | 97.9% |
-| knowledge-update | 58 | 91.4% | 91.4% | 94.8% | 94.8% |
-| temporal-reasoning | 102 | 93.1% | 94.1% | 99.0% | 100.0% |
+| `memory.recall`, with extracted entities | 28.0% | 83.0% | 92.3% | 97.9% | 94.9% | 95.2% | 94.8% |
 
 What this shows:
 
-- **A small multi-session gain on held-out questions:** 87.5% to 88.5% Recall_all@5, one question of 96 gained and none lost. One temporal-reasoning question also gained. Over all held-out questions Recall_all@5 goes from 92.3% to 92.9% and @10 from 97.9% to 98.2%; NDCG@10 is 0.2 points lower.
-- **On the tuning questions it ties** at @5 and @10 and is 0.6 points lower on NDCG@10, so crossing entities is not a clear win on this data. The extraction is crude: it links most sessions of a question, evidence or not.
+- **No gain on this data.** With the chosen settings, crossing entities changes no score on either the tuning or the held-out questions, in any question type (multi-session stays at 87.5% Recall_all@5). It reorders the top 5 of 15 questions without changing whether their evidence is there. The goal of a multi-session gain on held-out questions is **not met**.
+- **Wider crossing costs.** Crossing busier entities (`entity_fanout` 16) or a larger gain (0.1) scores lower at Recall_all@5 on both splits.
 - **Without entities nothing changes.** On the raw transcripts, and with entities written but `entity_fanout: 0`, every question ranks exactly as with the fusion defaults (also covered by tests).
-- **Narrow crossing works best.** Crossing only from the top 2 results, only entities with at most 4 facts, and a small gain (0.05) did best on the tuning questions; crossing busier entities (`entity_fanout` 16) or a larger gain (0.1) scored lower.
+- **Earlier numbers are superseded.** A first run showed one held-out multi-session question gained. It was made before three fixes: an entity's fanout now counts only the facts the caller can see, a fact reached directly gains nothing more through an entity, and the extraction now ends a sentence at a line break. With them, that gain is gone.
 
-The settings grid (bold is the chosen one, now the defaults):
+The settings grid (bold is the chosen one, now the defaults; it ties crossing off on every metric):
 
 | `entity_seeds` | `entity_fanout` | `entity_decay` | Tuning @5 | Tuning @10 | Tuning NDCG@10 | Held-out @5 | Held-out @10 |
 |---|---|---|---|---|---|---|---|
-| **2** | **4** | **0.05** | 95.2% | 98.8% | 94.2% | 92.9% | 98.2% |
-| 2 | 4 | 0.1 | 95.2% | 98.8% | 92.9% | 92.6% | 98.5% |
-| 2 | 8 | 0.05 | 94.0% | 98.8% | 93.8% | 92.9% | 98.2% |
-| 2 | 8 | 0.1 | 94.0% | 98.8% | 92.6% | 92.6% | 98.5% |
-| 2 | 16 | 0.05 | 95.2% | 98.8% | 94.1% | 91.7% | 97.6% |
-| 2 | 16 | 0.1 | 94.0% | 98.8% | 92.1% | 90.5% | 97.9% |
-| 3 | 4 | 0.05 | 95.2% | 98.8% | 93.9% | 92.9% | 98.2% |
-| 3 | 4 | 0.1 | 94.0% | 98.8% | 93.5% | 92.9% | 98.8% |
-| 3 | 8 | 0.05 | 94.0% | 98.8% | 93.8% | 92.9% | 98.2% |
-| 3 | 8 | 0.1 | 92.8% | 98.8% | 93.4% | 92.9% | 98.8% |
-| 3 | 16 | 0.05 | 94.0% | 98.8% | 94.4% | 92.3% | 97.6% |
-| 3 | 16 | 0.1 | 91.6% | 98.8% | 92.7% | 91.1% | 98.2% |
+| **2** | **4** | **0.05** | 95.2% | 98.8% | 94.8% | 92.3% | 97.9% |
+| 2 | 4 | 0.1 | 95.2% | 98.8% | 94.7% | 92.0% | 97.6% |
+| 2 | 8 | 0.05 | 94.0% | 98.8% | 94.8% | 92.3% | 97.9% |
+| 2 | 8 | 0.1 | 94.0% | 98.8% | 94.8% | 91.7% | 97.6% |
+| 2 | 16 | 0.05 | 94.0% | 98.8% | 94.8% | 92.0% | 97.6% |
+| 2 | 16 | 0.1 | 92.8% | 98.8% | 94.7% | 90.2% | 97.3% |
+| 3 | 4 | 0.05 | 95.2% | 98.8% | 94.8% | 92.3% | 97.9% |
+| 3 | 4 | 0.1 | 95.2% | 98.8% | 94.7% | 92.3% | 97.9% |
+| 3 | 8 | 0.05 | 94.0% | 98.8% | 94.8% | 92.3% | 97.9% |
+| 3 | 8 | 0.1 | 94.0% | 98.8% | 94.8% | 92.0% | 97.9% |
+| 3 | 16 | 0.05 | 94.0% | 98.8% | 94.8% | 92.0% | 97.6% |
+| 3 | 16 | 0.1 | 91.6% | 97.6% | 94.5% | 90.5% | 97.3% |
 
 Numbers, per-type tables, the extraction statistics and the grid are in `results/p2b-b4-expansion.json`.
 
