@@ -156,10 +156,10 @@ async fn a_shared_entity_brings_in_facts_from_other_sessions() {
     // Turned off, the entity is a dead end at one hop.
     let off = recall(&e, "negroni", &[("entity_fanout", Value::Int(0))]).await;
     assert_eq!(texts(&off), vec!["Emma showed me how to make a negroni"]);
-    // hop_decay scales what the related fact gets.
+    // entity_decay scales what the related fact gets.
     let r = run(
         &e,
-        "CALL memory.recall('negroni', null, {hop_decay: 0.25}) YIELD fact, score \
+        "CALL memory.recall('negroni', null, {entity_decay: 0.25}) YIELD fact, score \
          RETURN fact.text AS t, score",
         &[],
     )
@@ -177,7 +177,7 @@ async fn a_shared_entity_brings_in_facts_from_other_sessions() {
 }
 
 #[tokio::test]
-async fn shared_entities_credit_a_fact_once_per_seed() {
+async fn a_fact_reached_through_entities_gains_once() {
     let e = engine().await;
     let a = fact(&e, "planning the launch with Priya and Tom").await;
     let b = fact(&e, "launch dinner booked").await;
@@ -203,10 +203,34 @@ async fn shared_entities_credit_a_fact_once_per_seed() {
             .and_then(|row| row[1].as_f64())
             .unwrap()
     };
-    // Reached through two entities, credited once; edge direction does not matter.
+    // Reached through two entities, credited once (entity_decay 0.05 of the
+    // seed); edge direction does not matter.
     let top = rrf("planning the launch with Priya and Tom");
-    assert!((rrf("launch dinner booked") / top - 0.5).abs() < 1e-9);
-    assert!((rrf("Priya moved desks") / top - 0.5).abs() < 1e-9);
+    assert!((rrf("launch dinner booked") / top - 0.05).abs() < 1e-9);
+    assert!((rrf("Priya moved desks") / top - 0.05).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn only_the_top_seeds_cross_entities() {
+    let e = engine().await;
+    let n = entity(&e, "Dana").await;
+    // "garden" matches three facts; the one ranked third mentions Dana.
+    let mut seeds = Vec::new();
+    for t in [
+        "garden garden garden plans",
+        "garden garden notes",
+        "the garden needs water and soil and sun",
+    ] {
+        seeds.push(fact(&e, t).await);
+    }
+    let other = fact(&e, "Dana lent me a ladder").await;
+    link(&e, &alice(), &seeds[2], "MENTIONS", &n).await;
+    link(&e, &alice(), &other, "MENTIONS", &n).await;
+    let r = recall(&e, "garden", &[]).await;
+    assert_eq!(r[2].0, "the garden needs water and soil and sun", "{r:?}");
+    assert!(texts(&r).contains(&"Dana lent me a ladder"));
+    let two = recall(&e, "garden", &[("entity_seeds", Value::Int(2))]).await;
+    assert!(!texts(&two).contains(&"Dana lent me a ladder"), "{two:?}");
 }
 
 #[tokio::test]
@@ -307,6 +331,7 @@ async fn bad_expansion_options_are_rejected() {
         "{hop_decay: -1}",
         "{entity_fanout: -2}",
         "{entity_fanout: 'x'}",
+        "{entity_decay: -0.1}",
     ] {
         let err = run_as(
             &e,

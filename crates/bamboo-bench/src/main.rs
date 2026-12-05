@@ -29,7 +29,7 @@ use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use slatedb::object_store::memory::InMemory;
 use slatedb::object_store::ObjectStore;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -120,10 +120,17 @@ struct Args {
     /// `memory.recall` score kept per expansion hop (engine default 0.5).
     #[arg(long)]
     hop_decay: Option<f64>,
-    /// `memory.recall` busiest entity crossed in one hop (engine default 32;
+    /// `memory.recall` busiest entity crossed in one hop (engine default 8;
     /// 0 turns crossing off).
     #[arg(long)]
     entity_fanout: Option<usize>,
+    /// `memory.recall` share of the best seed's score a fact reached through
+    /// an entity gains (engine default 0.05).
+    #[arg(long)]
+    entity_decay: Option<f64>,
+    /// `memory.recall` top seeds that cross entities (engine default 3).
+    #[arg(long)]
+    entity_seeds: Option<usize>,
     /// Only the first N questions.
     #[arg(long)]
     limit: Option<usize>,
@@ -391,13 +398,19 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
             for (name, v) in [
                 ("n_seed", args.n_seed),
                 ("entity_fanout", args.entity_fanout),
+                ("entity_seeds", args.entity_seeds),
             ] {
                 if let Some(v) = v {
                     o.insert(name.to_string(), Value::Int(v as i64));
                 }
             }
-            if let Some(v) = args.hop_decay {
-                o.insert("hop_decay".to_string(), Value::Float(v));
+            for (name, v) in [
+                ("hop_decay", args.hop_decay),
+                ("entity_decay", args.entity_decay),
+            ] {
+                if let Some(v) = v {
+                    o.insert(name.to_string(), Value::Float(v));
+                }
             }
             if args.no_time_phrases {
                 o.insert("time_phrases".to_string(), Value::Bool(false));
@@ -447,37 +460,51 @@ where
 {
     let texts: Vec<&str> = q.docs.iter().map(|d| d.text.as_str()).collect();
     let per_doc = entities::extract(&texts);
+    // Dated like the documents, so an `as_of` at the question's time sees
+    // them: a link when its document was written, an entity at its first
+    // mention.
     let mut links = Vec::new();
+    let mut first: BTreeMap<&str, (bamboo_core::model::Micros, &str)> = BTreeMap::new();
     for (d, names) in q.docs.iter().zip(&per_doc) {
+        let at = bamboo_core::model::parse_rfc3339(&d.ts)
+            .with_context(|| format!("timestamp of document {}", d.id))?;
         for n in names {
             let mut m = BTreeMap::new();
             m.insert("f".to_string(), Value::String(d.id.clone()));
             m.insert("e".to_string(), Value::String(n.clone()));
+            m.insert("ts".to_string(), Value::String(d.ts.clone()));
             links.push(Value::Map(m));
+            let e = first.entry(n.as_str()).or_insert((at, d.ts.as_str()));
+            if at < e.0 {
+                *e = (at, d.ts.as_str());
+            }
         }
     }
     if links.is_empty() {
         return Ok(());
     }
-    let names: BTreeSet<&String> = per_doc.iter().flatten().collect();
+    let names = first
+        .into_iter()
+        .map(|(n, (_, ts))| {
+            let mut m = BTreeMap::new();
+            m.insert("name".to_string(), Value::String(n.to_string()));
+            m.insert("ts".to_string(), Value::String(ts.to_string()));
+            Value::Map(m)
+        })
+        .collect();
     let mut p = BTreeMap::new();
-    p.insert(
-        "names".to_string(),
-        Value::List(
-            names
-                .into_iter()
-                .map(|n| Value::String(n.clone()))
-                .collect(),
-        ),
-    );
-    run("UNWIND $names AS n CREATE (:Entity {name: n})", p)
-        .await
-        .with_context(|| format!("creating entities for question {}", q.question_id))?;
+    p.insert("names".to_string(), Value::List(names));
+    run(
+        "UNWIND $names AS n CREATE (:Entity {name: n.name, valid_from: n.ts})",
+        p,
+    )
+    .await
+    .with_context(|| format!("creating entities for question {}", q.question_id))?;
     let mut p = BTreeMap::new();
     p.insert("links".to_string(), Value::List(links));
     run(
         "UNWIND $links AS l MATCH (f:Fact {cid: l.f}), (e:Entity {name: l.e}) \
-         CREATE (f)-[:MENTIONS]->(e)",
+         CREATE (f)-[:MENTIONS {valid_from: l.ts}]->(e)",
         p,
     )
     .await
@@ -531,6 +558,8 @@ mod tests {
             n_seed: None,
             hop_decay: None,
             entity_fanout: None,
+            entity_decay: None,
+            entity_seeds: None,
             limit: None,
             concurrency: 1,
             batch: 2,
@@ -586,7 +615,6 @@ mod tests {
             ("s3", "The weather is nice today."),
         ];
         let mut a = args(Mode::Recall);
-        a.as_of_query_time = false;
         let plain = rank_question(question(&docs), &a, None).await.unwrap();
         assert!(!plain.ranked_ids.contains(&"s2".to_string()), "{plain:?}");
         a.entities = true;

@@ -14,10 +14,12 @@
 //! 3. **Expansion**: 1..=2 hops over `AO/`/`AI/` from the top `n_seed`
 //!    seeds, following every edge type and skipping edges whose 17-byte hop
 //!    header fails the temporal filter. Each hop keeps `hop_decay` of the
-//!    score. A hop that reaches an `:Entity` linking at most `entity_fanout`
-//!    vertices goes on to that entity's facts within the same hop, so facts
+//!    score. From the top `entity_seeds` seeds, a hop that reaches an
+//!    `:Entity` linking at most `entity_fanout` vertices goes on to that
+//!    entity's facts within the same hop, so facts
 //!    from different sessions about the same person, service or project
-//!    reach each other.
+//!    reach each other; each gains `entity_decay` times the best seed that
+//!    reaches it.
 //! 4. **Rank**: `0.65·rrf̂` over `:Fact` candidates (recency and confidence
 //!    are explicit options, 0 by default, and otherwise only break ties:
 //!    higher confidence, then the newer fact), attaching entity context and
@@ -93,6 +95,11 @@ pub struct RecallOptions {
     /// vertices; a busier entity is too generic to relate two facts. 0
     /// turns this off.
     pub entity_fanout: usize,
+    /// Share of the best reaching seed's score that a fact found through an
+    /// entity gains.
+    pub entity_decay: f64,
+    /// How many of the top seeds cross entities.
+    pub entity_seeds: usize,
 }
 
 /// Default `w_time`.
@@ -100,7 +107,11 @@ pub const DEFAULT_W_TIME: f64 = 0.3;
 /// Default `w_latest`.
 pub const DEFAULT_W_LATEST: f64 = 0.05;
 /// Default `entity_fanout`.
-pub const DEFAULT_ENTITY_FANOUT: usize = 32;
+pub const DEFAULT_ENTITY_FANOUT: usize = 8;
+/// Default `entity_decay`.
+pub const DEFAULT_ENTITY_DECAY: f64 = 0.05;
+/// Default `entity_seeds`.
+pub const DEFAULT_ENTITY_SEEDS: usize = 3;
 
 impl Default for RecallOptions {
     fn default() -> Self {
@@ -121,6 +132,8 @@ impl Default for RecallOptions {
             w_latest: DEFAULT_W_LATEST,
             hop_decay: HOP_DECAY,
             entity_fanout: DEFAULT_ENTITY_FANOUT,
+            entity_decay: DEFAULT_ENTITY_DECAY,
+            entity_seeds: DEFAULT_ENTITY_SEEDS,
         }
     }
 }
@@ -170,7 +183,7 @@ impl RecallOptions {
                 )))
             }
         };
-        const KNOWN: [&str; 21] = [
+        const KNOWN: [&str; 23] = [
             "k_kw",
             "k_vec",
             "n_seed",
@@ -191,6 +204,8 @@ impl RecallOptions {
             "w_time",
             "hop_decay",
             "entity_fanout",
+            "entity_decay",
+            "entity_seeds",
             "w_latest",
         ];
         if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
@@ -244,6 +259,8 @@ impl RecallOptions {
             w_latest: opt_f64(m, "w_latest", d.w_latest)?,
             hop_decay: opt_f64(m, "hop_decay", d.hop_decay)?.min(1.0),
             entity_fanout: opt_usize(m, "entity_fanout", d.entity_fanout)?.min(MAX_HOPS_PER_VERTEX),
+            entity_decay: opt_f64(m, "entity_decay", d.entity_decay)?.min(1.0),
+            entity_seeds: opt_usize(m, "entity_seeds", d.entity_seeds)?,
         })
     }
 
@@ -789,14 +806,20 @@ async fn rank(
     // 3. Bounded graph expansion from the top seeds. A hop that reaches an
     //    `:Entity` goes on to the entity's other facts within the same hop,
     //    so facts about the same person, service or project, recorded in
-    //    different sessions, are one hop apart. Each seed credits such a
-    //    fact once, however many entities they share.
+    //    different sessions, are one hop apart. Such a fact gains
+    //    `entity_decay` times the best seed that reaches it: fused scores
+    //    are close together, so a sum over seeds would outrank the direct
+    //    matches.
     let mut frontier: Vec<(ObjectId, f64)> = fused.iter().take(opts.n_seed).cloned().collect();
     let mut expanded: HashSet<ObjectId> = HashSet::new();
     let mut entity_facts: HashMap<ObjectId, Option<Vec<ObjectId>>> = HashMap::new();
     for level in 1..=opts.hops.min(MAX_RECALL_HOPS) {
         let mut next = Vec::new();
-        for (id, parent_score) in &frontier {
+        let mut bridged: HashMap<ObjectId, f64> = HashMap::new();
+        for (i, (id, parent_score)) in frontier.iter().enumerate() {
+            // Only the best seeds cross entities: weaker ones would credit
+            // facts that merely share a name with an off-topic match.
+            let crosses = level == 1 && i < opts.entity_seeds && opts.entity_fanout > 0;
             // An entity already crossed has passed its score on.
             if !expanded.insert(*id) || matches!(entity_facts.get(id), Some(Some(_))) {
                 continue;
@@ -805,7 +828,7 @@ async fn rank(
             budget.charge(adj.len() as u64)?;
             let propagated = parent_score * opts.hop_decay;
             let mut entities = Vec::new();
-            let mut credited: HashSet<ObjectId> = HashSet::from([*id]);
+            let mut direct: HashSet<ObjectId> = HashSet::from([*id]);
             for h in adj {
                 if !admit.admits(h.header.valid_from, h.header.valid_to) {
                     continue;
@@ -813,8 +836,8 @@ async fn rank(
                 let Some(n) = vis.get(&h.neighbor).await? else {
                     continue;
                 };
-                credited.insert(h.neighbor);
-                if opts.entity_fanout > 0 && n.has_label(ENTITY_LABEL) {
+                direct.insert(h.neighbor);
+                if crosses && n.has_label(ENTITY_LABEL) {
                     entities.push(h.neighbor);
                 }
                 reach(
@@ -836,12 +859,17 @@ async fn rank(
                 let Some(Some(facts)) = entity_facts.get(&e) else {
                     continue;
                 };
-                for f in facts {
-                    if credited.insert(*f) {
-                        reach(&mut score, &mut distance, &mut next, *f, level, propagated);
-                    }
+                let gain = parent_score * opts.entity_decay;
+                for f in facts.iter().filter(|f| !direct.contains(f)) {
+                    let b = bridged.entry(*f).or_insert(0.0);
+                    *b = b.max(gain);
                 }
             }
+        }
+        let mut bridged: Vec<(ObjectId, f64)> = bridged.into_iter().collect();
+        bridged.sort_by(|a, b| a.0.cmp(&b.0));
+        for (f, gain) in bridged {
+            reach(&mut score, &mut distance, &mut next, f, level, gain);
         }
         frontier = next;
     }
