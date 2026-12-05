@@ -127,16 +127,17 @@ What this shows:
 
 Numbers are in `results/nomic_results.json`.
 
-Recall_all at every cut-off on the 336 held-out questions, measured before the stemming and `k1` change above (the README chart uses 3, 6, 9, 12 and 15, and the top-10 card the EmbeddingGemma value at 10). The nomic row is on these questions only, so it differs from the 419-question numbers above:
+Recall_all at every cut-off on the 336 held-out questions. All rows but the last were measured before the stemming and `k1` change above; the last is the weighted fusion defaults (see [Combining keywords and vectors](#combining-keywords-and-vectors)), which the README chart (3, 6, 9, 12 and 15) and the top-10 card use. The nomic row is on these questions only, so it differs from the 419-question numbers above:
 
 | Sessions returned | 3 | 6 | 9 | 10 | 12 | 15 | 20 | 25 | 30 |
 |---|---|---|---|---|---|---|---|---|---|
 | LongMemEval `flat-bm25` | 66.1% | 78.0% | 81.5% | 83.3% | 85.1% | 85.7% | 90.8% | 93.2% | 96.1% |
 | Bamboo `memory.keyword` | 76.2% | 83.6% | 87.8% | 89.6% | 91.4% | 92.0% | 93.2% | 95.2% | 97.6% |
 | Bamboo `memory.recall` (hybrid, nomic) | 78.9% | 89.0% | 93.2% | 94.6% | 95.8% | 97.0% | 98.5% | 98.8% | 99.4% |
-| **Bamboo `memory.recall` (hybrid, EmbeddingGemma, the default)** | **82.1%** | **92.9%** | **95.5%** | **96.1%** | **97.3%** | **98.8%** | **100.0%** | **100.0%** | **100.0%** |
+| Bamboo `memory.recall` (hybrid, EmbeddingGemma, previous weights) | 82.1% | 92.9% | 95.5% | 96.1% | 97.3% | 98.8% | 100.0% | 100.0% | 100.0% |
+| **Bamboo `memory.recall` (hybrid, EmbeddingGemma, weighted fusion, the default)** | **83.0%** | **95.2%** | **97.9%** | **97.9%** | **98.2%** | **99.4%** | **99.7%** | **100.0%** | **100.0%** |
 
-The README chart plots the EmbeddingGemma hybrid. It leads `flat-bm25` by 12.2 to 16.4 points at every cut-off from 2 to 15 sessions and finds every question's evidence from 20 sessions on; the gap then narrows as BM25 approaches 100% (at 50 sessions every session is returned). The EmbeddingGemma rankings are the `run recall` rankings behind `results/p2a-embeddinggemma.json` (its held-out top-5 and top-10 values, 90.5% and 96.1%, are the ones here), with EmbeddingGemma run as its ONNX build through fastembed (`embed_local.py`); Ollama's build may differ slightly. `results/recall_by_k.json` has every cut-off from 1 to 30, computed by `recall_by_k.py --split heldout` from the same rankings, and `make_charts.py` reads the chart and the card from it.
+The README chart plots the EmbeddingGemma hybrid with the weighted fusion defaults. It leads `flat-bm25` by 13.1 to 17.3 points at every cut-off from 2 to 15 sessions and finds every question's evidence from 22 sessions on; the gap then narrows as BM25 approaches 100% (at 50 sessions every session is returned). Its rankings are the `recall_after` rankings behind `results/p2b-b2-fusion.json` (`--as-of-after-history`; held-out top-5 and top-10 values 92.3% and 97.9%). The previous-weights row is the `run recall` rankings behind `results/p2a-embeddinggemma.json` (90.5% and 96.1%), run without `as_of`. Both use EmbeddingGemma as its ONNX build through fastembed (`embed_local.py`); Ollama's build may differ slightly. `results/recall_by_k.json` has every cut-off from 1 to 30, computed by `recall_by_k.py --split heldout` from the same rankings, and `make_charts.py` reads the chart and the card from it.
 
 ## Choosing the default local embedding model
 
@@ -548,8 +549,11 @@ venv/bin/python recall_by_k.py /path/to/longmemeval out/corpus_session.jsonl res
   bm25_longmemeval=out/baseline_bm25_session.jsonl \
   bamboo_memory_keyword=out/bamboo_keyword_session.ranks.jsonl \
   bamboo_memory_recall_hybrid_nomic=out/bamboo_hybrid_nomic_session.ranks.jsonl \
-  bamboo_memory_recall_hybrid_embeddinggemma=out/gemma_recall.ranks.jsonl
+  bamboo_memory_recall_hybrid_embeddinggemma=out/gemma_recall.ranks.jsonl \
+  bamboo_memory_recall_weighted_embeddinggemma=out/fuse.ranks.jsonl
 ```
+
+`out/fuse.ranks.jsonl` is the defaults run from [Combining keywords and vectors](#combining-keywords-and-vectors) below.
 
 The other models: `BAAI/bge-base-en-v1.5`, `nomic-ai/nomic-embed-text-v1.5`, `onnx-community/embeddinggemma-2-ONNX`. `embed_local.py` saves progress every 2,000 texts and resumes if it is run again.
 

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="850" height="304" viewBox="0 0 850 304" role="img" aria-label="Bamboo benchmark results: 84.6% Answer accuracy, top 10 sessions (LongMemEval-S · DeepSeek); 91.0% Perfect memory (true evidence) (LongMemEval-S · same model); 96.1% Evidence in top 10, local semantic (LongMemEval-S · held-out); 70.9% Recall@5 at 1M tokens (LongMemEval-M); +22.7% Recall gain over BM25 (LongMemEval-M · 1M tokens); 1.6 ms Median query time (LongMemEval-S · 100K tokens)">
+<svg xmlns="http://www.w3.org/2000/svg" width="850" height="304" viewBox="0 0 850 304" role="img" aria-label="Bamboo benchmark results: 84.6% Answer accuracy, top 10 sessions (LongMemEval-S · DeepSeek); 91.0% Perfect memory (true evidence) (LongMemEval-S · same model); 97.9% Evidence in top 10, local semantic (LongMemEval-S · held-out); 70.9% Recall@5 at 1M tokens (LongMemEval-M); +22.7% Recall gain over BM25 (LongMemEval-M · 1M tokens); 1.6 ms Median query time (LongMemEval-S · 100K tokens)">
 <rect x="0.5" y="0.5" width="849" height="303" rx="12" fill="#191919" stroke="rgba(255,255,255,0.10)"/>
 <g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
 <text x="40" y="72" font-size="38" font-weight="600" fill="#efefef">84.6%</text>
@@ -9,7 +9,7 @@
 <text x="310" y="100" font-size="14" fill="#9c9c9c">Perfect memory (true evidence)</text>
 <text x="310" y="128" font-size="11" letter-spacing="1.2" fill="#9c9c9c">LONGMEMEVAL-S · SAME MODEL</text>
 <line x1="560" y1="32" x2="560" y2="140" stroke="#303030" stroke-width="1"/>
-<text x="580" y="72" font-size="38" font-weight="600" fill="#efefef">96.1%</text>
+<text x="580" y="72" font-size="38" font-weight="600" fill="#efefef">97.9%</text>
 <text x="580" y="100" font-size="14" fill="#9c9c9c">Evidence in top 10, local semantic</text>
 <text x="580" y="128" font-size="11" letter-spacing="1.2" fill="#9c9c9c">LONGMEMEVAL-S · HELD-OUT</text>
 <line x1="32" y1="152" x2="278" y2="152" stroke="#303030" stroke-width="1"/>
