@@ -875,16 +875,21 @@ async fn rank(
         frontier = next;
     }
 
-    // 4. Rank :Fact candidates.
-    let max_rrf = score.values().cloned().fold(0.0, f64::max);
-    let mut ranked: Vec<(VertexRecord, f64, f64)> = Vec::new();
+    // 4. Rank :Fact candidates. Relevance is relative to the best fact:
+    //    entities and other context vertices can collect more score than
+    //    any fact during expansion, and must not shrink every fact's share.
+    let mut facts: Vec<(VertexRecord, f64)> = Vec::new();
     for (id, s) in &score {
         let Some(v) = vis.get(id).await? else {
             continue;
         };
-        if !v.has_label(FACT_LABEL) {
-            continue;
+        if v.has_label(FACT_LABEL) {
+            facts.push((v, *s));
         }
+    }
+    let max_rrf = facts.iter().map(|(_, s)| *s).fold(0.0, f64::max);
+    let mut ranked: Vec<(VertexRecord, f64, f64)> = Vec::new();
+    for (v, s) in facts {
         let rrf_norm = if max_rrf > 0.0 { s / max_rrf } else { 0.0 };
         // Recency is closeness to the time asked about: the query's window
         // when it names one, the reference time otherwise.
@@ -897,7 +902,7 @@ async fn rank(
         if let Some(w) = admit.window {
             f += opts.w_time * w.proximity(v.valid_from, v.valid_to);
         }
-        ranked.push((v, f, *s));
+        ranked.push((v, f, s));
     }
     if intent.is_some_and(|t| t.prefer_latest) {
         prefer_latest(&mut ranked, opts.w_latest);

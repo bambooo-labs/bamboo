@@ -343,3 +343,35 @@ async fn bad_expansion_options_are_rejected() {
         assert!(err.is_err(), "{o}");
     }
 }
+
+#[tokio::test]
+async fn context_vertices_do_not_shrink_relevance() {
+    // An entity mentioned by every match collects more score during
+    // expansion than any fact; relevance is still relative to the best fact.
+    let e = engine().await;
+    let n = entity(&e, "Atlas").await;
+    for t in [
+        "deploy notes: Atlas rollout",
+        "deploy window for Atlas",
+        "Atlas deploy checklist",
+    ] {
+        let f = fact(&e, t).await;
+        link(&e, &alice(), &f, "MENTIONS", &n).await;
+    }
+    let top = |hops: i64| {
+        let e = &e;
+        async move {
+            let r = run(
+                e,
+                "CALL memory.recall('deploy Atlas', null, {hops: $h, entity_fanout: 0}) \
+                 YIELD score RETURN max(score) AS s",
+                &[("h", Value::Int(hops))],
+            )
+            .await;
+            r.rows[0][0].as_f64().unwrap()
+        }
+    };
+    let (alone, expanded) = (top(0).await, top(1).await);
+    assert!((alone - expanded).abs() < 1e-9, "{alone} vs {expanded}");
+    assert!((alone - 0.65).abs() < 1e-9, "{alone}");
+}
