@@ -1404,7 +1404,7 @@
         "tuning": {
           "recall_all@5": 92.77,
           "recall_all@10": 95.18,
-          "ndcg_any@10": 92.83,
+          "ndcg_any@10": 93.06,
           "n": 83
         }
       },
@@ -1548,7 +1548,7 @@
         "tuning": {
           "recall_all@5": 93.98,
           "recall_all@10": 100.0,
-          "ndcg_any@10": 94.38,
+          "ndcg_any@10": 94.45,
           "n": 83
         }
       },
@@ -1656,7 +1656,7 @@
         "tuning": {
           "recall_all@5": 92.77,
           "recall_all@10": 97.59,
-          "ndcg_any@10": 93.64,
+          "ndcg_any@10": 93.6,
           "n": 83
         }
       },
@@ -1878,7 +1878,7 @@
         "tuning": {
           "recall_all@5": 92.77,
           "recall_all@10": 97.59,
-          "ndcg_any@10": 93.23,
+          "ndcg_any@10": 93.2,
           "n": 83
         }
       },
@@ -2092,9 +2092,9 @@
         "w_vector": 1.0,
         "w_recency": 0.0,
         "tuning": {
-          "recall_all@5": 92.77,
+          "recall_all@5": 91.57,
           "recall_all@10": 95.18,
-          "ndcg_any@10": 92.65,
+          "ndcg_any@10": 92.63,
           "n": 83
         }
       },

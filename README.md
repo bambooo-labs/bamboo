@@ -132,9 +132,9 @@ We tested Bamboo on [LongMemEval](https://github.com/xiaowu0162/longmemeval), a 
 
 The chart shows how often Bamboo finds everything needed to answer, compared with the test's standard baseline (BM25). With meaning-based search running locally (EmbeddingGemma, the default model, no internet or API key needed), Bamboo's combined search stays 13 to 18 points ahead: it finds it all in the top 10 for **97.9%** of questions and in the top 15 for **99.4%**, against 83.3% and 85.7% for the baseline. Word search alone reached 89.6% in the top 10, measured before it gained stemming. These numbers are on the 336 questions kept aside for testing, with EmbeddingGemma run as its ONNX build through fastembed (`embed_local.py`), not through Ollama. With very long histories (about 1 million tokens) the gap grows: **70.9% against 57.8%** in the top 5.
 
-Meaning-based search runs on your own computer, with no internet or API key. We compared four local models on the same test and made the best one, EmbeddingGemma, the default. These are the share of questions where all the evidence is in the 10 best results (from 336 questions kept aside for testing; we chose the model on the others):
+Meaning-based search runs on your own computer, with no internet or API key. We compared four local models on the same test and made the best one, EmbeddingGemma, the default. These are the share of questions where all the evidence is in the 10 best results (from 336 questions kept aside for testing; we chose the model on the others). The models were compared before the current way of combining words and meaning, which brings EmbeddingGemma's 96.1% to the 97.9% above:
 
-| Local search model | Meaning only | Meaning + words (Bamboo's recall) | Time per question (4-core CPU) |
+| Local search model | Meaning only | Meaning + words (Bamboo's recall, previous weights) | Time per question (4-core CPU) |
 |---|---|---|---|
 | **EmbeddingGemma** (default) | **99.4%** | **96.1%** | 85 ms |
 | EmbeddingGemma 2 | 96.7% | 95.8% | 43 ms |

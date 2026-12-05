@@ -238,6 +238,17 @@ fn recall_weights_must_be_finite_and_non_negative() {
 }
 
 #[test]
+fn recall_needs_a_list_with_weight() {
+    let e = opts(&[
+        ("w_keyword", Value::Int(0)),
+        ("w_vector", Value::Float(0.0)),
+    ])
+    .unwrap_err();
+    assert_eq!(e.code(), "INVALID_ARGUMENT");
+    assert!(e.to_string().contains("w_keyword"), "{e}");
+}
+
+#[test]
 fn recall_options_reject_unknown_keys_and_non_maps() {
     let e = opts(&[("hop", Value::Int(1))]).unwrap_err();
     assert!(e.to_string().contains("unknown recall option `hop`"), "{e}");

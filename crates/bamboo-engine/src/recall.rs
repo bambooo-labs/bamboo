@@ -150,6 +150,20 @@ fn opt_usize(m: &BTreeMap<String, Value>, k: &str, default: usize) -> Result<usi
     }
 }
 
+/// 1-based ranks in a score-sorted list, with tied scores sharing a rank
+/// ("1224"), as [`weighted_rrf_scored`] counts them.
+fn shared_ranks(list: &[(ObjectId, f64)]) -> HashMap<ObjectId, usize> {
+    let mut rank = 0;
+    let mut out = HashMap::with_capacity(list.len());
+    for (i, (id, s)) in list.iter().enumerate() {
+        if i == 0 || list[i - 1].1 != *s {
+            rank = i + 1;
+        }
+        out.insert(*id, rank);
+    }
+    out
+}
+
 /// A finite, non-negative number (ranking weights and the half-life). A
 /// negative weight would invert its signal and a non-finite one would turn
 /// every score into NaN, silently scrambling the ranking.
@@ -235,6 +249,13 @@ impl RecallOptions {
                 )))
             }
         };
+        let w_keyword = opt_f64(m, "w_keyword", d.weights.w_keyword)?;
+        let w_vector = opt_f64(m, "w_vector", d.weights.w_vector)?;
+        if w_keyword == 0.0 && w_vector == 0.0 {
+            return Err(BambooError::InvalidArgument(
+                "options `w_keyword` and `w_vector` cannot both be 0".into(),
+            ));
+        }
         Ok(RecallOptions {
             k_kw: opt_usize(m, "k_kw", if k > 0 { k } else { d.k_kw })?,
             k_vec: opt_usize(m, "k_vec", if k > 0 { k } else { d.k_vec })?,
@@ -249,8 +270,8 @@ impl RecallOptions {
                 w_recency: opt_f64(m, "w_recency", d.weights.w_recency)?,
                 w_confidence: opt_f64(m, "w_confidence", d.weights.w_confidence)?,
                 half_life_days: opt_f64(m, "half_life_days", d.weights.half_life_days)?,
-                w_keyword: opt_f64(m, "w_keyword", d.weights.w_keyword)?,
-                w_vector: opt_f64(m, "w_vector", d.weights.w_vector)?,
+                w_keyword,
+                w_vector,
                 rrf_k: opt_f64(m, "rrf_k", d.weights.rrf_k)?,
             },
             vector_model: d.vector_model,
@@ -779,26 +800,21 @@ async fn rank(
     let mut vis = Visible::new(kv, scope, admit);
     let bm_top = vis.top_visible(bm_all, opts.k_kw).await?;
     let vec_top = vis.top_visible(vec_all, opts.k_vec).await?;
-    let bm_ids: Vec<ObjectId> = bm_top.iter().map(|x| x.0).collect();
-    let vec_ids: Vec<ObjectId> = vec_top.iter().map(|x| x.0).collect();
-    let bm_rank: HashMap<ObjectId, usize> = bm_ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (*id, i + 1))
-        .collect();
-    let vec_rank: HashMap<ObjectId, usize> = vec_ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (*id, i + 1))
-        .collect();
+    // Reported ranks follow fusion: tied scores share a rank.
+    let bm_rank = shared_ranks(&bm_top);
+    let vec_rank = shared_ranks(&vec_top);
 
-    // 2. Weighted RRF on the shared UUIDv7.
+    // 2. Weighted RRF on the shared UUIDv7. When every list that returned
+    //    something has weight 0 (`w_keyword: 0` without a query vector, say),
+    //    those lists count equally rather than the recall coming back empty.
     let w = &opts.weights;
+    let (mut w_kw, mut w_vec) = (w.w_keyword, w.w_vector);
+    let weight_of = |list: &[(ObjectId, f64)], w: f64| if list.is_empty() { 0.0 } else { w };
+    if weight_of(&bm_top, w_kw) == 0.0 && weight_of(&vec_top, w_vec) == 0.0 {
+        (w_kw, w_vec) = (1.0, 1.0);
+    }
     let fused = weighted_rrf_scored(
-        &[
-            (bm_top.as_slice(), w.w_keyword),
-            (vec_top.as_slice(), w.w_vector),
-        ],
+        &[(bm_top.as_slice(), w_kw), (vec_top.as_slice(), w_vec)],
         w.rrf_k,
     );
     let mut score: HashMap<ObjectId, f64> = fused.iter().cloned().collect();
