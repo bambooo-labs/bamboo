@@ -214,7 +214,7 @@ async fn a_fact_reached_through_entities_gains_once() {
 async fn only_the_top_seeds_cross_entities() {
     let e = engine().await;
     let n = entity(&e, "Dana").await;
-    // "garden" matches three facts; the one ranked third mentions Dana.
+    // "garden" matches three facts; the one ranked second mentions Dana.
     let mut seeds = Vec::new();
     for t in [
         "garden garden garden plans",
@@ -224,13 +224,14 @@ async fn only_the_top_seeds_cross_entities() {
         seeds.push(fact(&e, t).await);
     }
     let other = fact(&e, "Dana lent me a ladder").await;
-    link(&e, &alice(), &seeds[2], "MENTIONS", &n).await;
+    link(&e, &alice(), &seeds[1], "MENTIONS", &n).await;
     link(&e, &alice(), &other, "MENTIONS", &n).await;
+    // The default (2) crosses from the top two.
     let r = recall(&e, "garden", &[]).await;
-    assert_eq!(r[2].0, "the garden needs water and soil and sun", "{r:?}");
+    assert_eq!(r[1].0, "garden garden notes", "{r:?}");
     assert!(texts(&r).contains(&"Dana lent me a ladder"));
-    let two = recall(&e, "garden", &[("entity_seeds", Value::Int(2))]).await;
-    assert!(!texts(&two).contains(&"Dana lent me a ladder"), "{two:?}");
+    let one = recall(&e, "garden", &[("entity_seeds", Value::Int(1))]).await;
+    assert!(!texts(&one).contains(&"Dana lent me a ladder"), "{one:?}");
 }
 
 #[tokio::test]
@@ -308,7 +309,7 @@ async fn without_entities_ranking_is_unchanged() {
     for q in ["deploy", "friday", "team lunch"] {
         for hops in [0, 1, 2] {
             let h = ("hops", Value::Int(hops));
-            let on = recall(&e, q, &[h.clone()]).await;
+            let on = recall(&e, q, std::slice::from_ref(&h)).await;
             let off = recall(&e, q, &[h, ("entity_fanout", Value::Int(0))]).await;
             assert_eq!(on, off, "query {q:?}, hops {hops}");
         }

@@ -121,7 +121,7 @@ struct Args {
     /// `memory.recall` score kept per expansion hop (engine default 0.5).
     #[arg(long)]
     hop_decay: Option<f64>,
-    /// `memory.recall` busiest entity crossed in one hop (engine default 8;
+    /// `memory.recall` busiest entity crossed in one hop (engine default 4;
     /// 0 turns crossing off).
     #[arg(long)]
     entity_fanout: Option<usize>,
@@ -129,7 +129,7 @@ struct Args {
     /// an entity gains (engine default 0.05).
     #[arg(long)]
     entity_decay: Option<f64>,
-    /// `memory.recall` top seeds that cross entities (engine default 3).
+    /// `memory.recall` top seeds that cross entities (engine default 2).
     #[arg(long)]
     entity_seeds: Option<usize>,
     /// Only the first N questions.
@@ -171,6 +171,21 @@ struct Ranked {
     scores: Vec<f64>,
     ingest_ms: f64,
     query_ms: f64,
+    /// What `--entities` extracted for this question; absent without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entities: Option<Extracted>,
+}
+
+/// The harness's own entity extraction for one question, reported apart
+/// from recall so a gain can be traced to it.
+#[derive(Debug, Default, Serialize)]
+struct Extracted {
+    /// Distinct names kept (each in at least two documents).
+    names: usize,
+    /// `MENTIONS` edges written.
+    links: usize,
+    /// Documents that mention at least one kept name.
+    linked_ids: Vec<String>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -349,9 +364,11 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
             .await
             .with_context(|| format!("ingesting question {}", q.question_id))?;
     }
-    if args.entities {
-        link_entities(&q, &run).await?;
-    }
+    let entities = if args.entities {
+        Some(link_entities(&q, &run).await?)
+    } else {
+        None
+    };
     let ingest_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     // 2. Query.
@@ -449,12 +466,13 @@ async fn rank_question(q: Question, args: &Args, emb: Option<&Embeddings>) -> Re
         scores,
         ingest_ms,
         query_ms,
+        entities,
     })
 }
 
 /// Create one `:Entity` per name the question's documents share and link
 /// each document to the names it mentions.
-async fn link_entities<F, Fut>(q: &Question, run: &F) -> Result<()>
+async fn link_entities<F, Fut>(q: &Question, run: &F) -> Result<Extracted>
 where
     F: Fn(&str, BTreeMap<String, Value>) -> Fut,
     Fut: std::future::Future<Output = bamboo_core::error::Result<bamboo_engine::QueryResponse>>,
@@ -481,8 +499,19 @@ where
             }
         }
     }
+    let extracted = Extracted {
+        names: first.len(),
+        links: links.len(),
+        linked_ids: q
+            .docs
+            .iter()
+            .zip(&per_doc)
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(d, _)| d.id.clone())
+            .collect(),
+    };
     if links.is_empty() {
-        return Ok(());
+        return Ok(extracted);
     }
     let names = first
         .into_iter()
@@ -510,7 +539,7 @@ where
     )
     .await
     .with_context(|| format!("linking entities for question {}", q.question_id))?;
-    Ok(())
+    Ok(extracted)
 }
 
 #[cfg(test)]
@@ -623,6 +652,10 @@ mod tests {
         assert_eq!(linked.ranked_ids.first().map(String::as_str), Some("s1"));
         assert!(linked.ranked_ids.contains(&"s2".to_string()), "{linked:?}");
         assert!(!linked.ranked_ids.contains(&"s3".to_string()));
+        assert!(plain.entities.is_none());
+        let x = linked.entities.as_ref().unwrap();
+        assert_eq!((x.names, x.links), (1, 2), "{x:?}");
+        assert_eq!(x.linked_ids, ["s1", "s2"]);
         // Crossing turned off: the entity is a dead end again.
         a.entity_fanout = Some(0);
         a.n_seed = Some(4);

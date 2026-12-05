@@ -108,11 +108,11 @@ pub const DEFAULT_W_TIME: f64 = 0.2;
 /// on the tuning questions; pass `w_latest` to turn it on.
 pub const DEFAULT_W_LATEST: f64 = 0.0;
 /// Default `entity_fanout`.
-pub const DEFAULT_ENTITY_FANOUT: usize = 8;
+pub const DEFAULT_ENTITY_FANOUT: usize = 4;
 /// Default `entity_decay`.
 pub const DEFAULT_ENTITY_DECAY: f64 = 0.05;
 /// Default `entity_seeds`.
-pub const DEFAULT_ENTITY_SEEDS: usize = 3;
+pub const DEFAULT_ENTITY_SEEDS: usize = 2;
 
 impl Default for RecallOptions {
     fn default() -> Self {
@@ -851,11 +851,11 @@ async fn rank(
                 );
             }
             for e in entities {
-                if !entity_facts.contains_key(&e) {
-                    let facts =
+                if let std::collections::hash_map::Entry::Vacant(slot) = entity_facts.entry(e) {
+                    slot.insert(
                         facts_of_entity(kv, &mut vis, admit, &e, opts.entity_fanout, budget)
-                            .await?;
-                    entity_facts.insert(e, facts);
+                            .await?,
+                    );
                 }
                 let Some(Some(facts)) = entity_facts.get(&e) else {
                     continue;
@@ -868,7 +868,7 @@ async fn rank(
             }
         }
         let mut bridged: Vec<(ObjectId, f64)> = bridged.into_iter().collect();
-        bridged.sort_by(|a, b| a.0.cmp(&b.0));
+        bridged.sort_by_key(|a| a.0);
         for (f, gain) in bridged {
             reach(&mut score, &mut distance, &mut next, f, level, gain);
         }
