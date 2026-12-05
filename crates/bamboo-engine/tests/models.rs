@@ -126,10 +126,14 @@ async fn store(e: &Engine, text: &str, v: [f32; 4]) {
 
 /// Recall by meaning only: the query shares no word with the payment fact.
 async fn recall(e: &Engine) -> Result<Vec<String>> {
+    recall_q(e, "checkout trouble").await
+}
+
+async fn recall_q(e: &Engine, q: &str) -> Result<Vec<String>> {
     let r = exec(
         e,
         "CALL memory.recall($q, null, {hops: 0}) YIELD text RETURN text",
-        &[("q", Value::String("checkout trouble".into()))],
+        &[("q", Value::String(q.into()))],
     )
     .await?;
     Ok(r.rows
@@ -355,8 +359,10 @@ async fn long_memories_are_found_by_their_last_piece() {
     assert!(keys.len() > 3, "{keys:?}");
     assert!(keys.iter().any(|k| k.ends_with("/001")), "{keys:?}");
 
-    // The long memory ranks first, once, on the strength of its last piece.
-    let found = recall(&e).await.unwrap();
+    // The long memory ranks first, once, on the strength of its last piece:
+    // the query embeds like that piece ("card") and shares no word with
+    // either memory.
+    let found = recall_q(&e, "cardholder trouble").await.unwrap();
     assert_eq!(found.first(), Some(&text));
     assert_eq!(found.iter().filter(|t| **t == text).count(), 1);
     let ids = vector_only(&e).await.unwrap();

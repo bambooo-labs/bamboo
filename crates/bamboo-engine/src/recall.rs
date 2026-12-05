@@ -8,11 +8,15 @@
 //!    SIMD `int8` scan over `VEC/`. Each branch keeps its top-k *visible*
 //!    candidates — scope and temporal filters are applied before ranking so
 //!    hidden objects never influence results.
-//! 2. **RRF** fusion on the shared UUIDv7.
+//! 2. **Weighted RRF** fusion on the shared UUIDv7: an item at rank `r` of a
+//!    list gains `w / (k + r)`, with the vector list weighted three times
+//!    the keyword list and `k = 60` by default. Tied scores share a rank.
 //! 3. **Expansion**: 1..=2 hops over `AO/`/`AI/` from the top `n_seed`
 //!    seeds, skipping edges whose 17-byte hop header fails the temporal filter.
-//! 4. **Rank**: `0.65·rrf̂ + 0.20·recency + 0.15·confidence` over `:Fact`
-//!    candidates, attaching entity context and `(:Episode)` provenance.
+//! 4. **Rank**: `0.65·rrf̂` over `:Fact` candidates (recency and confidence
+//!    are explicit options, 0 by default, and otherwise only break ties:
+//!    higher confidence, then the newer fact), attaching entity context and
+//!    `(:Episode)` provenance.
 //!    When the query names a time ([`bamboo_index::timephrase`]: "last
 //!    month", "two weeks ago", "before the migration"), facts whose valid
 //!    interval overlaps that window are admitted even if superseded since, and
@@ -32,7 +36,7 @@ use bamboo_core::keys::{ivf_list_prefix, Key, P_VECTOR};
 use bamboo_core::model::{format_micros, Micros, TemporalFilter, Value, VertexRecord};
 use bamboo_core::{ObjectId, ScopeSet};
 use bamboo_index::bm25::{query_terms, query_terms_version, Bm25Accumulator, Bm25Params};
-use bamboo_index::fusion::{final_score, rrf, RankWeights, RRF_K};
+use bamboo_index::fusion::{final_score, weighted_rrf_scored, RankWeights};
 use bamboo_index::timephrase::{self, TimeIntent, TimeWindow};
 use bamboo_index::vector::{encoded_model, QuantizedVec};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -79,10 +83,11 @@ pub struct RecallOptions {
     pub w_latest: f64,
 }
 
-/// Default `w_time`.
-pub const DEFAULT_W_TIME: f64 = 0.3;
-/// Default `w_latest`.
-pub const DEFAULT_W_LATEST: f64 = 0.05;
+/// Default `w_time` (re-tuned with weighted fusion).
+pub const DEFAULT_W_TIME: f64 = 0.2;
+/// Default `w_latest`: off. Ranking the newest fact first scored no better
+/// on the tuning questions; pass `w_latest` to turn it on.
+pub const DEFAULT_W_LATEST: f64 = 0.0;
 
 impl Default for RecallOptions {
     fn default() -> Self {
@@ -114,6 +119,20 @@ fn opt_usize(m: &BTreeMap<String, Value>, k: &str, default: usize) -> Result<usi
             other.type_name()
         ))),
     }
+}
+
+/// 1-based ranks in a score-sorted list, with tied scores sharing a rank
+/// ("1224"), as [`weighted_rrf_scored`] counts them.
+fn shared_ranks(list: &[(ObjectId, f64)]) -> HashMap<ObjectId, usize> {
+    let mut rank = 0;
+    let mut out = HashMap::with_capacity(list.len());
+    for (i, (id, s)) in list.iter().enumerate() {
+        if i == 0 || list[i - 1].1 != *s {
+            rank = i + 1;
+        }
+        out.insert(*id, rank);
+    }
+    out
 }
 
 /// A finite, non-negative number (ranking weights and the half-life). A
@@ -150,7 +169,7 @@ impl RecallOptions {
                 )))
             }
         };
-        const KNOWN: [&str; 16] = [
+        const KNOWN: [&str; 19] = [
             "k_kw",
             "k_vec",
             "n_seed",
@@ -163,6 +182,9 @@ impl RecallOptions {
             "w_recency",
             "w_confidence",
             "half_life_days",
+            "w_keyword",
+            "w_vector",
+            "rrf_k",
             "k",
             "time_phrases",
             "w_time",
@@ -194,6 +216,13 @@ impl RecallOptions {
                 )))
             }
         };
+        let w_keyword = opt_f64(m, "w_keyword", d.weights.w_keyword)?;
+        let w_vector = opt_f64(m, "w_vector", d.weights.w_vector)?;
+        if w_keyword == 0.0 && w_vector == 0.0 {
+            return Err(BambooError::InvalidArgument(
+                "options `w_keyword` and `w_vector` cannot both be 0".into(),
+            ));
+        }
         Ok(RecallOptions {
             k_kw: opt_usize(m, "k_kw", if k > 0 { k } else { d.k_kw })?,
             k_vec: opt_usize(m, "k_vec", if k > 0 { k } else { d.k_vec })?,
@@ -208,6 +237,9 @@ impl RecallOptions {
                 w_recency: opt_f64(m, "w_recency", d.weights.w_recency)?,
                 w_confidence: opt_f64(m, "w_confidence", d.weights.w_confidence)?,
                 half_life_days: opt_f64(m, "half_life_days", d.weights.half_life_days)?,
+                w_keyword,
+                w_vector,
+                rrf_k: opt_f64(m, "rrf_k", d.weights.rrf_k)?,
             },
             vector_model: d.vector_model,
             ivf: None,
@@ -731,21 +763,23 @@ async fn rank(
     let mut vis = Visible::new(kv, scope, admit);
     let bm_top = vis.top_visible(bm_all, opts.k_kw).await?;
     let vec_top = vis.top_visible(vec_all, opts.k_vec).await?;
-    let bm_ids: Vec<ObjectId> = bm_top.iter().map(|x| x.0).collect();
-    let vec_ids: Vec<ObjectId> = vec_top.iter().map(|x| x.0).collect();
-    let bm_rank: HashMap<ObjectId, usize> = bm_ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (*id, i + 1))
-        .collect();
-    let vec_rank: HashMap<ObjectId, usize> = vec_ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (*id, i + 1))
-        .collect();
+    // Reported ranks follow fusion: tied scores share a rank.
+    let bm_rank = shared_ranks(&bm_top);
+    let vec_rank = shared_ranks(&vec_top);
 
-    // 2. RRF on the shared UUIDv7.
-    let fused = rrf(&[bm_ids.as_slice(), vec_ids.as_slice()], RRF_K);
+    // 2. Weighted RRF on the shared UUIDv7. When every list that returned
+    //    something has weight 0 (`w_keyword: 0` without a query vector, say),
+    //    those lists count equally rather than the recall coming back empty.
+    let w = &opts.weights;
+    let (mut w_kw, mut w_vec) = (w.w_keyword, w.w_vector);
+    let weight_of = |list: &[(ObjectId, f64)], w: f64| if list.is_empty() { 0.0 } else { w };
+    if weight_of(&bm_top, w_kw) == 0.0 && weight_of(&vec_top, w_vec) == 0.0 {
+        (w_kw, w_vec) = (1.0, 1.0);
+    }
+    let fused = weighted_rrf_scored(
+        &[(bm_top.as_slice(), w_kw), (vec_top.as_slice(), w_vec)],
+        w.rrf_k,
+    );
     let mut score: HashMap<ObjectId, f64> = fused.iter().cloned().collect();
     let mut distance: HashMap<ObjectId, u32> = fused.iter().map(|(id, _)| (*id, 0)).collect();
 
@@ -806,7 +840,13 @@ async fn rank(
     if intent.is_some_and(|t| t.prefer_latest) {
         prefer_latest(&mut ranked, opts.w_latest);
     }
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.id.cmp(&b.0.id)));
+    // Ties: higher confidence, then the newer fact.
+    ranked.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then(b.0.confidence.total_cmp(&a.0.confidence))
+            .then(b.0.valid_from.cmp(&a.0.valid_from))
+            .then(a.0.id.cmp(&b.0.id))
+    });
     let candidates = ranked.len();
 
     // 5. Context + provenance, then greedy token packing. A memory linked
