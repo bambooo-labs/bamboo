@@ -322,11 +322,26 @@ async fn c_entity_context_and_graph_expansion() {
         vec!["Alex".to_string(), "checkout-api".to_string()]
     );
     assert_eq!(top.sources, vec!["jira://OPS-482".to_string()]);
-    // hops = 1 reaches only context vertices, not sibling facts.
+    // hops = 1 crosses the entity Alex (linked to few facts) to Alex's
+    // other facts, with a small share of the seed's score.
+    let f5 = r
+        .hits
+        .iter()
+        .find(|h| h.record.id == c.f5)
+        .expect("fact reached through the entity");
+    assert_eq!(f5.via(), vec!["graph"]);
+    assert!(f5.score < top.score);
+    // Without entity crossing, hops = 1 reaches only context vertices.
+    let opts = RecallOptions {
+        entity_fanout: 0,
+        ..RecallOptions::default()
+    };
+    let r = run(snap.as_ref(), "ERR_504", None, opts).await;
     assert!(!ids(&r).contains(&c.f5));
     // hops = 2: ERR_504 fact -> Alex -> "Alex owns the on-call rotation".
     let opts = RecallOptions {
         hops: 2,
+        entity_fanout: 0,
         ..RecallOptions::default()
     };
     let r = run(snap.as_ref(), "ERR_504", None, opts).await;
