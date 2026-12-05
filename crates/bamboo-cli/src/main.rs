@@ -528,6 +528,10 @@ async fn run_front_ends(
         }
         _ => None,
     };
+    if let Some(o) = &oidc {
+        // Read the provider's configuration now, not on the first sign-in.
+        let _ = o.discovery_now();
+    }
     // Hourly cleanup of spent sign-in codes and never-used clients.
     let gc = oauth.as_ref().map(|o| o.spawn_gc());
     let tls = if cfg.gateway.tls() {
@@ -666,12 +670,7 @@ async fn run(cli: Cli) -> Result<()> {
             let backend = storage(&cfg).await?;
             let cache = cache(&cfg).await?;
             let (listener, addr) = bind(&listen).await?;
-            let endpoint = if cfg.gateway.advertise_endpoint.is_empty() {
-                let scheme = if mutual_tls(&cfg) { "https" } else { "http" };
-                format!("{scheme}://{addr}")
-            } else {
-                cfg.gateway.advertise_endpoint.clone()
-            };
+            let endpoint = advertised_endpoint(&cfg, addr)?;
             bamboo_storage::lease::ensure_catalog(&backend.store, &cfg.engine.partitions).await?;
             let engine = Arc::new(with_embedder(
                 Engine::open_writers(
@@ -1378,6 +1377,29 @@ fn mutual_tls(cfg: &BambooConfig) -> bool {
     cfg.gateway.tls() && !cfg.gateway.tls_client_ca.trim().is_empty()
 }
 
+/// The endpoint a writer records in its lease for gateways to reach it:
+/// `gateway.advertise_endpoint`, or its listen address. Under mutual TLS
+/// gateways check the name in the writer's certificate against that
+/// endpoint, and a wildcard address such as `0.0.0.0` can be in no
+/// certificate, so it must be set then.
+fn advertised_endpoint(cfg: &BambooConfig, addr: std::net::SocketAddr) -> Result<String> {
+    let set = cfg.gateway.advertise_endpoint.trim();
+    if !set.is_empty() {
+        return Ok(set.to_string());
+    }
+    if !mutual_tls(cfg) {
+        return Ok(format!("http://{addr}"));
+    }
+    if addr.ip().is_unspecified() {
+        bail!(
+            "with mutual TLS, set gateway.advertise_endpoint (BAMBOO_ADVERTISE_ENDPOINT) to the \
+             https:// address gateways use for this writer, with the name in its certificate; \
+             it listens on {addr}, which no certificate can name"
+        );
+    }
+    Ok(format!("https://{addr}"))
+}
+
 /// The gateway's side of service TLS: present its certificate to engines
 /// and trust only engine certificates the CA signed.
 fn service_tls(
@@ -1446,6 +1468,31 @@ mod tests {
         assert_eq!(partitions_or_all(&cfg, &["p2".into()]).unwrap(), vec!["p2"]);
         let e = partitions_or_all(&cfg, &["p2".into(), "p9".into()]).unwrap_err();
         assert!(e.to_string().contains("`p9`"), "{e}");
+    }
+
+    #[test]
+    fn writers_under_mutual_tls_need_a_nameable_endpoint() {
+        let addr = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let mut cfg = BambooConfig::in_memory();
+        assert_eq!(
+            advertised_endpoint(&cfg, addr("0.0.0.0:7000")).unwrap(),
+            "http://0.0.0.0:7000"
+        );
+        cfg.gateway.tls_cert = "cert.pem".into();
+        cfg.gateway.tls_key = "key.pem".into();
+        cfg.gateway.tls_client_ca = "ca.pem".into();
+        let e = advertised_endpoint(&cfg, addr("0.0.0.0:7000")).unwrap_err();
+        assert!(e.to_string().contains("advertise_endpoint"), "{e}");
+        assert!(advertised_endpoint(&cfg, addr("[::]:7000")).is_err());
+        assert_eq!(
+            advertised_endpoint(&cfg, addr("10.0.0.5:7000")).unwrap(),
+            "https://10.0.0.5:7000"
+        );
+        cfg.gateway.advertise_endpoint = " https://writer.internal:7000 ".into();
+        assert_eq!(
+            advertised_endpoint(&cfg, addr("0.0.0.0:7000")).unwrap(),
+            "https://writer.internal:7000"
+        );
     }
 
     #[test]

@@ -571,12 +571,13 @@ pub async fn grant(
 }
 
 /// The company provider's sign-in page, when company sign-in is on (its
-/// issuer if the provider cannot be reached yet).
+/// issuer while the provider's configuration is not known yet). Never waits
+/// on the provider, so token sign-in works when it is down.
 async fn company_page(st: &AppState) -> Option<String> {
     let oidc = st.oidc.as_ref()?;
-    Some(match oidc.discovery().await {
-        Ok(d) => d.authorization_endpoint,
-        Err(_) => oidc.config().issuer.clone(),
+    Some(match oidc.discovery_now() {
+        Some(d) => d.authorization_endpoint,
+        None => oidc.config().issuer.clone(),
     })
 }
 

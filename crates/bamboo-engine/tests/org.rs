@@ -192,6 +192,22 @@ async fn a_sub_team_inherits_its_parent_not_the_reverse() {
         vec!["db notes: vacuum at night", "eng notes: all hands friday"]
     );
     assert_eq!(seen(&e, "grandchild-member").await.len(), 3);
+    // EXPLAIN shows the inherited teams the scan admits too.
+    let plan = e
+        .plan(
+            &ScopeSet::new("child-member"),
+            &QueryRequest {
+                query: "MATCH (f:Fact) RETURN f".into(),
+                ..QueryRequest::default()
+            },
+        )
+        .await
+        .unwrap()
+        .explain();
+    assert!(
+        plan.contains(r#"teams={"eng-db"}, inherited={"eng"}"#),
+        "{plan}"
+    );
 
     // Inheritance is for reading: publishing to the parent needs membership.
     let err = run(
@@ -313,6 +329,46 @@ async fn the_team_tree_rejects_cycles_and_unknown_teams() {
     )
     .await;
     assert_eq!(r.rows.len(), 3);
+}
+
+#[tokio::test]
+async fn moving_a_team_counts_its_sub_teams_toward_the_depth_limit() {
+    // Two chains of 20; hanging one under the other's leaf would make 40
+    // levels, beyond the limit of 32.
+    let e = engine().await;
+    for chain in ["a", "b"] {
+        team(&e, &format!("{chain}0"), None).await;
+        for i in 1..20 {
+            team(
+                &e,
+                &format!("{chain}{i}"),
+                Some(&format!("{chain}{}", i - 1)),
+            )
+            .await;
+        }
+    }
+    let err = run(
+        &e,
+        &admin(),
+        "CALL org.setTeam('b0', 'a19') YIELD team RETURN team",
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, BambooError::InvalidArgument(_)), "{err:?}");
+    // A short subtree still fits: b15..b19 is 5 levels under a19 (25 deep).
+    team(&e, "b15", Some("a19")).await;
+    // Nothing deeper than the limit was written, so a cycle cannot hide
+    // beyond it: moving a19 under b19 (now inside it) is refused.
+    let err = run(
+        &e,
+        &admin(),
+        "CALL org.setTeam('a0', 'b19') YIELD team RETURN team",
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, BambooError::InvalidArgument(_)), "{err:?}");
 }
 
 #[tokio::test]

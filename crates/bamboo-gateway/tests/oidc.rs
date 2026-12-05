@@ -153,6 +153,10 @@ fn oidc_config(idp: &Idp) -> OidcConfig {
 }
 
 async fn bamboo(idp: &Idp) -> axum::Router {
+    bamboo_with(oidc_config(idp)).await
+}
+
+async fn bamboo_with(oidc: OidcConfig) -> axum::Router {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let c = BambooConfig::in_memory();
     let e = Engine::open_writers(
@@ -196,7 +200,7 @@ async fn bamboo(idp: &Idp) -> axum::Router {
         metrics: Arc::new(Metrics::default()),
         embedder: None,
         oauth: Some(Arc::new(OAuth::new(store, PUBLIC, false))),
-        oidc: Some(Arc::new(Oidc::new(oidc_config(idp)).unwrap())),
+        oidc: Some(Arc::new(Oidc::new(oidc).unwrap())),
     })
 }
 
@@ -524,4 +528,75 @@ async fn id_tokens_are_checked() {
     assert!(oidc.verify("not-a-jwt", "n1", t).await.is_err());
     assert!(base64url_decode("a").is_none());
     assert_eq!(base64url_decode("aGk").unwrap(), b"hi");
+}
+
+#[tokio::test]
+async fn the_sign_in_page_does_not_wait_for_the_provider() {
+    // A provider that accepts connections and never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = bamboo_with(OidcConfig {
+        issuer: format!("http://{}", silent.local_addr().unwrap()),
+        client_id: CLIENT.into(),
+        ..OidcConfig::default()
+    })
+    .await;
+    let query = oauth_request(&app).await;
+    for _ in 0..2 {
+        let r = tokio::time::timeout(
+            Duration::from_secs(3),
+            send(
+                &app,
+                "GET",
+                &format!("/oauth/authorize?{query}"),
+                String::new(),
+                None,
+            ),
+        )
+        .await
+        .expect("the page waited for the provider");
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert!(r.body.contains("Sign in with your company account"));
+    }
+    drop(silent);
+}
+
+#[tokio::test]
+async fn a_failed_discovery_is_remembered_briefly() {
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let oidc = Oidc::new(OidcConfig {
+        issuer,
+        client_id: CLIENT.into(),
+        ..OidcConfig::default()
+    })
+    .unwrap();
+    let first = oidc.discovery().await.unwrap_err();
+    let again = oidc.discovery().await.unwrap_err();
+    assert_eq!(first.to_string(), again.to_string());
+}
+
+#[tokio::test]
+async fn starting_sign_ins_is_limited_per_address() {
+    let idp = provider().await;
+    let app = bamboo(&idp).await;
+    let query = oauth_request(&app).await;
+    let start = |from: [u8; 4]| {
+        let mut req = axum::http::Request::builder()
+            .uri(format!("/oauth/oidc/start?{query}"))
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                from, 4000,
+            ))));
+        let app = app.clone();
+        async move { app.oneshot(req).await.unwrap().status().as_u16() }
+    };
+    for _ in 0..10 {
+        assert_eq!(start([10, 0, 0, 1]).await, 303);
+    }
+    assert_eq!(start([10, 0, 0, 1]).await, 429);
+    // Another address has its own budget.
+    assert_eq!(start([10, 0, 0, 2]).await, 303);
 }

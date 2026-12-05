@@ -1714,8 +1714,6 @@ impl<'a> Executor<'a> {
             .collect())
     }
 
-    /// `memory.audit(options)`: committed writes visible to the caller
-    /// (every write for an administrator, otherwise their own), newest first.
     /// `org.*`: the team tree and memberships under `MB/` (administrators only).
     async fn call_org(
         &mut self,
@@ -1789,6 +1787,8 @@ impl<'a> Executor<'a> {
         Ok(rows)
     }
 
+    /// `memory.audit(options)`: committed writes visible to the caller
+    /// (every write for an administrator, otherwise their own), newest first.
     async fn call_audit(
         &mut self,
         a: &[RtValue],

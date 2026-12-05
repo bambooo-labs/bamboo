@@ -421,6 +421,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_calls_are_charged_to_team_quotas() {
+        // The gRPC front end charges the same quotas as HTTP.
+        let gw = bamboo_core::config::GatewayConfig {
+            allow_anonymous: false,
+            tokens: vec![bamboo_core::config::TokenConfig {
+                token: "t-sre".into(),
+                principal: "alice".into(),
+                teams: vec!["sre".into()],
+                company: false,
+                admin: false,
+                partitions: vec![],
+            }],
+            team_quotas: vec![bamboo_core::config::TeamQuota {
+                team: "sre".into(),
+                requests_per_minute: 1,
+            }],
+            ..Default::default()
+        };
+        let s = svc(GrpcAuth::Users(Arc::new(Authenticator::from_config(&gw))));
+        let c = s.caller(Some("Bearer t-sre"), None, None).await.unwrap();
+        assert_eq!(c.scope.principal, "alice");
+        let e = s
+            .caller(Some("Bearer t-sre"), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "RATE_LIMITED");
+    }
+
+    #[tokio::test]
     async fn internal_auth_requires_the_engine_token() {
         let s = svc(GrpcAuth::Internal {
             engine_token: "eng".into(),

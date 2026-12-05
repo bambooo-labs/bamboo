@@ -20,7 +20,7 @@
 //! once; the keys are read again when a token names a key id not seen yet.
 
 use crate::http::AppState;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use bamboo_core::config::OidcConfig;
@@ -31,7 +31,8 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Deserialize;
 use serde_json::Value as J;
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 /// Clock difference allowed when checking `exp` and `iat`, in seconds.
@@ -61,9 +62,28 @@ enum Jwk {
 pub struct Oidc {
     cfg: OidcConfig,
     http: reqwest::Client,
-    discovery: Mutex<Option<Discovery>>,
+    discovery: Mutex<Cached>,
     keys: Mutex<HashMap<String, Jwk>>,
+    /// Sign-ins started per address: each writes a pending login to the bucket.
+    starts: crate::limit::Limiter,
 }
+
+/// The provider's configuration as last read: a success is kept for
+/// [`DISCOVERY_TTL`], a failure for [`DISCOVERY_RETRY`], so an unreachable
+/// provider is asked at most that often rather than on every request.
+#[derive(Default)]
+struct Cached {
+    value: Option<(Discovery, Instant)>,
+    failed: Option<(BambooError, Instant)>,
+}
+
+/// How long the provider's configuration is trusted before it is read again.
+pub const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
+/// How long a failed read is remembered before the provider is asked again.
+pub const DISCOVERY_RETRY: Duration = Duration::from_secs(30);
+/// Sign-ins an address may start at once, then one more every few seconds.
+const START_BURST: u32 = 10;
+const START_REFILL: Duration = Duration::from_secs(6);
 
 /// Who signed in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,8 +142,9 @@ impl Oidc {
         Ok(Oidc {
             cfg,
             http,
-            discovery: Mutex::new(None),
+            discovery: Mutex::new(Cached::default()),
             keys: Mutex::new(HashMap::new()),
+            starts: crate::limit::Limiter::new(START_BURST, START_REFILL),
         })
     }
 
@@ -162,12 +183,61 @@ impl Oidc {
             .map_err(|e| BambooError::Unavailable(format!("identity provider sent bad JSON: {e}")))
     }
 
-    /// The provider's endpoints, read once.
+    /// The provider's endpoints: cached for [`DISCOVERY_TTL`]; after a
+    /// failure, the same error for [`DISCOVERY_RETRY`] without asking again.
     pub async fn discovery(&self) -> Result<Discovery> {
-        let mut d = self.discovery.lock().await;
-        if let Some(x) = &*d {
-            return Ok(x.clone());
+        let mut c = self.discovery.lock().await;
+        if let Some((x, at)) = &c.value {
+            if at.elapsed() < DISCOVERY_TTL {
+                return Ok(x.clone());
+            }
         }
+        if let Some((e, at)) = &c.failed {
+            if at.elapsed() < DISCOVERY_RETRY {
+                return Err(e.clone());
+            }
+        }
+        match self.fetch_discovery().await {
+            Ok(x) => {
+                *c = Cached {
+                    value: Some((x.clone(), Instant::now())),
+                    failed: None,
+                };
+                Ok(x)
+            }
+            Err(e) => {
+                c.failed = Some((e.clone(), Instant::now()));
+                Err(e)
+            }
+        }
+    }
+
+    /// The provider's endpoints if they are known now, without waiting on
+    /// the provider. When they are not, a read starts in the background.
+    pub fn discovery_now(self: &std::sync::Arc<Self>) -> Option<Discovery> {
+        if let Ok(c) = self.discovery.try_lock() {
+            if let Some((x, at)) = &c.value {
+                if at.elapsed() < DISCOVERY_TTL {
+                    return Some(x.clone());
+                }
+            }
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = me.discovery().await {
+                tracing::warn!("company sign-in: {e}");
+            }
+        });
+        None
+    }
+
+    /// Read the provider's configuration again on next use: its endpoints or
+    /// keys may have moved.
+    async fn forget_discovery(&self) {
+        *self.discovery.lock().await = Cached::default();
+    }
+
+    async fn fetch_discovery(&self) -> Result<Discovery> {
         let issuer = self.cfg.issuer.trim().trim_end_matches('/');
         let j = self
             .get_json(&format!("{issuer}/.well-known/openid-configuration"))
@@ -180,7 +250,6 @@ impl Oidc {
                 x.issuer
             )));
         }
-        *d = Some(x.clone());
         Ok(x)
     }
 
@@ -189,7 +258,13 @@ impl Oidc {
             return Ok(k.clone());
         }
         let d = self.discovery().await?;
-        let j = self.get_json(&d.jwks_uri).await?;
+        let j = match self.get_json(&d.jwks_uri).await {
+            Ok(j) => j,
+            Err(e) => {
+                self.forget_discovery().await;
+                return Err(e);
+            }
+        };
         let mut fresh = HashMap::new();
         for k in j["keys"].as_array().into_iter().flatten() {
             let (Some(id), Some(kty)) = (k["kid"].as_str(), k["kty"].as_str()) else {
@@ -214,11 +289,18 @@ impl Oidc {
             };
             fresh.insert(id.to_string(), key);
         }
-        let mut keys = self.keys.lock().await;
-        *keys = fresh;
-        keys.get(kid)
-            .cloned()
-            .ok_or_else(|| err(format!("the provider publishes no key `{kid}`")))
+        let found = {
+            let mut keys = self.keys.lock().await;
+            *keys = fresh;
+            keys.get(kid).cloned()
+        };
+        match found {
+            Some(k) => Ok(k),
+            None => {
+                self.forget_discovery().await;
+                Err(err(format!("the provider publishes no key `{kid}`")))
+            }
+        }
     }
 
     /// Where to send the person, for an OAuth request already checked by
@@ -288,9 +370,18 @@ impl Oidc {
             .header("accept", "application/json")
             .body(body)
             .send()
-            .await
-            .map_err(|e| BambooError::Unavailable(format!("identity provider: {e}")))?;
-        let j = Self::read_json(r).await?;
+            .await;
+        let j = match r {
+            Ok(r) => Self::read_json(r).await,
+            Err(e) => Err(BambooError::Unavailable(format!("identity provider: {e}"))),
+        };
+        let j = match j {
+            Ok(j) => j,
+            Err(e) => {
+                self.forget_discovery().await;
+                return Err(e);
+            }
+        };
         let id_token = j["id_token"]
             .as_str()
             .ok_or_else(|| err("the provider returned no ID token"))?;
@@ -400,12 +491,21 @@ fn page_error(status: StatusCode, msg: &str) -> Response {
 /// `GET /oauth/oidc/start`
 pub async fn start(
     State(st): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Query(p): Query<HashMap<String, String>>,
 ) -> Response {
     let (Some(o), Some(oidc)) = (st.oauth.as_ref(), st.oidc.as_ref()) else {
         return page_error(StatusCode::NOT_FOUND, "company sign-in is not configured");
     };
+    if let Some(ip) = crate::http::ip(&peer) {
+        if !oidc.starts.take(ip) {
+            return page_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many sign-ins from this address; try again in a minute",
+            );
+        }
+    }
     if let Err(r) = crate::oauth::check_request(o, &p).await {
         return *r;
     }

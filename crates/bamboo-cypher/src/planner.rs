@@ -54,8 +54,12 @@ impl std::fmt::Display for Guard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Visible(principal={}, teams={:?}, company={}, temporal={:?})",
-            self.scope.principal, self.scope.teams, self.scope.company, self.temporal
+            "Visible(principal={}, teams={:?}, inherited={:?}, company={}, temporal={:?})",
+            self.scope.principal,
+            self.scope.teams,
+            self.scope.inherited,
+            self.scope.company,
+            self.temporal
         )
     }
 }

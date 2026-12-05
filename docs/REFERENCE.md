@@ -415,11 +415,11 @@ company = true                             # they may read and publish company m
 scopes = "openid email profile"
 ```
 
-Register `<base>/oauth/oidc/callback` as the redirect URI at the provider. `GET /oauth/oidc/start` checks the app's OAuth request, stores it with a nonce and a PKCE verifier in the bucket (`_catalog/oauth/logins/`, hashed, one use, 10 minutes, so any gateway can finish it), and sends the browser to the provider. `GET /oauth/oidc/callback` takes that record back, redeems the provider's code at its token endpoint, and checks the ID token's signature against the provider's published keys (RS256 or ES256), its issuer, audience, expiry (60 s leeway) and nonce. The app then gets a Bamboo token for that principal and teams, as with token sign-in. Endpoints come from `<issuer>/.well-known/openid-configuration`; the issuer must be `https://` (or `http://` on loopback, for testing). Team names containing `/` are ignored.
+Register `<base>/oauth/oidc/callback` as the redirect URI at the provider. `GET /oauth/oidc/start` checks the app's OAuth request, stores it with a nonce and a PKCE verifier in the bucket (`_catalog/oauth/logins/`, hashed, one use, 10 minutes, so any gateway can finish it), and sends the browser to the provider. `GET /oauth/oidc/callback` takes that record back, redeems the provider's code at its token endpoint, and checks the ID token's signature against the provider's published keys (RS256 or ES256), its issuer, audience, expiry (60 s leeway) and nonce. The app then gets a Bamboo token for that principal and teams, as with token sign-in. Endpoints come from `<issuer>/.well-known/openid-configuration`, read when the gateway starts and again after an hour, or sooner when the provider's token endpoint or keys fail; a failed read is retried after 30 seconds. The sign-in page never waits for the provider, so token sign-in keeps working while it is down. The issuer must be `https://` (or `http://` on loopback, for testing). Each address may start 10 company sign-ins at once, then one every 6 seconds (`429` beyond that), since each writes a pending login to the bucket. Team names containing `/` are ignored.
 
 **Mutual TLS between services.** Give every service a certificate signed by one CA, and set `gateway.tls_cert`, `tls_key` and `tls_client_ca` (the CA's PEM) on each:
 
-* `writer` and `reader` then serve gRPC over TLS, accept only peers presenting a certificate the CA signed, and advertise `https://` endpoints. The engine token is still checked.
+* `writer` and `reader` then serve gRPC over TLS, accept only peers presenting a certificate the CA signed, and advertise `https://` endpoints. The engine token is still checked. Gateways check the writer's certificate against the name in its advertised endpoint, so a writer listening on a wildcard address (`0.0.0.0`, `::`) refuses to start until `gateway.advertise_endpoint` names it as its certificate does (`https://writer.internal:7000`).
 * `gateway` reaches `https://` engine endpoints (from leases or `reader_endpoints`) with its own certificate, and accepts only engine certificates the CA signed.
 * On the HTTPS API, clients may present a certificate. One signed by the CA and sent without a bearer token acts as the principal its subject common name maps to:
 
@@ -432,7 +432,7 @@ teams = ["ops"]          # also company, admin, partitions, as for tokens
 
 A certificate that maps to no principal is not enough on its own, and a certificate from another CA fails the handshake.
 
-**Quotas per team.** `[[gateway.team_quotas]]` (`team`, `requests_per_minute`) gives a team a request budget shared by everyone whose token or certificate names the team. It refills evenly over the minute; a request is refused with `429 RATE_LIMITED` (retryable) when any of the caller's teams has no budget left, and then no team is charged. Administrators are not limited. Each gateway keeps its own budgets.
+**Quotas per team.** `[[gateway.team_quotas]]` (`team`, `requests_per_minute`) gives a team a request budget shared by everyone whose token or certificate names the team. Only those teams are charged: teams granted with `org.addMember`, and parent teams read through a sub-team, are resolved by the engine for each statement and do not count against a quota. It refills evenly over the minute; a request is refused with `429 RATE_LIMITED` (retryable) when any of the caller's teams has no budget left, and then no team is charged. Administrators are not limited. Each gateway keeps its own budgets.
 
 ## openCypher support
 

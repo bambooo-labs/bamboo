@@ -89,7 +89,9 @@ pub async fn effective_scope(kv: &dyn KvRead, scope: &ScopeSet) -> Result<ScopeS
 }
 
 /// Create a team or move it under another (`parent: None` = a top-level
-/// team). Refuses a parent that does not exist or that would make a cycle.
+/// team). Refuses a parent that does not exist, one that would make a
+/// cycle, and a move that would leave any team, the moved team's
+/// sub-teams included, more than [`MAX_TEAM_DEPTH`] levels deep.
 pub async fn set_team(tx: &mut GraphTx, name: &str, parent: Option<&str>) -> Result<()> {
     let key = team_key(name)?;
     if let Some(p) = parent {
@@ -101,19 +103,16 @@ pub async fn set_team(tx: &mut GraphTx, name: &str, parent: Option<&str>) -> Res
         if team(tx, p).await?.is_none() {
             return Err(BambooError::NotFound(format!("team `{p}` does not exist")));
         }
-        let mut cur = p.to_string();
-        for _ in 0..MAX_TEAM_DEPTH {
-            let Some(up) = team(tx, &cur).await?.and_then(|r| r.parent) else {
-                break;
-            };
-            if up == name {
-                return Err(BambooError::InvalidArgument(format!(
-                    "team `{p}` is inside `{name}`; it cannot be its parent"
-                )));
-            }
-            cur = up;
+        let above = ancestors(tx, p).await?;
+        if above.iter().any(|t| t == name) {
+            return Err(BambooError::InvalidArgument(format!(
+                "team `{p}` is inside `{name}`; it cannot be its parent"
+            )));
         }
-        if depth(tx, p).await? + 1 >= MAX_TEAM_DEPTH {
+        // `p` sits at level `above.len()`, `name` one below it, and its
+        // deepest sub-team `height` levels further down.
+        let height = height(tx, name).await?;
+        if above.len() + 1 + height >= MAX_TEAM_DEPTH {
             return Err(BambooError::InvalidArgument(format!(
                 "teams nest at most {MAX_TEAM_DEPTH} deep"
             )));
@@ -126,18 +125,55 @@ pub async fn set_team(tx: &mut GraphTx, name: &str, parent: Option<&str>) -> Res
     Ok(())
 }
 
-/// How many ancestors `name` has.
-async fn depth(kv: &dyn KvRead, name: &str) -> Result<usize> {
-    let mut d = 0;
+/// The ancestors of `name`, nearest first. A chain longer than
+/// [`MAX_TEAM_DEPTH`] (which [`set_team`] never writes) is an error rather
+/// than being taken as complete.
+async fn ancestors(kv: &dyn KvRead, name: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
     let mut cur = name.to_string();
     while let Some(up) = team(kv, &cur).await?.and_then(|r| r.parent) {
-        d += 1;
-        if d >= MAX_TEAM_DEPTH {
-            break;
+        if out.len() >= MAX_TEAM_DEPTH || out.contains(&up) || up == name {
+            return Err(BambooError::InvalidArgument(format!(
+                "the teams above `{name}` nest deeper than {MAX_TEAM_DEPTH} or form a cycle"
+            )));
         }
+        out.push(up.clone());
         cur = up;
     }
-    Ok(d)
+    Ok(out)
+}
+
+/// How many levels of sub-teams `name` has below it (0 for none).
+async fn height(kv: &dyn KvRead, name: &str) -> Result<usize> {
+    let mut children: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (t, parent) in teams(kv).await? {
+        if let Some(p) = parent {
+            children.entry(p).or_default().push(t);
+        }
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::from([name.to_string()]);
+    let mut level = vec![name.to_string()];
+    let mut h = 0;
+    loop {
+        let mut next = Vec::new();
+        for t in &level {
+            for c in children.get(t).into_iter().flatten() {
+                if seen.insert(c.clone()) {
+                    next.push(c.clone());
+                }
+            }
+        }
+        if next.is_empty() {
+            return Ok(h);
+        }
+        h += 1;
+        if h >= MAX_TEAM_DEPTH {
+            return Err(BambooError::InvalidArgument(format!(
+                "the teams below `{name}` nest deeper than {MAX_TEAM_DEPTH}"
+            )));
+        }
+        level = next;
+    }
 }
 
 /// Add `principal` to `team`, which must exist. Returns `false` when they
