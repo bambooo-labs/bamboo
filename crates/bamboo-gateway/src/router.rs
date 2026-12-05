@@ -332,16 +332,27 @@ pub fn merge(results: Vec<Result<GatewayResponse>>) -> Result<GatewayResponse> {
     }
     let mut acc = out.ok_or_else(|| BambooError::Internal("no partitions".into()))?;
     if let Some(i) = acc.columns.iter().position(|c| c == "score") {
+        // Ties break as in memory.recall: higher confidence, then the newer
+        // fact, when those columns are returned. The sort is stable, so rows
+        // that still tie keep each partition's order.
+        let col = |name: &str| acc.columns.iter().position(|c| c == name);
+        let (conf, from) = (col("confidence"), col("valid_from"));
+        let num = |row: &[serde_json::Value], i: Option<usize>| {
+            i.and_then(|i| row.get(i))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(f64::NEG_INFINITY)
+        };
+        let time = |row: &[serde_json::Value]| {
+            from.and_then(|i| row.get(i)).and_then(|v| match v {
+                serde_json::Value::String(s) => bamboo_core::model::parse_rfc3339(s).ok(),
+                v => v.as_i64(),
+            })
+        };
         acc.rows.sort_by(|a, b| {
-            let sa = a
-                .get(i)
-                .and_then(|v| v.as_f64())
-                .unwrap_or(f64::NEG_INFINITY);
-            let sb = b
-                .get(i)
-                .and_then(|v| v.as_f64())
-                .unwrap_or(f64::NEG_INFINITY);
-            sb.total_cmp(&sa)
+            num(b, Some(i))
+                .total_cmp(&num(a, Some(i)))
+                .then(num(b, conf).total_cmp(&num(a, conf)))
+                .then(time(b).cmp(&time(a)))
         });
     }
     acc.stats = WriteStats::default();
@@ -470,6 +481,49 @@ mod tests {
         let scores: Vec<f64> = m.rows.iter().map(|r| r[1].as_f64().unwrap()).collect();
         assert_eq!(scores, vec![0.9, 0.5, 0.1]);
         assert_eq!(m.partitions.len(), 2);
+    }
+
+    #[test]
+    fn merge_breaks_ties_like_recall() {
+        let mk = |p: &str, rows: Vec<Vec<serde_json::Value>>| {
+            Ok(GatewayResponse {
+                columns: vec![
+                    "id".into(),
+                    "score".into(),
+                    "confidence".into(),
+                    "valid_from".into(),
+                ],
+                rows,
+                partitions: vec![PartitionSeq {
+                    partition: p.into(),
+                    seq: 1,
+                }],
+                stats: WriteStats::default(),
+                deduplicated: false,
+                writes: false,
+            })
+        };
+        let row = |id: &str, c: f64, t: &str| {
+            vec![
+                serde_json::json!(id),
+                serde_json::json!(0.5),
+                serde_json::json!(c),
+                serde_json::json!(t),
+            ]
+        };
+        let m = merge(vec![
+            mk(
+                "a",
+                vec![
+                    row("old", 1.0, "2023-01-01T00:00:00Z"),
+                    row("low", 0.5, "2023-02-01T00:00:00Z"),
+                ],
+            ),
+            mk("b", vec![row("new", 1.0, "2023-03-01T00:00:00Z")]),
+        ])
+        .unwrap();
+        let ids: Vec<&str> = m.rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+        assert_eq!(ids, ["new", "old", "low"]);
     }
 
     fn router(parts: &[&str]) -> Router {

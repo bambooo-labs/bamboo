@@ -40,7 +40,7 @@ CI (`.github/workflows/ci.yml`) runs fmt, clippy and tests under coverage, and f
 
 Dependencies: `bamboo-core` has none; `bamboo-storage`, `bamboo-index` and `bamboo-cypher` depend only on core; `bamboo-engine` builds on all four; `bamboo-gateway` on the engine; `bamboo-cli` on the gateway. Keep core, index and cypher free of I/O. `bamboo-bench` is the LongMemEval harness and is not shipped. What each crate does is in `docs/REFERENCE.md` (Repository layout).
 
-Integration tests per phase: `crates/bamboo-storage/tests/gate2.rs`, `crates/bamboo-engine/tests/gate{3,4,5}.rs`, `crates/bamboo-gateway/tests/gate6.rs`, `crates/bamboo-cli/tests/cli.rs`, plus `bamboo-cypher/tests/robustness.rs`, `bamboo-engine/tests/{expressions,queries,helpers,embeddings,models,suggestions,vector_index,consolidation,audit,org}.rs` and `bamboo-gateway/tests/{units,signin,oidc,mtls}.rs`.
+Integration tests per phase: `crates/bamboo-storage/tests/gate2.rs`, `crates/bamboo-engine/tests/gate{3,4,5}.rs`, `crates/bamboo-gateway/tests/gate6.rs`, `crates/bamboo-cli/tests/cli.rs`, plus `bamboo-cypher/tests/robustness.rs`, `bamboo-engine/tests/{expressions,queries,helpers,embeddings,models,suggestions,vector_index,consolidation,audit,expansion,time_phrases,org}.rs` and `bamboo-gateway/tests/{units,signin,oidc,mtls}.rs`.
 
 ## Architecture rules
 

@@ -322,11 +322,26 @@ async fn c_entity_context_and_graph_expansion() {
         vec!["Alex".to_string(), "checkout-api".to_string()]
     );
     assert_eq!(top.sources, vec!["jira://OPS-482".to_string()]);
-    // hops = 1 reaches only context vertices, not sibling facts.
+    // hops = 1 crosses the entity Alex (linked to few facts) to Alex's
+    // other facts, with a small share of the seed's score.
+    let f5 = r
+        .hits
+        .iter()
+        .find(|h| h.record.id == c.f5)
+        .expect("fact reached through the entity");
+    assert_eq!(f5.via(), vec!["graph"]);
+    assert!(f5.score < top.score);
+    // Without entity crossing, hops = 1 reaches only context vertices.
+    let opts = RecallOptions {
+        entity_fanout: 0,
+        ..RecallOptions::default()
+    };
+    let r = run(snap.as_ref(), "ERR_504", None, opts).await;
     assert!(!ids(&r).contains(&c.f5));
     // hops = 2: ERR_504 fact -> Alex -> "Alex owns the on-call rotation".
     let opts = RecallOptions {
         hops: 2,
+        entity_fanout: 0,
         ..RecallOptions::default()
     };
     let r = run(snap.as_ref(), "ERR_504", None, opts).await;
@@ -466,4 +481,33 @@ async fn scan_budget_caps_recall() {
     )
     .await;
     assert!(matches!(r, Err(bamboo_core::BambooError::ResourceLimit(_))));
+}
+
+#[tokio::test]
+async fn tied_keyword_hits_report_a_shared_rank() {
+    // The 30 notes score the same for these words, so fusion gives each
+    // rank 1, and so does the reported `bm25_rank`.
+    let c = corpus().await;
+    let snap = c.writer.snapshot().unwrap();
+    let opts = RecallOptions {
+        k_kw: 50,
+        limit: 50,
+        ..RecallOptions::default()
+    };
+    let r = run(snap.as_ref(), "logging pipeline retention", None, opts).await;
+    assert_eq!(r.hits.len(), 30, "{:#?}", ids(&r));
+    assert!(r.hits.iter().all(|h| h.bm25_rank == Some(1)));
+}
+
+#[tokio::test]
+async fn zero_keyword_weight_without_a_vector_still_recalls() {
+    // The keyword list is the only one present; with its weight 0 it still
+    // counts rather than the recall coming back empty.
+    let c = corpus().await;
+    let snap = c.writer.snapshot().unwrap();
+    let mut o = BTreeMap::new();
+    o.insert("w_keyword".to_string(), Value::Float(0.0));
+    let opts = RecallOptions::from_value(&Value::Map(o), 5000).unwrap();
+    let r = run(snap.as_ref(), "ERR_504", None, opts).await;
+    assert_eq!(ids(&r).first(), Some(&c.f2));
 }
