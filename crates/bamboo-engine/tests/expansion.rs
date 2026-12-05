@@ -376,3 +376,128 @@ async fn context_vertices_do_not_shrink_relevance() {
     assert!((alone - expanded).abs() < 1e-9, "{alone} vs {expanded}");
     assert!((alone - 0.65).abs() < 1e-9, "{alone}");
 }
+
+#[tokio::test]
+async fn hidden_links_do_not_make_an_entity_busy() {
+    let e = engine().await;
+    let project = entity(&e, "Atlas").await;
+    let mine = fact(&e, "Atlas kickoff went well").await;
+    let related = fact(&e, "booked the review room").await;
+    link(&e, &alice(), &mine, "ABOUT", &project).await;
+    link(&e, &alice(), &related, "ABOUT", &project).await;
+    // Bob's private facts about the same entity: three more links Alice
+    // cannot see, so five edges against a fanout of 4.
+    let bob = ScopeSet {
+        company: true,
+        ..ScopeSet::new("bob")
+    };
+    for i in 0..3 {
+        let r = run_as(
+            &e,
+            &bob,
+            "CREATE (f:Fact {text: $t}) RETURN f.id AS id",
+            &[("t", s(&format!("Atlas private note {i}")))],
+        )
+        .await
+        .unwrap();
+        let f = s(r.rows[0][0].as_str().unwrap());
+        link(&e, &bob, &f, "ABOUT", &project).await;
+    }
+    let r = recall(&e, "kickoff", &[]).await;
+    assert_eq!(
+        texts(&r),
+        vec!["Atlas kickoff went well", "booked the review room"],
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn fanout_counts_vertices_not_edges() {
+    let e = engine().await;
+    let n = entity(&e, "Dana").await;
+    let seed = fact(&e, "Dana fixed the boiler").await;
+    let mut all = vec![seed.clone()];
+    for t in [
+        "Dana lent me a ladder",
+        "dinner at Dana's",
+        "Dana moved to Leeds",
+    ] {
+        all.push(fact(&e, t).await);
+    }
+    // Two edges per fact: eight edges, four vertices.
+    for f in &all {
+        link(&e, &alice(), f, "MENTIONS", &n).await;
+        link(&e, &alice(), f, "ABOUT", &n).await;
+    }
+    let r = recall(&e, "boiler", &[]).await;
+    assert_eq!(r.len(), 4, "{r:?}");
+}
+
+/// Three "garden" seeds, best first.
+async fn garden(e: &Engine) -> Vec<Value> {
+    let mut seeds = Vec::new();
+    for t in [
+        "garden garden garden plans",
+        "garden garden notes",
+        "the garden needs water and soil and sun",
+    ] {
+        seeds.push(fact(e, t).await);
+    }
+    seeds
+}
+
+#[tokio::test]
+async fn a_second_hop_does_not_favour_weaker_seeds() {
+    // Seeds 1 and 3 each mention a quiet entity. Only seed 1 crosses its
+    // entity; a second hop must not pass seed 3's entity on at hop_decay².
+    let e = engine().await;
+    let seeds = garden(&e).await;
+    let near_best = fact(&e, "Dana lent me a ladder").await;
+    let near_weak = fact(&e, "Lee painted the fence").await;
+    for (seed, name, f) in [
+        (&seeds[0], "Dana", &near_best),
+        (&seeds[2], "Lee", &near_weak),
+    ] {
+        let n = entity(&e, name).await;
+        link(&e, &alice(), seed, "MENTIONS", &n).await;
+        link(&e, &alice(), f, "MENTIONS", &n).await;
+    }
+    let r = recall(&e, "garden", &[("hops", Value::Int(2))]).await;
+    assert!(texts(&r).contains(&"Dana lent me a ladder"), "{r:?}");
+    assert!(!texts(&r).contains(&"Lee painted the fence"), "{r:?}");
+    // With crossing off, the second hop goes through entities as before.
+    let off = recall(
+        &e,
+        "garden",
+        &[("hops", Value::Int(2)), ("entity_fanout", Value::Int(0))],
+    )
+    .await;
+    assert!(texts(&off).contains(&"Lee painted the fence"), "{off:?}");
+}
+
+#[tokio::test]
+async fn a_fact_next_to_another_seed_does_not_gain_through_an_entity() {
+    let e = engine().await;
+    let seeds = garden(&e).await;
+    let n = entity(&e, "Dana").await;
+    let f = fact(&e, "Dana lent me a ladder").await;
+    link(&e, &alice(), &seeds[0], "MENTIONS", &n).await;
+    link(&e, &alice(), &f, "MENTIONS", &n).await;
+    // The same fact is one hop from seed 2 directly.
+    link(&e, &alice(), &seeds[1], "RELATES_TO", &f).await;
+    let r = run(
+        &e,
+        "CALL memory.recall('garden', null, {}) YIELD fact, score RETURN fact.text AS t, score",
+        &[],
+    )
+    .await;
+    let score = |t: &str| {
+        r.rows
+            .iter()
+            .find(|row| row[0].as_str() == Some(t))
+            .and_then(|row| row[1].as_f64())
+            .unwrap()
+    };
+    let ratio = score("Dana lent me a ladder") / score("garden garden notes");
+    assert!((ratio - 0.5).abs() < 1e-9, "{ratio}");
+}

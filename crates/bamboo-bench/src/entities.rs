@@ -141,13 +141,21 @@ struct Word {
     breaks: bool,
 }
 
-/// Sentences as lists of words. Words keep inner apostrophes and hyphens;
-/// a possessive `'s` is dropped.
+/// Sentences as lists of words. A line break ends a sentence, as do `.`,
+/// `!`, `?`, `:` and `;`. Words keep inner apostrophes and hyphens; a
+/// possessive `'s` is dropped.
 fn sentences(text: &str) -> Vec<Vec<Word>> {
     let mut out = Vec::new();
+    for line in text.lines() {
+        sentences_of_line(line, &mut out);
+    }
+    out
+}
+
+fn sentences_of_line(line: &str, out: &mut Vec<Vec<Word>>) {
     let mut cur: Vec<Word> = Vec::new();
-    for raw in text.split_whitespace() {
-        let ends = raw.ends_with(['.', '!', '?', ':', ';']) || raw.contains('\n');
+    for raw in line.split_whitespace() {
+        let ends = raw.ends_with(['.', '!', '?', ':', ';']);
         let w = raw.trim_matches(|c: char| !c.is_alphanumeric());
         let w = w
             .strip_suffix("'s")
@@ -176,7 +184,6 @@ fn sentences(text: &str) -> Vec<Vec<Word>> {
     if !cur.is_empty() {
         out.push(cur);
     }
-    out
 }
 
 #[cfg(test)]
@@ -220,5 +227,18 @@ mod tests {
         assert_eq!(e[1], vec!["priya", "tom"]);
         assert!(extract(&[]).is_empty());
         assert_eq!(extract(&["", "..."]), vec![Vec::<String>::new(), vec![]]);
+    }
+
+    #[test]
+    fn a_line_break_ends_a_sentence() {
+        // "Sure" and "Here" start lines only, and names on consecutive lines
+        // stay apart.
+        let docs = [
+            "Sure\nHere is a plan for Emma\nTom\n- Ask Emma about it",
+            "Sure\nHere you go, Tom and Emma agreed.",
+        ];
+        let e = extract(&docs);
+        assert_eq!(e[0], vec!["emma", "tom"]);
+        assert_eq!(e[1], vec!["emma", "tom"]);
     }
 }

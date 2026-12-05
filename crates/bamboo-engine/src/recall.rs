@@ -826,26 +826,40 @@ async fn rank(
     //    different sessions, are one hop apart. Such a fact gains
     //    `entity_decay` times the best seed that reaches it: fused scores
     //    are close together, so a sum over seeds would outrank the direct
-    //    matches.
+    //    matches. With crossing on, entities are passed through only that
+    //    way: a second hop does not expand an `:Entity`, or the facts of an
+    //    entity next to a weaker seed would gain `hop_decay²` and outrank
+    //    those crossed from the best seeds.
+    let crossing = opts.entity_fanout > 0;
     let mut frontier: Vec<(ObjectId, f64)> = fused.iter().take(opts.n_seed).cloned().collect();
     let mut expanded: HashSet<ObjectId> = HashSet::new();
     let mut entity_facts: HashMap<ObjectId, Option<Vec<ObjectId>>> = HashMap::new();
     for level in 1..=opts.hops.min(MAX_RECALL_HOPS) {
         let mut next = Vec::new();
         let mut bridged: HashMap<ObjectId, f64> = HashMap::new();
+        // Facts reached directly at this level, and the vertices expanded:
+        // neither gains again through an entity.
+        let mut direct: HashSet<ObjectId> = frontier.iter().map(|(id, _)| *id).collect();
         for (i, (id, parent_score)) in frontier.iter().enumerate() {
             // Only the best seeds cross entities: weaker ones would credit
             // facts that merely share a name with an off-topic match.
-            let crosses = level == 1 && i < opts.entity_seeds && opts.entity_fanout > 0;
-            // An entity already crossed has passed its score on.
-            if !expanded.insert(*id) || matches!(entity_facts.get(id), Some(Some(_))) {
+            let crosses = level == 1 && i < opts.entity_seeds && crossing;
+            if !expanded.insert(*id) {
+                continue;
+            }
+            if level > 1
+                && crossing
+                && vis
+                    .get(id)
+                    .await?
+                    .is_some_and(|v| v.has_label(ENTITY_LABEL))
+            {
                 continue;
             }
             let adj = hops(kv, id, Direction::Both, &[], MAX_HOPS_PER_VERTEX).await?;
             budget.charge(adj.len() as u64)?;
             let propagated = parent_score * opts.hop_decay;
             let mut entities = Vec::new();
-            let mut direct: HashSet<ObjectId> = HashSet::from([*id]);
             for h in adj {
                 if !admit.admits(h.header.valid_from, h.header.valid_to) {
                     continue;
@@ -877,13 +891,16 @@ async fn rank(
                     continue;
                 };
                 let gain = parent_score * opts.entity_decay;
-                for f in facts.iter().filter(|f| !direct.contains(f)) {
+                for f in facts {
                     let b = bridged.entry(*f).or_insert(0.0);
                     *b = b.max(gain);
                 }
             }
         }
-        let mut bridged: Vec<(ObjectId, f64)> = bridged.into_iter().collect();
+        let mut bridged: Vec<(ObjectId, f64)> = bridged
+            .into_iter()
+            .filter(|(f, _)| !direct.contains(f))
+            .collect();
         bridged.sort_by_key(|a| a.0);
         for (f, gain) in bridged {
             reach(&mut score, &mut distance, &mut next, f, level, gain);
@@ -1065,7 +1082,11 @@ fn reach(
 }
 
 /// The visible `:Fact` neighbours of entity `e` over live edges, or `None`
-/// when `e` links more than `fanout` vertices.
+/// when `e` links more than `fanout` distinct vertices. Only what the caller
+/// may see counts: edges outside the time filter and vertices of other
+/// scopes neither make an entity busy nor reveal that they exist. An entity
+/// with more than [`MAX_HOPS_PER_VERTEX`] edges is always busy, since the
+/// rest is never read.
 async fn facts_of_entity(
     kv: &dyn KvRead,
     vis: &mut Visible<'_>,
@@ -1074,21 +1095,25 @@ async fn facts_of_entity(
     fanout: usize,
     budget: &ScanBudget,
 ) -> Result<Option<Vec<ObjectId>>> {
-    let adj = hops(kv, e, Direction::Both, &[], fanout + 1).await?;
+    let adj = hops(kv, e, Direction::Both, &[], MAX_HOPS_PER_VERTEX + 1).await?;
     budget.charge(adj.len() as u64)?;
-    if adj.len() > fanout {
+    if adj.len() > MAX_HOPS_PER_VERTEX {
         return Ok(None);
     }
+    let mut seen: HashSet<ObjectId> = HashSet::new();
     let mut out = Vec::new();
     for h in adj {
-        if !admit.admits(h.header.valid_from, h.header.valid_to) || out.contains(&h.neighbor) {
+        if !admit.admits(h.header.valid_from, h.header.valid_to) || seen.contains(&h.neighbor) {
             continue;
         }
-        if vis
-            .get(&h.neighbor)
-            .await?
-            .is_some_and(|v| v.has_label(FACT_LABEL))
-        {
+        let Some(v) = vis.get(&h.neighbor).await? else {
+            continue;
+        };
+        seen.insert(h.neighbor);
+        if seen.len() > fanout {
+            return Ok(None);
+        }
+        if v.has_label(FACT_LABEL) {
             out.push(h.neighbor);
         }
     }
