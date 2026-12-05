@@ -57,7 +57,7 @@
       "label": "Evidence in top 10, local semantic",
       "bench": "LongMemEval-S \u00b7 held-out",
       "recall_by_k": {
-        "system": "bamboo_memory_recall_hybrid_embeddinggemma",
+        "system": "bamboo_memory_recall_weighted_embeddinggemma",
         "k": 10
       }
     },
@@ -113,7 +113,7 @@
   "combined_label": "Bamboo combined search, words and meaning (local EmbeddingGemma, the default), vs BM25",
   "combined_from": {
     "file": "recall_by_k.json",
-    "bamboo": "bamboo_memory_recall_hybrid_embeddinggemma",
+    "bamboo": "bamboo_memory_recall_weighted_embeddinggemma",
     "bm25": "bm25_longmemeval",
     "ks": [
       3,
