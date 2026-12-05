@@ -42,7 +42,8 @@ enum Mode {
     /// `memory.vector`: int8 vector scan only (needs `--embeddings`).
     Vector,
     /// `memory.recall`: RRF of BM25 and vectors (when `--embeddings` is
-    /// given), graph expansion, recency and confidence.
+    /// given), graph expansion and time phrases (recency and confidence
+    /// only with `--w-recency` / `--w-confidence`).
     Recall,
 }
 
@@ -87,7 +88,7 @@ struct Args {
     /// `memory.recall` fusion weight of the keyword list (engine default 1).
     #[arg(long)]
     w_keyword: Option<f64>,
-    /// `memory.recall` fusion weight of the vector list (engine default 2).
+    /// `memory.recall` fusion weight of the vector list (engine default 3).
     #[arg(long)]
     w_vector: Option<f64>,
     /// `memory.recall` fusion `k` (engine default 60).
@@ -97,11 +98,11 @@ struct Args {
     #[arg(long)]
     half_life_days: Option<f64>,
     /// `memory.recall` weight of the time-window term for queries that name
-    /// a time ("two weeks ago", "last month").
+    /// a time ("two weeks ago", "last month"); engine default 0.2.
     #[arg(long)]
     w_time: Option<f64>,
     /// `memory.recall` weight of the newest-first term for "latest" /
-    /// "current" queries.
+    /// "current" queries; engine default 0 (off).
     #[arg(long)]
     w_latest: Option<f64>,
     /// Turn off `memory.recall`'s time phrases (`time_phrases: false`).
