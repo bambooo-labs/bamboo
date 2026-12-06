@@ -292,6 +292,15 @@ impl BambooConfig {
         if let Some(v) = take("BAMBOO_PUBLIC_URL") {
             self.gateway.public_url = v;
         }
+        if let Some(v) = take("BAMBOO_OIDC_ISSUER") {
+            self.gateway.oidc.issuer = v;
+        }
+        if let Some(v) = take("BAMBOO_OIDC_CLIENT_ID") {
+            self.gateway.oidc.client_id = v;
+        }
+        if let Some(v) = take("BAMBOO_OIDC_CLIENT_SECRET") {
+            self.gateway.oidc.client_secret = v;
+        }
         if let Some(v) = take("BAMBOO_EMBEDDING_URL") {
             self.embedding.url = v;
         }
@@ -400,6 +409,53 @@ impl BambooConfig {
             return Err(BambooError::Config(format!(
                 "gateway.public_url must start with https:// or http://, got `{p}`"
             )));
+        }
+        let o = &g.oidc;
+        if o.enabled() {
+            let i = o.issuer.trim();
+            let loopback = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
+                .iter()
+                .any(|l| {
+                    i.strip_prefix(l)
+                        .is_some_and(|r| r.is_empty() || r.starts_with([':', '/']))
+                });
+            if !(i.starts_with("https://") || loopback) {
+                return Err(BambooError::Config(format!(
+                    "gateway.oidc.issuer must be an https:// URL, got `{i}`"
+                )));
+            }
+            if o.client_id.trim().is_empty() {
+                return Err(BambooError::Config(
+                    "company sign-in needs gateway.oidc.client_id (BAMBOO_OIDC_CLIENT_ID)".into(),
+                ));
+            }
+            if o.principal_claim.trim().is_empty()
+                || !o.scopes.split_whitespace().any(|s| s == "openid")
+            {
+                return Err(BambooError::Config(
+                    "gateway.oidc needs a principal_claim, and scopes must include `openid`".into(),
+                ));
+            }
+        }
+        if !g.tls_client_ca.trim().is_empty() && !g.tls() {
+            return Err(BambooError::Config(
+                "gateway.tls_client_ca needs HTTPS (gateway.tls_cert and tls_key)".into(),
+            ));
+        }
+        for c in &g.cert_principals {
+            if c.common_name.trim().is_empty() || c.principal.trim().is_empty() {
+                return Err(BambooError::Config(
+                    "each gateway.cert_principals entry needs a common_name and a principal".into(),
+                ));
+            }
+        }
+        for q in &g.team_quotas {
+            if q.team.trim().is_empty() || q.requests_per_minute == 0 {
+                return Err(BambooError::Config(format!(
+                    "gateway.team_quotas: `{}` needs a team name and requests_per_minute above 0",
+                    q.team
+                )));
+            }
         }
         if self.engine.partitions.is_empty() {
             return Err(BambooError::Config(
@@ -1093,6 +1149,89 @@ pub struct GatewayConfig {
     /// PEM private key for HTTPS.
     #[serde(default)]
     pub tls_key: String,
+    /// PEM certificates of the authority that signs service certificates.
+    /// When set (with HTTPS), the gateway asks clients for a certificate,
+    /// and a request that presents one signed by this authority, without a
+    /// bearer token, acts as the matching `[[gateway.cert_principals]]`.
+    #[serde(default)]
+    pub tls_client_ca: String,
+    /// Who a client certificate is, by its subject common name (mTLS).
+    #[serde(default)]
+    pub cert_principals: Vec<CertPrincipal>,
+    /// Sign-in through the company's identity provider (OpenID Connect).
+    #[serde(default)]
+    pub oidc: OidcConfig,
+    /// Request rates per team: a caller is held to the quota of each team it
+    /// belongs to (through its token).
+    #[serde(default)]
+    pub team_quotas: Vec<TeamQuota>,
+}
+
+/// `[[gateway.cert_principals]]`: the principal a client certificate acts as.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertPrincipal {
+    /// The certificate's subject common name (CN).
+    pub common_name: String,
+    pub principal: String,
+    #[serde(default)]
+    pub teams: Vec<String>,
+    #[serde(default)]
+    pub company: bool,
+    #[serde(default)]
+    pub admin: bool,
+    /// Partitions it may use (empty = all).
+    #[serde(default)]
+    pub partitions: Vec<String>,
+}
+
+/// `[gateway.oidc]`: company sign-in. Off while `issuer` is empty.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct OidcConfig {
+    /// The provider's issuer URL; its `/.well-known/openid-configuration`
+    /// names the other endpoints.
+    pub issuer: String,
+    pub client_id: String,
+    /// Also `BAMBOO_OIDC_CLIENT_SECRET`; empty for a public client.
+    pub client_secret: String,
+    /// ID-token claim that names the person (`email`, `sub`, ...).
+    pub principal_claim: String,
+    /// ID-token claim listing the person's teams (a string or a list).
+    pub teams_claim: String,
+    /// People who sign in this way read and publish company-wide memories.
+    pub company: bool,
+    /// Scopes requested from the provider.
+    pub scopes: String,
+}
+
+impl Default for OidcConfig {
+    fn default() -> Self {
+        OidcConfig {
+            issuer: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            principal_claim: "email".into(),
+            teams_claim: "groups".into(),
+            company: true,
+            scopes: "openid email profile".into(),
+        }
+    }
+}
+
+impl OidcConfig {
+    pub fn enabled(&self) -> bool {
+        !self.issuer.trim().is_empty()
+    }
+}
+
+/// `[[gateway.team_quotas]]`
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeamQuota {
+    pub team: String,
+    /// Requests per minute shared by the team's members (bursts up to this).
+    pub requests_per_minute: u32,
 }
 
 impl GatewayConfig {
@@ -1129,6 +1268,10 @@ impl Default for GatewayConfig {
             allowed_origins: Vec::new(),
             tls_cert: String::new(),
             tls_key: String::new(),
+            tls_client_ca: String::new(),
+            cert_principals: Vec::new(),
+            oidc: OidcConfig::default(),
+            team_quotas: Vec::new(),
         }
     }
 }
@@ -1303,6 +1446,54 @@ grpc_listen       = "127.0.0.1:9090"
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k: &str| m.get(k).cloned()
+    }
+
+    #[test]
+    fn organisation_settings_are_checked() {
+        let mut c = parse(
+            r#"
+[gateway.oidc]
+issuer = "https://login.acme.example"
+client_id = "bamboo"
+
+[[gateway.cert_principals]]
+common_name = "indexer-svc"
+principal = "indexer"
+teams = ["ops"]
+
+[[gateway.team_quotas]]
+team = "ops"
+requests_per_minute = 600
+"#,
+        )
+        .unwrap();
+        c.validate().unwrap();
+        assert!(c.gateway.oidc.enabled() && c.gateway.oidc.company);
+        assert_eq!(c.gateway.oidc.principal_claim, "email");
+        assert_eq!(c.gateway.cert_principals[0].teams, vec!["ops"]);
+        c.apply_env(&env(&[
+            ("BAMBOO_OIDC_ISSUER", "http://localhost:9000/realms/acme"),
+            ("BAMBOO_OIDC_CLIENT_ID", "bamboo-dev"),
+            ("BAMBOO_OIDC_CLIENT_SECRET", "x"),
+        ]))
+        .unwrap();
+        assert_eq!(c.gateway.oidc.client_id, "bamboo-dev");
+        assert_eq!(c.gateway.oidc.client_secret, "x");
+        c.validate().unwrap();
+
+        let bad = |f: &dyn Fn(&mut BambooConfig)| {
+            let mut x = c.clone();
+            f(&mut x);
+            x.validate().unwrap_err().to_string()
+        };
+        assert!(bad(&|x| x.gateway.oidc.issuer = "http://idp.example".into()).contains("https"));
+        assert!(bad(&|x| x.gateway.oidc.issuer = "http://localhost.evil".into()).contains("https"));
+        assert!(bad(&|x| x.gateway.oidc.client_id.clear()).contains("client_id"));
+        assert!(bad(&|x| x.gateway.oidc.scopes = "email".into()).contains("openid"));
+        assert!(bad(&|x| x.gateway.tls_client_ca = "/ca.pem".into()).contains("HTTPS"));
+        assert!(bad(&|x| x.gateway.cert_principals[0].principal.clear()).contains("principal"));
+        assert!(bad(&|x| x.gateway.team_quotas[0].requests_per_minute = 0).contains("ops"));
+        assert!(parse("[gateway.oidc]\nissuer = 'x'\nunknown = 1\n").is_err());
     }
 
     #[test]

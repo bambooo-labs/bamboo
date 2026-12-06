@@ -17,12 +17,12 @@ Technical reference for Bamboo (the `bamboo` binary): how it works, the HTTP API
 
 ```text
 crates/
-  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 16 prefixes, config, errors (no I/O)
+  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 17 prefixes, config, errors (no I/O)
   bamboo-index     tokenizer, BM25, 772-byte int8 vectors + AVX2/NEON kernels, RRF ranking (no I/O)
   bamboo-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
   bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
-  bamboo-engine    partition writer, readers, graph transactions, executor, memory.* procedures, embeddings
-  bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, routing, fan-out, recall blocks, remember, MCP
+  bamboo-engine    partition writer, readers, graph transactions, executor, memory.* and org.* procedures, embeddings
+  bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, OAuth and OIDC sign-in, mTLS, routing, fan-out, recall blocks, remember, MCP
   bamboo-cli       the `bamboo` binary (including `bamboo mcp`)
   bamboo-bench     `bamboo-bench`, the retrieval benchmark harness (LongMemEval); not shipped
 proto/bamboo/v1/gateway.proto   gRPC service definition
@@ -304,7 +304,7 @@ Options: `since`, `until` (times), `actor`, `object` (an id) and `limit` (100). 
 
 ### HTTPS and sign-in
 
-**HTTPS.** With `--tls-cert` and `--tls-key` (PEM; or `BAMBOO_TLS_CERT` / `BAMBOO_TLS_KEY`, or `gateway.tls_cert` / `tls_key`), `serve` and `gateway` serve the HTTP API over TLS (rustls, aws-lc-rs) with HTTP/2 and HTTP/1.1 by ALPN, on the same `--http` address. The certificate file holds the full chain; `bamboo doctor` loads both files and warns when a non-loopback address serves plain HTTP. gRPC stays plaintext: keep it on a private network, or put a TLS proxy in front.
+**HTTPS.** With `--tls-cert` and `--tls-key` (PEM; or `BAMBOO_TLS_CERT` / `BAMBOO_TLS_KEY`, or `gateway.tls_cert` / `tls_key`), `serve` and `gateway` serve the HTTP API over TLS (rustls, aws-lc-rs) with HTTP/2 and HTTP/1.1 by ALPN, on the same `--http` address. The certificate file holds the full chain; `bamboo doctor` loads both files and warns when a non-loopback address serves plain HTTP. The SDK-facing gRPC listener (`--grpc`) stays plaintext: keep it on a private network, or put a TLS proxy in front. Traffic between services can use mutual TLS (see [Teams and organisation](#teams-and-organisation)).
 
 **Sign-in (OAuth 2.1).** When anonymous access is off (`--require-token`), remote MCP clients such as ChatGPT connectors can sign in:
 
@@ -312,6 +312,8 @@ Options: `since`, `until` (times), `actor`, `object` (an id) and `limit` (100). 
 2. The client reads that metadata (RFC 9728) and `/.well-known/oauth-authorization-server` (RFC 8414), then registers at `POST /oauth/register` (RFC 7591; public clients, `token_endpoint_auth_method: none`). Redirect URIs must be `https://`, `http://` on loopback, or an app's own scheme; at most 5.
 3. The browser opens `GET /oauth/authorize` (authorization code, PKCE `S256` required). Bamboo's page names the client and where it will be sent back; the person pastes a Bamboo token and allows or denies. The page cannot be framed and sends no referrer. An unknown client or an unregistered `redirect_uri` is shown as an error and never redirected to.
 4. `POST /oauth/token` trades the code (one use, 5 minutes, bound to the client, redirect URI and PKCE verifier) for a new issued token, `oauth-<client>-<hex>`, with the signer's principal, teams, company scope and partitions, and never admin rights.
+
+With company sign-in configured (`[gateway.oidc]`), the page in step 3 also offers **Sign in with your company account**, which goes through the company's OpenID Connect provider instead of a pasted token (see [Teams and organisation](#teams-and-organisation)).
 
 Registration is rate limited per client address (5 at once, then one a minute; `429`). Every hour, and at startup, each gateway deletes spent or expired codes and clients registered more than a day ago that nobody ever signed in with.
 
@@ -390,6 +392,48 @@ Successful responses look like `{columns, rows, partitions: [{partition, seq}], 
 
 The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Recall`, `Remember` and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
 
+### Teams and organisation
+
+A memory's visibility names a team (`team:<id>`), never a list of readers, so who may read it is decided when a statement runs. A caller's teams are the teams their token grants, plus the teams they belong to in the organisation records (`MB/`), plus every parent of those teams.
+
+* **Teams and members.** Administrators manage them with Cypher procedures: `CALL org.setTeam('eng-db', 'eng')` creates a team or moves it under a parent (`null` for a top-level team), `org.addMember(principal, team)` and `org.removeMember(principal, team)` change membership (they yield `changed: false` when nothing changed), and `org.teams()` and `org.members(team?)` list them. A parent must exist, a team cannot be placed inside itself, and teams nest at most 32 deep. Each principal belongs directly to at most 1,024 teams.
+* **Moving teams.** Membership is read for every statement, so a person moved from one team to another sees the new team's memories and loses the old team's from their next statement. No memory is rewritten.
+* **Sub-teams.** A sub-team's members read its parent's memories (and the grandparent's, and so on); a parent's members do not read a sub-team's. Inherited teams are for reading only: publishing to a team (`visibility: 'team:x'`) needs direct membership or a token for that team. Moving a sub-team under another parent changes what its members inherit at once.
+* **Where it is enforced.** As before, inside the planner's scans (`MATCH`, `memory.recall`, `memory.keyword`, `memory.vector`), never in the caller's `WHERE`. Membership records are not memories: no query returns them except `org.*`.
+* **Partitions.** Membership is stored in each partition, like the memories it guards, and `org.*` changes the partition the statement runs in. In a deployment with several partitions, run the same `org.*` statements in each.
+
+**Company sign-in (OpenID Connect).** With `[gateway.oidc]` set and anonymous access off, the OAuth sign-in page offers *Sign in with your company account*:
+
+```toml
+[gateway.oidc]
+issuer = "https://login.acme.example"     # BAMBOO_OIDC_ISSUER
+client_id = "bamboo"                       # BAMBOO_OIDC_CLIENT_ID
+# client_secret comes from BAMBOO_OIDC_CLIENT_SECRET (empty for a public client)
+principal_claim = "email"                  # who the person is
+teams_claim = "groups"                     # their teams (a string or a list)
+company = true                             # they may read and publish company memories
+scopes = "openid email profile"
+```
+
+Register `<base>/oauth/oidc/callback` as the redirect URI at the provider. `GET /oauth/oidc/start` checks the app's OAuth request, stores it with a nonce and a PKCE verifier in the bucket (`_catalog/oauth/logins/`, hashed, one use, 10 minutes, so any gateway can finish it), and sends the browser to the provider. `GET /oauth/oidc/callback` takes that record back, redeems the provider's code at its token endpoint, and checks the ID token's signature against the provider's published keys (RS256 or ES256), its issuer, audience, expiry (60 s leeway) and nonce. The app then gets a Bamboo token for that principal and teams, as with token sign-in. Endpoints come from `<issuer>/.well-known/openid-configuration`, read when the gateway starts and again after an hour, or sooner when the provider's token endpoint or keys fail; a failed read is retried after 30 seconds. The sign-in page never waits for the provider, so token sign-in keeps working while it is down. The issuer must be `https://` (or `http://` on loopback, for testing). Each address may start 10 company sign-ins at once, then one every 6 seconds (`429` beyond that), since each writes a pending login to the bucket. Team names containing `/` are ignored.
+
+**Mutual TLS between services.** Give every service a certificate signed by one CA, and set `gateway.tls_cert`, `tls_key` and `tls_client_ca` (the CA's PEM) on each:
+
+* `writer` and `reader` then serve gRPC over TLS, accept only peers presenting a certificate the CA signed, and advertise `https://` endpoints. The engine token is still checked. Gateways check the writer's certificate against the name in its advertised endpoint, so a writer listening on a wildcard address (`0.0.0.0`, `::`) refuses to start until `gateway.advertise_endpoint` names it as its certificate does (`https://writer.internal:7000`).
+* `gateway` reaches `https://` engine endpoints (from leases or `reader_endpoints`) with its own certificate, and accepts only engine certificates the CA signed.
+* On the HTTPS API, clients may present a certificate. One signed by the CA and sent without a bearer token acts as the principal its subject common name maps to:
+
+```toml
+[[gateway.cert_principals]]
+common_name = "indexer-svc"
+principal = "indexer"
+teams = ["ops"]          # also company, admin, partitions, as for tokens
+```
+
+A certificate that maps to no principal is not enough on its own, and a certificate from another CA fails the handshake.
+
+**Quotas per team.** `[[gateway.team_quotas]]` (`team`, `requests_per_minute`) gives a team a request budget shared by everyone whose token or certificate names the team. Only those teams are charged: teams granted with `org.addMember`, and parent teams read through a sub-team, are resolved by the engine for each statement and do not count against a quota. It refills evenly over the minute; a request is refused with `429 RATE_LIMITED` (retryable) when any of the caller's teams has no budget left, and then no team is charged. Administrators are not limited. Each gateway keeps its own budgets.
+
 ## openCypher support
 
 * **Clauses:** `MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `RETURN [DISTINCT]`, `ORDER BY`, `SKIP`, `LIMIT`, `UNWIND`, `CREATE`, `MERGE` (with `ON CREATE SET` / `ON MATCH SET`), `SET`, `REMOVE`, `DELETE`, `DETACH DELETE`, `CALL … YIELD`.
@@ -409,6 +453,9 @@ The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Re
 | `memory.approve(suggestion_id, fact)` | `node, id, suggestion` |
 | `memory.dismiss(suggestion_id)` | `id, dismissed` |
 | `memory.consolidate(options?)` | `action, kept, other, similarity, reason` (administrators; options: `dry_run`, `similarity`, `neighbours`, `batch`, `since`) |
+| `org.setTeam(team, parent?)` | `team, parent` (administrators; see [Teams and organisation](#teams-and-organisation)) |
+| `org.addMember(principal, team)`, `org.removeMember(principal, team)` | `principal, team, changed` (administrators) |
+| `org.teams()`, `org.members(team?)` | `team, parent`; `principal, team` (administrators) |
 | `memory.audit(options?)` | `id, at, seq, actor, action, maintenance, statement_sha256, idempotency_key, created, updated, deleted, ids_omitted` (options: `since`, `until`, `actor`, `object`, `limit`; see [Audit trail](#audit-trail)) |
 
   `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `hop_decay` (0.5), `entity_seeds` (2), `entity_fanout` (4), `entity_decay` (0.05), `w_keyword` (1), `w_vector` (3), `rrf_k` (60), `w_rrf` (0.65), `w_recency` (0), `w_confidence` (0), `half_life_days` (30), `time_phrases`, `w_time`, `w_latest` (see [Time phrases in recall](#time-phrases-in-recall) and the algorithm below).
@@ -468,7 +515,7 @@ bamboo gateway   --config config/cloudflare-r2.toml
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
 | `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]`, `[engine.suggestions]` (`enabled` = false, `ttl_days` = 14, `max_pending` = 50, `confidence` = 0.6), `[engine.consolidation]` (`enabled` = false, `similarity` = 0.9, `neighbours` = 10, `batch` = 1000, `interval_secs` = 3600), `[engine.vector_index]` (`enabled` = true, `min_vectors` = 5000, `probe_dims` = 0 for all, `nprobe` = 0 for automatic, `train_sample` = 50000, `retrain_growth` = 2.0, `check_secs` = 600) |
 | `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms`, `query_prefix`, `document_prefix` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
-| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key` |
+| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key`, `tls_client_ca`, `[[gateway.cert_principals]]`, `[gateway.oidc]`, `[[gateway.team_quotas]]` |
 
 See [`config/local-dev.toml`](../config/local-dev.toml) and [`config/cloudflare-r2.toml`](../config/cloudflare-r2.toml).
 
@@ -502,6 +549,7 @@ Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-t
 | `BAMBOO_SUGGESTIONS` | `on` sets `engine.suggestions.enabled = true` |
 | `BAMBOO_PUBLIC_URL` | `gateway.public_url` |
 | `BAMBOO_TLS_CERT`, `BAMBOO_TLS_KEY` | `gateway.tls_cert`, `gateway.tls_key` |
+| `BAMBOO_OIDC_ISSUER`, `BAMBOO_OIDC_CLIENT_ID`, `BAMBOO_OIDC_CLIENT_SECRET` | `gateway.oidc.issuer`, `client_id`, `client_secret` |
 | `BAMBOO_EMBEDDING_URL`, `BAMBOO_EMBEDDING_MODEL` | `embedding.url`, `embedding.model` |
 | `BAMBOO_EMBEDDING_API_KEY` | The embeddings API key (environment only) |
 | `BAMBOO_EMBEDDING_QUERY_PREFIX`, `BAMBOO_EMBEDDING_DOCUMENT_PREFIX` | `embedding.query_prefix`, `embedding.document_prefix` (`none` = no prefix) |
@@ -534,6 +582,7 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `SG/{uuid}` | A suggested memory waiting for approval (`bincode`: owner, text, about, source, created and expiry times). Never searched or recalled. |
 | `AU/t/{!seq}{uuid}` | Audit entry for one committed write, in the same batch as the write (`bincode`: seq, time, actor, action, maintenance flag, statement SHA-256, idempotency key, ids created / updated / deleted, counts). `!seq` is the commit sequence's bitwise complement (8 bytes, big-endian), so the newest entries sort first. Never edited. See [Audit trail](#audit-trail) |
 | `AU/a/{len}{actor}{!seq}{uuid}` | Empty: lists a principal's entries (not maintenance), newest first; `len` is the actor's byte length (2 bytes, big-endian) |
+| `MB/t/{team}`, `MB/m/{principal}/{team}`, `MB/r/{team}/{principal}` | Organisation: a team and its parent (`bincode`), and a membership, written twice (empty values) so both a principal's teams and a team's members are one prefix scan. Team and principal names must not contain `/` or NUL. See [Teams and organisation](#teams-and-organisation) |
 
 Key encoding rules:
 
@@ -551,7 +600,7 @@ The physical layout is identical on `file://` and `s3://`:
 │   ├── databases.json
 │   ├── leases/<partition>.json     # If-None-Match: * / If-Match: <etag>
 │   ├── tokens/<id>.json            # issued tokens: SHA-256 of the secret, scopes, revoked_at
-│   └── oauth/                      # sign-in: clients/<client_id>.json, codes/<sha256>.json
+│   └── oauth/                      # sign-in: clients/<client_id>.json, codes/<sha256>.json, logins/<sha256>.json
 └── <partition>/                    # managed by unmodified SlateDB
 ```
 
@@ -629,19 +678,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **92.0%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov); other Rust versions can differ by a few tenths):
+Line coverage is **92.4%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov); other Rust versions can differ by a few tenths):
 
 | Crate | Line coverage |
 |---|---|
-| `bamboo-core` | 95.7% |
-| `bamboo-index` | 98.6% |
-| `bamboo-storage` | 91.2% |
-| `bamboo-cypher` | 92.7% |
-| `bamboo-engine` | 90.9% |
-| `bamboo-gateway` | 94.4% |
-| `bamboo-cli` | 85.1% |
-| `bamboo-bench` | 95.0% |
-| **Total** | **92.0%** |
+| `bamboo-core` | 95.8% |
+| `bamboo-index` | 98.3% |
+| `bamboo-storage` | 91.5% |
+| `bamboo-cypher` | 92.9% |
+| `bamboo-engine` | 91.5% |
+| `bamboo-gateway` | 94.3% |
+| `bamboo-cli` | 84.1% |
+| `bamboo-bench` | 94.9% |
+| **Total** | **92.4%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 
@@ -657,13 +706,13 @@ CI runs the same command on every push and pull request. The coverage job fails 
 
 ## Phase 1 scope
 
-Phase 1 deliberately leaves out ingestion connectors and org hierarchies.
+Phase 1 deliberately left out ingestion connectors and org hierarchies. Org hierarchies came in phase 2 ([Teams and organisation](#teams-and-organisation)).
 
 ### Known limitations
 
 * The vector branch ranks every stored vector, with no similarity floor, so a weakly related memory can still fill a slot when few memories match. Use `k` and `token_budget` to keep the block short.
-* mTLS client principals (bearer tokens only today).
-* gRPC has no built-in TLS; only the HTTP API does.
+* The SDK-facing gRPC listener of `serve` and `gateway` has no built-in TLS; the HTTP API and the engine roles' gRPC (with mutual TLS) do.
+* Organisation membership is kept per partition; with several partitions, `org.*` statements must be run in each. Team quotas count only the teams a token or certificate names (not memberships) and are kept per gateway. Company sign-in copies the provider's teams into the issued token when the person signs in; to pick up a change, revoke the token and sign in again.
 * Packages are built only for macOS and Linux (no Windows). Release builds, the `.deb` and the Homebrew formula are produced by the release workflow; `brew install` works once the `bambooo-labs/homebrew-tap` repository and its `HOMEBREW_TAP_TOKEN` secret exist and a release has been tagged.
 * Homebrew needs the tap step because Bamboo is not in Homebrew's main catalogue (homebrew-core), which only accepts OSI-approved open-source licenses; Elastic-2.0 is source-available. **Future:** if the license changes to an open-source one (for example Apache-2.0 or MIT), submit a from-source formula to homebrew-core so `brew install bamboo` works without a tap. Its other requirements are a stable tagged release, a build from source, and enough users to count as notable.
 * Sign-in has no refresh tokens or token expiry, and no CORS headers, so browser-based MCP clients on other origins cannot complete it. Registration is open (as MCP clients expect); a registered client still needs a person's token to get access. Behind a reverse proxy, every request comes from the proxy's address, so the per-address limits on unknown tokens and registration are shared by all clients.

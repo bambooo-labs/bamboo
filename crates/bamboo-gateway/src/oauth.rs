@@ -80,9 +80,10 @@ impl OAuth {
             loop {
                 tick.tick().await;
                 match me.gc().await {
-                    Ok(r) if r.codes + r.clients > 0 => tracing::info!(
+                    Ok(r) if r.codes + r.clients + r.logins > 0 => tracing::info!(
                         codes = r.codes,
                         clients = r.clients,
+                        logins = r.logins,
                         "removed stale sign-in records"
                     ),
                     Ok(_) => {}
@@ -104,6 +105,11 @@ impl OAuth {
             .unwrap_or("127.0.0.1");
         let scheme = if self.tls { "https" } else { "http" };
         format!("{scheme}://{host}")
+    }
+
+    /// The bucket's sign-in records.
+    pub fn store(&self) -> &OAuthStore {
+        &self.store
     }
 
     /// `WWW-Authenticate` for a 401 from `/mcp`.
@@ -373,14 +379,16 @@ pub fn csp_source(redirect_uri: &str) -> Option<String> {
     safe.then_some(src)
 }
 
-/// A sign-in page. `back_to` is the registered redirect URI: browsers apply
-/// `form-action` to the redirect that follows a form post, so the app's
-/// origin must be allowed or the browser never returns to the app.
-fn page(status: StatusCode, body: String, back_to: Option<&str>) -> Response {
-    let form_action = match back_to.and_then(csp_source) {
-        Some(src) => format!("'self' {src}"),
-        None => "'self'".to_string(),
-    };
+/// A sign-in page. `targets` are where its forms may lead: the registered
+/// redirect URI, and the company provider's sign-in page. Browsers apply
+/// `form-action` to the redirect that follows a form submission, so their
+/// origins must be allowed or the browser never gets there.
+fn page(status: StatusCode, body: String, targets: &[&str]) -> Response {
+    let mut form_action = "'self'".to_string();
+    for src in targets.iter().filter_map(|t| csp_source(t)) {
+        form_action.push(' ');
+        form_action.push_str(&src);
+    }
     let csp = format!(
         "default-src 'none'; style-src 'unsafe-inline'; form-action {form_action}; frame-ancestors 'none'"
     );
@@ -407,11 +415,12 @@ fn page(status: StatusCode, body: String, back_to: Option<&str>) -> Response {
         .into_response()
 }
 
-fn error_page(status: StatusCode, msg: &str) -> Response {
+/// An error shown on Bamboo's own page (never redirected).
+pub fn error_page(status: StatusCode, msg: &str) -> Response {
     page(
         status,
         format!("<h1>Cannot sign in</h1><p class=\"err\">{}</p>", esc(msg)),
-        None,
+        &[],
     )
 }
 
@@ -452,7 +461,7 @@ async fn check_client(
 }
 
 /// Where to send the browser back, with `params` added to the query.
-fn redirect_to(uri: &str, params: &[(&str, &str)]) -> Response {
+pub fn redirect_to(uri: &str, params: &[(&str, &str)]) -> Response {
     let mut url = uri.to_string();
     for (k, v) in params {
         if v.is_empty() {
@@ -491,11 +500,93 @@ fn validate_request(p: &HashMap<String, String>) -> Result<(), (&'static str, &'
     Ok(())
 }
 
+/// [`check_client`], then [`validate_request`]: a bad client is shown on
+/// Bamboo's page, a bad request goes back to the app.
+pub async fn check_request(
+    o: &OAuth,
+    p: &HashMap<String, String>,
+) -> Result<OAuthClient, Box<Response>> {
+    let client = check_client(o, p).await?;
+    if let Err((code, why)) = validate_request(p) {
+        let get = |k: &str| p.get(k).map(String::as_str).unwrap_or("");
+        return Err(Box::new(redirect_to(
+            get("redirect_uri"),
+            &[
+                ("error", code),
+                ("error_description", why),
+                ("state", get("state")),
+            ],
+        )));
+    }
+    Ok(client)
+}
+
+/// The OAuth request's own parameters, to carry through a company sign-in.
+pub fn carried(p: &HashMap<String, String>) -> std::collections::BTreeMap<String, String> {
+    CARRIED
+        .iter()
+        .chain(std::iter::once(&"response_type"))
+        .filter_map(|k| p.get(*k).map(|v| (k.to_string(), v.clone())))
+        .collect()
+}
+
+/// Who a sign-in grants access to.
+pub struct Grantee {
+    pub principal: String,
+    pub teams: Vec<String>,
+    pub company: bool,
+    pub partitions: Vec<String>,
+}
+
+/// Issue the one-time code for `who` and send the browser back to the app.
+pub async fn grant(
+    o: &OAuth,
+    client: &OAuthClient,
+    p: &HashMap<String, String>,
+    who: Grantee,
+) -> Response {
+    let get = |k: &str| p.get(k).map(String::as_str).unwrap_or("");
+    let (redirect, state) = (get("redirect_uri"), get("state"));
+    let code = AuthCode {
+        client_id: client.client_id.clone(),
+        redirect_uri: redirect.to_string(),
+        code_challenge: get("code_challenge").to_string(),
+        principal: who.principal,
+        teams: who.teams,
+        company: who.company,
+        partitions: who.partitions,
+        expires_at: AuthCode::expires_from_now(),
+        used: false,
+    };
+    match o.store.issue_code(code).await {
+        Ok(code) => {
+            // Keeps the client from being cleaned up as never used.
+            if let Err(e) = o.store.mark_used(client).await {
+                tracing::warn!("could not mark OAuth client as used: {e}");
+            }
+            redirect_to(redirect, &[("code", &code), ("state", state)])
+        }
+        Err(e) => error_page(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+    }
+}
+
+/// The company provider's sign-in page, when company sign-in is on (its
+/// issuer while the provider's configuration is not known yet). Never waits
+/// on the provider, so token sign-in works when it is down.
+async fn company_page(st: &AppState) -> Option<String> {
+    let oidc = st.oidc.as_ref()?;
+    Some(match oidc.discovery_now() {
+        Some(d) => d.authorization_endpoint,
+        None => oidc.config().issuer.clone(),
+    })
+}
+
 fn form(
     client: &OAuthClient,
     p: &HashMap<String, String>,
     base: &str,
     err: Option<&str>,
+    company: bool,
 ) -> String {
     let hidden: String = CARRIED
         .iter()
@@ -510,11 +601,21 @@ fn form(
     let err = err
         .map(|e| format!("<p class=\"err\">{}</p>", esc(e)))
         .unwrap_or_default();
+    // Company sign-in leaves through `/oauth/oidc/start` with the same
+    // parameters (a GET form, so they arrive as the query).
+    let company = if company {
+        format!(
+            "<form method=\"get\" action=\"/oauth/oidc/start\">{hidden}\
+             <button>Sign in with your company account</button></form><p>or</p>"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "<h1>Allow {name} to use your Bamboo memory?</h1>\
          <p><strong>{name}</strong> wants to recall and remember facts in the memory at <code>{base}</code>, \
          with your access. It gets its own token, which you can revoke with <code>bamboo token revoke</code>.</p>\
-         <p>It will be sent back to <code>{redirect}</code>.</p>{err}\
+         <p>It will be sent back to <code>{redirect}</code>.</p>{err}{company}\
          <form method=\"post\" action=\"/oauth/authorize\">{hidden}\
          <label for=\"t\">Your Bamboo token (from <code>bamboo token create</code>)</label>\
          <input id=\"t\" name=\"token\" type=\"password\" autocomplete=\"off\" required>\
@@ -535,26 +636,16 @@ pub async fn authorize_get(
         Ok(o) => o,
         Err(r) => return *r,
     };
-    let client = match check_client(o, &p).await {
+    let client = match check_request(o, &p).await {
         Ok(c) => c,
         Err(r) => return *r,
     };
     let redirect = p.get("redirect_uri").map(String::as_str).unwrap_or("");
-    let state = p.get("state").map(String::as_str).unwrap_or("");
-    if let Err((code, why)) = validate_request(&p) {
-        return redirect_to(
-            redirect,
-            &[
-                ("error", code),
-                ("error_description", why),
-                ("state", state),
-            ],
-        );
-    }
+    let provider = company_page(&st).await;
     page(
         StatusCode::OK,
-        form(&client, &p, &o.base(&headers), None),
-        Some(redirect),
+        form(&client, &p, &o.base(&headers), None, provider.is_some()),
+        &[redirect, provider.as_deref().unwrap_or("")],
     )
 }
 
@@ -568,22 +659,12 @@ pub async fn authorize_post(
         Ok(o) => o,
         Err(r) => return *r,
     };
-    let client = match check_client(o, &p).await {
+    let client = match check_request(o, &p).await {
         Ok(c) => c,
         Err(r) => return *r,
     };
     let get = |k: &str| p.get(k).map(String::as_str).unwrap_or("");
     let (redirect, state) = (get("redirect_uri"), get("state"));
-    if let Err((code, why)) = validate_request(&p) {
-        return redirect_to(
-            redirect,
-            &[
-                ("error", code),
-                ("error_description", why),
-                ("state", state),
-            ],
-        );
-    }
     if get("action") != "allow" {
         return redirect_to(
             redirect,
@@ -612,6 +693,7 @@ pub async fn authorize_post(
         }
     };
     let Some(caller) = caller else {
+        let provider = company_page(&st).await;
         return page(
             StatusCode::UNAUTHORIZED,
             form(
@@ -619,31 +701,23 @@ pub async fn authorize_post(
                 &p,
                 &o.base(&headers),
                 Some("That token was not accepted. Check it and try again."),
+                provider.is_some(),
             ),
-            Some(redirect),
+            &[redirect, provider.as_deref().unwrap_or("")],
         );
     };
-    let grant = AuthCode {
-        client_id: client.client_id.clone(),
-        redirect_uri: redirect.to_string(),
-        code_challenge: get("code_challenge").to_string(),
-        principal: caller.scope.principal.clone(),
-        teams: caller.scope.teams.iter().cloned().collect(),
-        company: caller.scope.company,
-        partitions: caller.partitions.clone().unwrap_or_default(),
-        expires_at: AuthCode::expires_from_now(),
-        used: false,
-    };
-    match o.store.issue_code(grant).await {
-        Ok(code) => {
-            // Keeps the client from being cleaned up as never used.
-            if let Err(e) = o.store.mark_used(&client).await {
-                tracing::warn!("could not mark OAuth client as used: {e}");
-            }
-            redirect_to(redirect, &[("code", &code), ("state", state)])
-        }
-        Err(e) => error_page(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
-    }
+    grant(
+        o,
+        &client,
+        &p,
+        Grantee {
+            principal: caller.scope.principal.clone(),
+            teams: caller.scope.teams.iter().cloned().collect(),
+            company: caller.scope.company,
+            partitions: caller.partitions.clone().unwrap_or_default(),
+        },
+    )
+    .await
 }
 
 // ------------------------------------------------------------------- token

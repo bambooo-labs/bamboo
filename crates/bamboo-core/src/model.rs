@@ -170,6 +170,10 @@ pub struct ScopeSet {
     pub company: bool,
     /// Administrative callers bypass visibility (used by `bamboo inspect`).
     pub admin: bool,
+    /// Parent teams of `teams`, from the organisation's team tree: their
+    /// memories are readable, but publishing to them needs membership.
+    #[serde(default)]
+    pub inherited: BTreeSet<String>,
 }
 
 impl ScopeSet {
@@ -179,6 +183,7 @@ impl ScopeSet {
             teams: BTreeSet::new(),
             company: false,
             admin: false,
+            inherited: BTreeSet::new(),
         }
     }
 
@@ -198,6 +203,7 @@ impl ScopeSet {
             teams: BTreeSet::new(),
             company: true,
             admin: true,
+            inherited: BTreeSet::new(),
         }
     }
 
@@ -208,7 +214,7 @@ impl ScopeSet {
         }
         match visibility {
             Visibility::Private => false,
-            Visibility::Team(t) => self.teams.contains(t),
+            Visibility::Team(t) => self.teams.contains(t) || self.inherited.contains(t),
             Visibility::Company => self.company,
         }
     }
