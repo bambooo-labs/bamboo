@@ -1011,6 +1011,510 @@
           }
         }
       }
+    },
+    "recall_previous_weights": {
+      "mean_query_ms": 13.83,
+      "tuning": {
+        "n_scored": 83,
+        "n_total": 100,
+        "overall": {
+          "session": {
+            "ndcg_any@1": 0.7831,
+            "ndcg_any@10": 0.8782,
+            "ndcg_any@3": 0.8343,
+            "ndcg_any@30": 0.8879,
+            "ndcg_any@5": 0.8551,
+            "ndcg_any@50": 0.8879,
+            "recall_all@1": 0.1687,
+            "recall_all@10": 0.9277,
+            "recall_all@3": 0.747,
+            "recall_all@30": 1.0,
+            "recall_all@5": 0.8434,
+            "recall_all@50": 1.0,
+            "recall_any@1": 0.7831,
+            "recall_any@10": 0.988,
+            "recall_any@3": 0.9277,
+            "recall_any@30": 1.0,
+            "recall_any@5": 0.9639,
+            "recall_any@50": 1.0
+          },
+          "turn": {}
+        },
+        "by_type": {
+          "knowledge-update": {
+            "n": 14,
+            "session": {
+              "ndcg_any@1": 0.7857,
+              "ndcg_any@10": 0.7917,
+              "ndcg_any@3": 0.7236,
+              "ndcg_any@30": 0.81,
+              "ndcg_any@5": 0.739,
+              "ndcg_any@50": 0.81,
+              "recall_all@1": 0.0,
+              "recall_all@10": 0.8571,
+              "recall_all@3": 0.5,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.5714,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.7857,
+              "recall_any@10": 1.0,
+              "recall_any@3": 1.0,
+              "recall_any@30": 1.0,
+              "recall_any@5": 1.0,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "multi-session": {
+            "n": 25,
+            "session": {
+              "ndcg_any@1": 0.88,
+              "ndcg_any@10": 0.9073,
+              "ndcg_any@3": 0.8821,
+              "ndcg_any@30": 0.9171,
+              "ndcg_any@5": 0.8973,
+              "ndcg_any@50": 0.9171,
+              "recall_all@1": 0.0,
+              "recall_all@10": 0.92,
+              "recall_all@3": 0.72,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.88,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.88,
+              "recall_any@10": 1.0,
+              "recall_any@3": 1.0,
+              "recall_any@30": 1.0,
+              "recall_any@5": 1.0,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "single-session-preference": {
+            "n": 6,
+            "session": {
+              "ndcg_any@1": 0.3333,
+              "ndcg_any@10": 0.7295,
+              "ndcg_any@3": 0.6052,
+              "ndcg_any@30": 0.7295,
+              "ndcg_any@5": 0.6769,
+              "ndcg_any@50": 0.7295,
+              "recall_all@1": 0.3333,
+              "recall_all@10": 1.0,
+              "recall_all@3": 0.6667,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.8333,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.3333,
+              "recall_any@10": 1.0,
+              "recall_any@3": 0.6667,
+              "recall_any@30": 1.0,
+              "recall_any@5": 0.8333,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "single-session-user": {
+            "n": 13,
+            "session": {
+              "ndcg_any@1": 0.6154,
+              "ndcg_any@10": 0.9124,
+              "ndcg_any@3": 0.8462,
+              "ndcg_any@30": 0.9124,
+              "ndcg_any@5": 0.9124,
+              "ndcg_any@50": 0.9124,
+              "recall_all@1": 0.6154,
+              "recall_all@10": 1.0,
+              "recall_all@3": 0.8462,
+              "recall_all@30": 1.0,
+              "recall_all@5": 1.0,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.6154,
+              "recall_any@10": 1.0,
+              "recall_any@3": 0.8462,
+              "recall_any@30": 1.0,
+              "recall_any@5": 1.0,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "temporal-reasoning": {
+            "n": 25,
+            "session": {
+              "ndcg_any@1": 0.88,
+              "ndcg_any@10": 0.9155,
+              "ndcg_any@3": 0.8974,
+              "ndcg_any@30": 0.9276,
+              "ndcg_any@5": 0.8909,
+              "ndcg_any@50": 0.9276,
+              "recall_all@1": 0.16,
+              "recall_all@10": 0.92,
+              "recall_all@3": 0.88,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.88,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.88,
+              "recall_any@10": 0.96,
+              "recall_any@3": 0.92,
+              "recall_any@30": 1.0,
+              "recall_any@5": 0.92,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          }
+        }
+      },
+      "heldout": {
+        "n_scored": 336,
+        "n_total": 400,
+        "overall": {
+          "session": {
+            "ndcg_any@1": 0.8214,
+            "ndcg_any@10": 0.8711,
+            "ndcg_any@3": 0.8359,
+            "ndcg_any@30": 0.8844,
+            "ndcg_any@5": 0.8517,
+            "ndcg_any@50": 0.8844,
+            "recall_all@1": 0.2232,
+            "recall_all@10": 0.9048,
+            "recall_all@3": 0.7202,
+            "recall_all@30": 1.0,
+            "recall_all@5": 0.8065,
+            "recall_all@50": 1.0,
+            "recall_any@1": 0.8214,
+            "recall_any@10": 0.9911,
+            "recall_any@3": 0.9494,
+            "recall_any@30": 1.0,
+            "recall_any@5": 0.9673,
+            "recall_any@50": 1.0
+          },
+          "turn": {}
+        },
+        "by_type": {
+          "knowledge-update": {
+            "n": 58,
+            "session": {
+              "ndcg_any@1": 0.8966,
+              "ndcg_any@10": 0.7572,
+              "ndcg_any@3": 0.7023,
+              "ndcg_any@30": 0.7829,
+              "ndcg_any@5": 0.7189,
+              "ndcg_any@50": 0.7829,
+              "recall_all@1": 0.0172,
+              "recall_all@10": 0.7931,
+              "recall_all@3": 0.5,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.569,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.8966,
+              "recall_any@10": 1.0,
+              "recall_any@3": 1.0,
+              "recall_any@30": 1.0,
+              "recall_any@5": 1.0,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "multi-session": {
+            "n": 96,
+            "session": {
+              "ndcg_any@1": 0.8854,
+              "ndcg_any@10": 0.8719,
+              "ndcg_any@3": 0.8417,
+              "ndcg_any@30": 0.8901,
+              "ndcg_any@5": 0.8494,
+              "ndcg_any@50": 0.8901,
+              "recall_all@1": 0.0,
+              "recall_all@10": 0.8646,
+              "recall_all@3": 0.625,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.7708,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.8854,
+              "recall_any@10": 1.0,
+              "recall_any@3": 0.9479,
+              "recall_any@30": 1.0,
+              "recall_any@5": 0.9583,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "single-session-assistant": {
+            "n": 5,
+            "session": {
+              "ndcg_any@1": 1.0,
+              "ndcg_any@10": 1.0,
+              "ndcg_any@3": 1.0,
+              "ndcg_any@30": 1.0,
+              "ndcg_any@5": 1.0,
+              "ndcg_any@50": 1.0,
+              "recall_all@1": 1.0,
+              "recall_all@10": 1.0,
+              "recall_all@3": 1.0,
+              "recall_all@30": 1.0,
+              "recall_all@5": 1.0,
+              "recall_all@50": 1.0,
+              "recall_any@1": 1.0,
+              "recall_any@10": 1.0,
+              "recall_any@3": 1.0,
+              "recall_any@30": 1.0,
+              "recall_any@5": 1.0,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "single-session-preference": {
+            "n": 24,
+            "session": {
+              "ndcg_any@1": 0.5,
+              "ndcg_any@10": 0.8383,
+              "ndcg_any@3": 0.7763,
+              "ndcg_any@30": 0.8485,
+              "ndcg_any@5": 0.7942,
+              "ndcg_any@50": 0.8485,
+              "recall_all@1": 0.5,
+              "recall_all@10": 0.9583,
+              "recall_all@3": 0.7917,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.8333,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.5,
+              "recall_any@10": 0.9583,
+              "recall_any@3": 0.7917,
+              "recall_any@30": 1.0,
+              "recall_any@5": 0.8333,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "single-session-user": {
+            "n": 51,
+            "session": {
+              "ndcg_any@1": 0.8431,
+              "ndcg_any@10": 0.9561,
+              "ndcg_any@3": 0.9463,
+              "ndcg_any@30": 0.9607,
+              "ndcg_any@5": 0.9561,
+              "ndcg_any@50": 0.9607,
+              "recall_all@1": 0.8431,
+              "recall_all@10": 0.9804,
+              "recall_all@3": 0.9608,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.9804,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.8431,
+              "recall_any@10": 0.9804,
+              "recall_any@3": 0.9608,
+              "recall_any@30": 1.0,
+              "recall_any@5": 0.9804,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "temporal-reasoning": {
+            "n": 102,
+            "session": {
+              "ndcg_any@1": 0.7745,
+              "ndcg_any@10": 0.8941,
+              "ndcg_any@3": 0.8572,
+              "ndcg_any@30": 0.9014,
+              "ndcg_any@5": 0.8836,
+              "ndcg_any@50": 0.9014,
+              "recall_all@1": 0.1373,
+              "recall_all@10": 0.951,
+              "recall_all@3": 0.7843,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.8725,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.7745,
+              "recall_any@10": 0.9902,
+              "recall_any@3": 0.951,
+              "recall_any@30": 1.0,
+              "recall_any@5": 0.9804,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          }
+        }
+      },
+      "all": {
+        "n_scored": 419,
+        "n_total": 500,
+        "overall": {
+          "session": {
+            "ndcg_any@1": 0.8138,
+            "ndcg_any@10": 0.8725,
+            "ndcg_any@3": 0.8356,
+            "ndcg_any@30": 0.8851,
+            "ndcg_any@5": 0.8524,
+            "ndcg_any@50": 0.8851,
+            "recall_all@1": 0.2124,
+            "recall_all@10": 0.9093,
+            "recall_all@3": 0.7255,
+            "recall_all@30": 1.0,
+            "recall_all@5": 0.8138,
+            "recall_all@50": 1.0,
+            "recall_any@1": 0.8138,
+            "recall_any@10": 0.9905,
+            "recall_any@3": 0.9451,
+            "recall_any@30": 1.0,
+            "recall_any@5": 0.9666,
+            "recall_any@50": 1.0
+          },
+          "turn": {}
+        },
+        "by_type": {
+          "knowledge-update": {
+            "n": 72,
+            "session": {
+              "ndcg_any@1": 0.875,
+              "ndcg_any@10": 0.7639,
+              "ndcg_any@3": 0.7064,
+              "ndcg_any@30": 0.7882,
+              "ndcg_any@5": 0.7228,
+              "ndcg_any@50": 0.7882,
+              "recall_all@1": 0.0139,
+              "recall_all@10": 0.8056,
+              "recall_all@3": 0.5,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.5694,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.875,
+              "recall_any@10": 1.0,
+              "recall_any@3": 1.0,
+              "recall_any@30": 1.0,
+              "recall_any@5": 1.0,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "multi-session": {
+            "n": 121,
+            "session": {
+              "ndcg_any@1": 0.8843,
+              "ndcg_any@10": 0.8792,
+              "ndcg_any@3": 0.8501,
+              "ndcg_any@30": 0.8957,
+              "ndcg_any@5": 0.8593,
+              "ndcg_any@50": 0.8957,
+              "recall_all@1": 0.0,
+              "recall_all@10": 0.876,
+              "recall_all@3": 0.6446,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.7934,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.8843,
+              "recall_any@10": 1.0,
+              "recall_any@3": 0.9587,
+              "recall_any@30": 1.0,
+              "recall_any@5": 0.9669,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "single-session-assistant": {
+            "n": 5,
+            "session": {
+              "ndcg_any@1": 1.0,
+              "ndcg_any@10": 1.0,
+              "ndcg_any@3": 1.0,
+              "ndcg_any@30": 1.0,
+              "ndcg_any@5": 1.0,
+              "ndcg_any@50": 1.0,
+              "recall_all@1": 1.0,
+              "recall_all@10": 1.0,
+              "recall_all@3": 1.0,
+              "recall_all@30": 1.0,
+              "recall_all@5": 1.0,
+              "recall_all@50": 1.0,
+              "recall_any@1": 1.0,
+              "recall_any@10": 1.0,
+              "recall_any@3": 1.0,
+              "recall_any@30": 1.0,
+              "recall_any@5": 1.0,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "single-session-preference": {
+            "n": 30,
+            "session": {
+              "ndcg_any@1": 0.4667,
+              "ndcg_any@10": 0.8166,
+              "ndcg_any@3": 0.7421,
+              "ndcg_any@30": 0.8247,
+              "ndcg_any@5": 0.7708,
+              "ndcg_any@50": 0.8247,
+              "recall_all@1": 0.4667,
+              "recall_all@10": 0.9667,
+              "recall_all@3": 0.7667,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.8333,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.4667,
+              "recall_any@10": 0.9667,
+              "recall_any@3": 0.7667,
+              "recall_any@30": 1.0,
+              "recall_any@5": 0.8333,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "single-session-user": {
+            "n": 64,
+            "session": {
+              "ndcg_any@1": 0.7969,
+              "ndcg_any@10": 0.9472,
+              "ndcg_any@3": 0.926,
+              "ndcg_any@30": 0.9509,
+              "ndcg_any@5": 0.9472,
+              "ndcg_any@50": 0.9509,
+              "recall_all@1": 0.7969,
+              "recall_all@10": 0.9844,
+              "recall_all@3": 0.9375,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.9844,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.7969,
+              "recall_any@10": 0.9844,
+              "recall_any@3": 0.9375,
+              "recall_any@30": 1.0,
+              "recall_any@5": 0.9844,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          },
+          "temporal-reasoning": {
+            "n": 127,
+            "session": {
+              "ndcg_any@1": 0.7953,
+              "ndcg_any@10": 0.8983,
+              "ndcg_any@3": 0.8651,
+              "ndcg_any@30": 0.9066,
+              "ndcg_any@5": 0.885,
+              "ndcg_any@50": 0.9066,
+              "recall_all@1": 0.1417,
+              "recall_all@10": 0.9449,
+              "recall_all@3": 0.8031,
+              "recall_all@30": 1.0,
+              "recall_all@5": 0.874,
+              "recall_all@50": 1.0,
+              "recall_any@1": 0.7953,
+              "recall_any@10": 0.9843,
+              "recall_any@3": 0.9449,
+              "recall_any@30": 1.0,
+              "recall_any@5": 0.9685,
+              "recall_any@50": 1.0
+            },
+            "turn": {}
+          }
+        }
+      }
     }
+  },
+  "vectors": "Vectors embedded on 2026-12-07 with embed_local.py at main 4913ea7, resumed after an interruption at 18,500 of 18,863 texts; embed_seconds and peak memory cover only the resumed part (resumed: 18500).",
+  "runs_flags": {
+    "vector": "--mode vector --k 1000 --as-of-after-history",
+    "recall": "--mode recall --k 1000 --as-of-after-history (current defaults)",
+    "recall_previous_weights": "--mode recall --k 1000 --as-of-after-history --w-vector 1 --w-recency 0.2 --w-confidence 0.15 --w-time 0.3 --w-latest 0.05"
   }
 }

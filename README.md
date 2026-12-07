@@ -149,7 +149,7 @@ Then an AI answered every question using what Bamboo found, and another AI grade
 | **Bamboo's 10 best results** | **91.0%** |
 | Perfect memory (only the right parts) | 93.4% |
 
-"Perfect memory" is the best any memory could do, so Bamboo is within 2.4 points of it. Both scores cover all 500 questions with the same AI (DeepSeek-V4.1-Flash), measured on the same days, give or take about 2.5 points. The method and full results are on [the benchmark page](bench/longmemeval/README.md).
+"Perfect memory" is the best any memory could do, so Bamboo is within 2.4 points of it. Both scores cover all 500 questions with the same AI (DeepSeek-V4.1-Flash), measured on the same days, give or take about 2.5 points. The 500 include the 100 questions used to tune Bamboo's search; on the other 400 alone it is 91.2% against 94.2%. The method and full results are on [the benchmark page](bench/longmemeval/README.md).
 
 ## Learn more
 

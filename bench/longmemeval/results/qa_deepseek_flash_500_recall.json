@@ -94,6 +94,19 @@
    }
   }
  },
+ "by_split": {
+  "tuning": {
+   "questions": 100,
+   "bamboo_accuracy": 90.0,
+   "oracle_accuracy": 90.0
+  },
+  "heldout": {
+   "questions": 400,
+   "bamboo_accuracy": 91.2,
+   "oracle_accuracy": 94.2
+  }
+ },
+ "split_note": "tuning = every fifth question in dataset order (bakeoff.split_of), on which the fusion weights and the default embedding model were chosen; heldout = the other 400.",
  "usage": {
   "bamboo": {
    "reader:deepseek-flash": {
