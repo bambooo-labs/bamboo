@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="484" viewBox="0 0 1000 484" role="img" aria-label="Recall pipeline: the question runs a BM25 keyword search and an int8 vector search in parallel; weighted reciprocal rank fusion combines them (keyword weight 1, vector weight 3, k 60); graph expansion adds connected facts; results are ranked by relevance and packed into a token budget as a numbered memory block. Visibility and time are filtered inside every scan.">
+<title>How recall picks the facts</title><desc>Recall pipeline: the question runs a BM25 keyword search and an int8 vector search in parallel; weighted reciprocal rank fusion combines them (keyword weight 1, vector weight 3, k 60); graph expansion adds connected facts; results are ranked by relevance and packed into a token budget as a numbered memory block. Visibility and time are filtered inside every scan.</desc>
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#a3a7ad"/></marker>
+<marker id="ah-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#338ced"/></marker>
+<marker id="ah-store" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2fbf8f"/></marker>
+<marker id="ah-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e0a040"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="999" height="483" rx="12" fill="#191919" stroke="#3b3d42"/>
+<g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
+<text x="32" y="44" font-size="20" font-weight="600" fill="#efefef">How recall picks the facts</text>
+<text x="32" y="68" font-size="13" fill="#a3a7ad">memory.recall: the same steps behind MCP, HTTP, the SDKs and the proxy. Default settings shown.</text>
+<rect x="32" y="150" width="140" height="92" rx="10" fill="#26282c" stroke="#3b3d42"/>
+<text x="46" y="175" font-size="13" font-weight="600" fill="#efefef">Question</text>
+<text x="46" y="194" font-size="11.5" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">why did</text>
+<text x="46" y="212" font-size="11.5" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">checkout-api</text>
+<text x="46" y="230" font-size="11.5" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">return ERR_504?</text>
+<rect x="204" y="100" width="190" height="88" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="218" y="125" font-size="13" font-weight="600" fill="#efefef">Keyword search</text>
+<text x="218" y="144" font-size="12" fill="#a3a7ad">BM25 over FT/ postings</text>
+<text x="218" y="162" font-size="12" fill="#a3a7ad">stemmed English</text>
+<text x="218" y="180" font-size="12" fill="#a3a7ad">k1 0.6 · b 0.75</text>
+<rect x="204" y="204" width="190" height="88" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="218" y="229" font-size="13" font-weight="600" fill="#efefef">Meaning search</text>
+<text x="218" y="248" font-size="12" fill="#a3a7ad">int8 dot product (SIMD)</text>
+<text x="218" y="266" font-size="12" fill="#a3a7ad">over VEC/ or VI/ clusters</text>
+<text x="218" y="284" font-size="12" fill="#a3a7ad">local EmbeddingGemma</text>
+<path d="M172,180 L188,180 L188,146 L204,146" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<path d="M172,212 L188,212 L188,246 L204,246" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<rect x="424" y="144" width="164" height="104" rx="10" fill="#1a2738" stroke="#338ced"/>
+<text x="438" y="169" font-size="13" font-weight="600" fill="#efefef">Weighted RRF</text>
+<text x="438" y="188" font-size="11.5" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">1/(60+rank_kw)</text>
+<text x="438" y="206" font-size="11.5" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">+ 3/(60+rank_vec)</text>
+<text x="438" y="224" font-size="12" fill="#a3a7ad">ties share a rank</text>
+<path d="M394,146 L409,146 L409,180 L424,180" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<path d="M394,246 L409,246 L409,212 L424,212" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<rect x="614" y="144" width="156" height="104" rx="10" fill="#1a2738" stroke="#338ced"/>
+<text x="628" y="169" font-size="13" font-weight="600" fill="#efefef">Graph expansion</text>
+<text x="628" y="188" font-size="12" fill="#a3a7ad">top 8 seeds, 1 hop</text>
+<text x="628" y="206" font-size="12" fill="#a3a7ad">neighbour × 0.5</text>
+<text x="628" y="224" font-size="12" fill="#a3a7ad">shared entity × 0.05</text>
+<path d="M588,196 L614,196" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<rect x="796" y="144" width="176" height="104" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="810" y="169" font-size="13" font-weight="600" fill="#efefef">Rank &amp; pack</text>
+<text x="810" y="187.5" font-size="11.5" fill="#a3a7ad">relevance first; ties go to</text>
+<text x="810" y="205.0" font-size="11.5" fill="#a3a7ad">confidence, then newer</text>
+<text x="810" y="222.5" font-size="11.5" fill="#a3a7ad">≤ 2,000 tokens</text>
+<path d="M770,196 L796,196" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<rect x="204" y="312" width="768" height="96" rx="10" fill="#26282c" stroke="#3b3d42"/>
+<text x="220" y="336" font-size="11.5" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">&lt;memory query=&quot;why did checkout-api return ERR_504?&quot; facts=&quot;2&quot;&gt;</text>
+<text x="220" y="355" font-size="11.5" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">[1] Alex raised the checkout-api timeout to 30 seconds after ERR_504 · about: Alex, checkout-api</text>
+<text x="220" y="374" font-size="11.5" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">[2] ERR_504 started after the payments-db failover · source: slack://#payments</text>
+<text x="220" y="393" font-size="11.5" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">&lt;/memory&gt;</text>
+<path d="M884,248 L884,312" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<text x="32" y="332" font-size="12" fill="#efefef" font-weight="600">What your AI gets:</text>
+<text x="32" y="350" font-size="12" fill="#a3a7ad">numbered facts with</text>
+<text x="32" y="368" font-size="12" fill="#a3a7ad">dates, entities and</text>
+<text x="32" y="386" font-size="12" fill="#a3a7ad">sources, to quote</text>
+<rect x="204" y="424" width="768" height="34" rx="8" fill="#2d2515" stroke="#e0a040"/>
+<text x="220" y="446" font-size="12" fill="#efefef" font-weight="600">Inside every scan and hop:</text>
+<text x="380" y="446" font-size="12" fill="#a3a7ad">visibility (private · team:&lt;id&gt; · company) and time (as_of) are applied by the planner.</text>
+</g>
+</svg>

@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="600" viewBox="0 0 1000 600" role="img" aria-label="Memory graph: four facts about an incident. &#x27;checkout-api timeout is 10 seconds&#x27; is superseded by &#x27;Alex raised the checkout-api timeout to 30 seconds after ERR_504&#x27;. Facts link with ABOUT edges to the entities Alex, checkout-api and payments-db, and with a FROM edge to the episode slack://#payments. A private fact records that Alex likes summaries as three bullets. A timeline shows that recall as of November 10 returns the 10 second timeout and recall now returns 30 seconds.">
+<title>What Bamboo stores</title><desc>Memory graph: four facts about an incident. &#x27;checkout-api timeout is 10 seconds&#x27; is superseded by &#x27;Alex raised the checkout-api timeout to 30 seconds after ERR_504&#x27;. Facts link with ABOUT edges to the entities Alex, checkout-api and payments-db, and with a FROM edge to the episode slack://#payments. A private fact records that Alex likes summaries as three bullets. A timeline shows that recall as of November 10 returns the 10 second timeout and recall now returns 30 seconds.</desc>
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#a3a7ad"/></marker>
+<marker id="ah-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#338ced"/></marker>
+<marker id="ah-store" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2fbf8f"/></marker>
+<marker id="ah-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e0a040"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="999" height="599" rx="12" fill="#191919" stroke="#3b3d42"/>
+<g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
+<text x="32" y="44" font-size="20" font-weight="600" fill="#efefef">What Bamboo stores</text>
+<text x="32" y="68" font-size="13" fill="#a3a7ad">Facts link to the people and services they are about and to where they came from. A change adds a fact; the old one stays.</text>
+<text x="300" y="100" font-size="11" fill="#6e7378" font-weight="600">FACTS (:Fact)</text>
+<text x="740" y="100" font-size="11" fill="#6e7378" font-weight="600">ENTITIES (:Entity)</text>
+<text x="32" y="100" font-size="11" fill="#6e7378" font-weight="600">SOURCES (:Episode)</text>
+<rect x="300" y="112" width="340" height="64" rx="10" fill="#191919" stroke="#6e7378" stroke-dasharray="5 4"/>
+<text x="314" y="137" font-size="13" font-weight="600" fill="#6e7378">checkout-api timeout is 10 seconds</text>
+<text x="314" y="156" font-size="12" fill="#6e7378">valid Nov 3 → Dec 1 · kept for as_of</text>
+<rect x="532" y="148" width="96.6" height="17" rx="8.5" fill="#222326" stroke="#3b3d42"/>
+<text x="580.3" y="160.2" font-size="10.5" fill="#3b3d42" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">team:payments</text>
+<rect x="300" y="214" width="340" height="78" rx="10" fill="#1a2738" stroke="#338ced"/>
+<text x="314" y="239" font-size="13" font-weight="600" fill="#efefef">Alex raised the checkout-api timeout</text>
+<text x="314" y="258" font-size="12" fill="#a3a7ad">to 30 seconds after ERR_504</text>
+<text x="314" y="276" font-size="12" fill="#a3a7ad">valid from Dec 1</text>
+<rect x="532" y="270" width="96.6" height="17" rx="8.5" fill="#1a2738" stroke="#338ced"/>
+<text x="580.3" y="282.2" font-size="10.5" fill="#338ced" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">team:payments</text>
+<rect x="300" y="330" width="340" height="64" rx="10" fill="#1a2738" stroke="#338ced"/>
+<text x="314" y="355" font-size="13" font-weight="600" fill="#efefef">ERR_504 started after the</text>
+<text x="314" y="374" font-size="12" fill="#a3a7ad">payments-db failover</text>
+<rect x="532" y="370" width="96.6" height="17" rx="8.5" fill="#1a2738" stroke="#338ced"/>
+<text x="580.3" y="382.2" font-size="10.5" fill="#338ced" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">team:payments</text>
+<rect x="300" y="420" width="340" height="50" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="314" y="445" font-size="13" font-weight="600" fill="#efefef">Alex likes summaries as three bullets</text>
+<rect x="580" y="434" width="57.6" height="17" rx="8.5" fill="#222326" stroke="#3b3d42"/>
+<text x="608.8" y="446.2" font-size="10.5" fill="#3b3d42" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">private</text>
+<path d="M330,214 L330,176" fill="none" stroke="#e0a040" stroke-width="1.4" marker-end="url(#ah-warn)"/>
+<text x="338.0" y="199.0" font-size="11" fill="#a3a7ad" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">SUPERSEDES</text>
+<rect x="740" y="150" width="150" height="34" rx="17.0" fill="#16302a" stroke="#2fbf8f"/>
+<text x="815.0" y="171.7" font-size="13" font-weight="600" fill="#efefef" text-anchor="middle">Alex</text>
+<rect x="740" y="250" width="150" height="34" rx="17.0" fill="#16302a" stroke="#2fbf8f"/>
+<text x="815.0" y="271.7" font-size="13" font-weight="600" fill="#efefef" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">checkout-api</text>
+<rect x="740" y="345" width="150" height="34" rx="17.0" fill="#16302a" stroke="#2fbf8f"/>
+<text x="815.0" y="366.7" font-size="13" font-weight="600" fill="#efefef" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">payments-db</text>
+<path d="M640,140 L740,260" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<path d="M640,236 L740,170" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<text x="685.0" y="200.3" font-size="11" fill="#a3a7ad" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">ABOUT</text>
+<path d="M640,254 L740,267" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<path d="M640,352 L740,274" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<path d="M640,366 L740,362" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<path d="M640,445 L760,184" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<rect x="32" y="330" width="210" height="64" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="46" y="355" font-size="13" font-weight="600" fill="#efefef">Episode</text>
+<text x="46" y="374" font-size="11.5" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">slack://#payments</text>
+<path d="M300,362 L242,362" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<text x="271.0" y="354.0" font-size="11" fill="#a3a7ad" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">FROM</text>
+<text x="32" y="150" font-size="12" fill="#a3a7ad">Each memory is one :Fact.</text>
+<text x="32" y="168" font-size="12" fill="#a3a7ad">about: [...] adds :Entity nodes,</text>
+<text x="32" y="186" font-size="12" fill="#a3a7ad">source adds an :Episode.</text>
+<text x="32" y="212" font-size="12" fill="#a3a7ad">Every node and edge has a</text>
+<text x="32" y="230" font-size="12" fill="#a3a7ad">UUIDv7 and valid_from / valid_to.</text>
+<text x="32" y="256" font-size="12" fill="#a3a7ad">Recall crosses shared entities,</text>
+<text x="32" y="274" font-size="12" fill="#a3a7ad">so “Alex” links facts saved</text>
+<text x="32" y="292" font-size="12" fill="#a3a7ad">in different conversations.</text>
+<line x1="300" y1="530" x2="940" y2="530" stroke="#3b3d42" stroke-width="1.5"/>
+<text x="32" y="534" font-size="12" fill="#efefef" font-weight="600">Time travel (as_of)</text>
+<line x1="335.55555555555554" y1="525" x2="335.55555555555554" y2="535" stroke="#a3a7ad" stroke-width="1"/>
+<text x="335.55555555555554" y="552" font-size="11" fill="#a3a7ad" text-anchor="middle">Nov 3</text>
+<line x1="833.3333333333334" y1="525" x2="833.3333333333334" y2="535" stroke="#a3a7ad" stroke-width="1"/>
+<text x="833.3333333333334" y="552" font-size="11" fill="#a3a7ad" text-anchor="middle">Dec 1</text>
+<line x1="940.0" y1="525" x2="940.0" y2="535" stroke="#a3a7ad" stroke-width="1"/>
+<text x="940.0" y="552" font-size="11" fill="#a3a7ad" text-anchor="middle">Dec 7</text>
+<rect x="335.6" y="514" width="497.8" height="8" rx="4" fill="#6e7378"/>
+<rect x="833.3" y="514" width="106.7" height="8" rx="4" fill="#338ced"/>
+<text x="335.55555555555554" y="506" font-size="11" fill="#a3a7ad">10 seconds</text>
+<text x="940.0" y="506" font-size="11" fill="#338ced" text-anchor="end">30 seconds</text>
+<line x1="460.0" y1="490" x2="460.0" y2="560" stroke="#e0a040" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="460.0" y="574" font-size="11" fill="#e0a040" text-anchor="middle">recall as_of Nov 10 → “10 seconds”</text>
+<text x="940.0" y="574" font-size="11" fill="#338ced" text-anchor="end">recall now (Dec 7) → “30 seconds”</text>
+</g>
+</svg>
