@@ -9,7 +9,7 @@ All memory is kept in a folder on your computer or in a cloud storage bucket (Am
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-cards-dark.svg">
-  <img alt="Bamboo on LongMemEval: 84.6% answer accuracy on LongMemEval-S with DeepSeek reading Bamboo's top 10 sessions, 91.0% with perfect memory (the same model given only the true evidence), all the evidence in the top 10 for 97.9% of held-out questions with local semantic search (EmbeddingGemma), 70.9% Recall@5 at 1M tokens on LongMemEval-M (22.7% more than BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
+  <img alt="Bamboo on LongMemEval: 91.0% answer accuracy on LongMemEval-S with DeepSeek reading Bamboo's top 10 sessions, 93.4% with perfect memory (the same model given only the true evidence), all the evidence in the top 10 for 97.9% of held-out questions with local semantic search (EmbeddingGemma), 70.9% Recall@5 at 1M tokens on LongMemEval-M (22.7% more than BM25), and a 1.6 ms median query" src="docs/assets/bench-cards-light.svg">
 </picture>
 
 ## Why Bamboo
@@ -146,10 +146,10 @@ Then an AI answered every question using what Bamboo found, and another AI grade
 
 | What the AI was given | Correct answers |
 |---|---|
-| **Bamboo's 10 best results** | **84.6%** |
-| Perfect memory (only the right parts) | 91.0% |
+| **Bamboo's 10 best results** | **91.0%** |
+| Perfect memory (only the right parts) | 93.4% |
 
-"Perfect memory" is the best any memory could do, so Bamboo gets most of the way there. Both scores cover all 500 questions with the same AI (DeepSeek-V4.1-Flash), give or take about 3 points. The method and full results are on [the benchmark page](bench/longmemeval/README.md).
+"Perfect memory" is the best any memory could do, so Bamboo is within 2.4 points of it. Both scores cover all 500 questions with the same AI (DeepSeek-V4.1-Flash), measured on the same days, give or take about 2.5 points. The method and full results are on [the benchmark page](bench/longmemeval/README.md).
 
 ## Learn more
 

@@ -303,13 +303,40 @@ Numbers, per-type tables, the extraction statistics and the grid are in `results
 
 ## Answer accuracy: measured with DeepSeek
 
-Bamboo's answer accuracy was measured on **all 500 questions** of `LongMemEval_S`, with **DeepSeek-V4.1-Flash**, DeepSeek's latest Flash model, as both the answering and the grading model (API model `deepseek-flash`, temperature 0, low reasoning effort, an 8,000-token answer budget). The model was confirmed through DeepSeek's `/models` endpoint and the served build fingerprint, which was the same for all 2,000 requests; `run_qa_compat.py` records both in `run_meta.json`. `qa/run_qa_compat.py` reuses LongMemEval's own code for everything else:
+Bamboo's answer accuracy was measured on **all 500 questions** of `LongMemEval_S`, with **DeepSeek-V4.1-Flash** as both the answering and the grading model (API model `deepseek-flash`, temperature 0, low reasoning effort, an 8,000-token answer budget). The model was confirmed through DeepSeek's `/models` endpoint and the served build fingerprint, which was the same for every request; `run_qa_compat.py` records both in `run_meta.json`. `qa/run_qa_compat.py` reuses LongMemEval's own code for everything else:
 
-- **Prompts:** built by LongMemEval's `prepare_prompt` (Chain-of-Note, top 10 sessions retrieved by Bamboo's `memory.keyword`).
+- **Prompts:** built by LongMemEval's `prepare_prompt` (Chain-of-Note, the top 10 sessions retrieved by Bamboo).
+- **Retrieval:** Bamboo's default `memory.recall` with EmbeddingGemma vectors, as in [Combining keywords and vectors](#combining-keywords-and-vectors) (`bamboo-bench --mode recall --k 1000 --as-of-after-history`, built from main at `4913ea7`).
 - **Grading:** uses LongMemEval's `get_anscheck_prompt`, the same yes/no prompt per question type as `evaluate_qa.py`.
-- **Ceiling:** the same 500 questions were also run with only the true evidence sessions ("perfect memory", from `longmemeval_oracle.json`), with the same model and settings.
+- **Ceiling:** the same 500 questions were also run with only the true evidence sessions ("perfect memory", from `longmemeval_oracle.json`), with the same model and settings, on the same days.
 
 | Question type | n | Bamboo, top 10 sessions | Perfect memory |
+|---|---|---|---|
+| single-session-user | 70 | 95.7% | 97.1% |
+| single-session-assistant | 56 | 98.2% | 100.0% |
+| single-session-preference | 30 | 70.0% | 70.0% |
+| multi-session | 133 | 86.5% | 88.0% |
+| knowledge-update | 78 | 89.7% | 94.9% |
+| temporal-reasoning | 133 | 95.5% | 98.5% |
+| **Overall** | **500** | **91.0%** | **93.4%** |
+| Task-averaged | | 89.3% | 91.4% |
+| Abstention questions | 30 | 76.7% | 83.3% |
+
+**What it shows:**
+
+- **Bamboo is 2.4 points below perfect memory** (91.0% vs 93.4%) with the same model. It was right on 9 questions where perfect memory was wrong, and wrong on 21 where perfect memory was right.
+- **The remaining gap is spread out:** 5 knowledge-update, 5 multi-session, 4 preference, 4 temporal-reasoning and 3 single-session questions.
+- **The margin of error** on 500 questions is about ±2.5 points for Bamboo and ±2.2 for perfect memory.
+- **Every answer finished normally.** No answer hit the token budget.
+- **Tokens:** 15.3M input tokens for Bamboo and 3.3M for perfect memory.
+
+Per-question grades and Bamboo's answers are in `results/qa_deepseek_flash_500_recall.json`. Answer accuracy depends on the answering and grading model as well as on retrieval, so only compare results measured with the same model, and each run with its own perfect-memory ceiling.
+
+### Earlier run: keyword search
+
+The first measurement (2026-11-27, `results/qa_deepseek_flash_500.json`) gave the reader the top 10 sessions from `memory.keyword`, before Bamboo combined keywords with vectors by default. It scored **84.6%**, against **91.0%** for perfect memory on the same day: 6.4 points below.
+
+| Question type | n | `memory.keyword`, top 10 | Perfect memory (then) |
 |---|---|---|---|
 | single-session-user | 70 | 98.6% | 97.1% |
 | single-session-assistant | 56 | 94.6% | 100.0% |
@@ -318,19 +345,8 @@ Bamboo's answer accuracy was measured on **all 500 questions** of `LongMemEval_S
 | knowledge-update | 78 | 88.5% | 93.6% |
 | temporal-reasoning | 133 | 85.7% | 97.0% |
 | **Overall** | **500** | **84.6%** | **91.0%** |
-| Task-averaged | | 83.8% | 87.7% |
-| Abstention questions | 30 | 76.7% | 80.0% |
 
-**What it shows:**
-
-- **Bamboo is 6.4 points below perfect memory** (84.6% vs 91.0%) with the same model. It was right on 17 questions where perfect memory was wrong, and wrong on 49 where perfect memory was right.
-- **The gap is in multi-session and temporal-reasoning questions.** These need every related session, and keyword search misses sessions that describe the same thing in other words: for "order of my trips", two of three trip sessions can rank outside the top 10. Hybrid (keyword + vector) retrieval targets exactly this.
-- **Preference questions** score higher with Bamboo than with perfect memory (60.0% vs 53.3%), and the model finds them hard either way.
-- **The margin of error** on 500 questions is about ±3.2 points for Bamboo and ±2.5 for perfect memory.
-- **Every answer finished normally.** No answer hit the token budget; an earlier 200-question sample with a 2,000-token budget had 4 blank answers.
-- **Cost and time:** 14.5M input tokens for Bamboo and 3.3M for perfect memory, about $3 together, each taking a few minutes with 8 parallel requests.
-
-Per-question grades and Bamboo's answers are in `results/qa_deepseek_flash_500.json`. Answer accuracy depends on the answering and grading model as well as on retrieval, so only compare results measured with the same model.
+**Why the two runs are compared through their ceilings:** DeepSeek served the same build fingerprint both times, but at low reasoning effort it now spends some reasoning tokens (about 470 per answer; the first run recorded none), and perfect memory rose from 91.0% to 93.4% with no change on Bamboo's side. So part of the rise from 84.6% to 91.0% is the model. The gap to perfect memory, which uses the same model on the same days, narrowed from 6.4 points to 2.4. Most of that came from multi-session questions (75.2% to 86.5%) and temporal reasoning (85.7% to 95.5%): these need every related session, and keyword search missed sessions that describe the same thing in other words.
 
 ## Answer accuracy with GPT-4o
 
@@ -448,7 +464,7 @@ qa/run_qa.sh /path/to/longmemeval data/longmemeval_s_cleaned.json out/bamboo_key
 With DeepSeek or any other OpenAI-compatible API:
 
 ```bash
-venv/bin/python qa/make_retrieval_log.py data/longmemeval_s_cleaned.json out/bamboo_keyword_session.ranks.jsonl session out/retrieval_log.jsonl
+venv/bin/python qa/make_retrieval_log.py data/longmemeval_s_cleaned.json out/fuse.ranks.jsonl session out/retrieval_log.jsonl   # memory.recall defaults run
 OPENAI_API_KEY=... venv/bin/python qa/run_qa_compat.py --lme /path/to/longmemeval \
   --data data/longmemeval_s_cleaned.json --retrieval-log out/retrieval_log.jsonl \
   --out out/qa_deepseek --base-url https://api.deepseek.com --model deepseek-flash --reader-max-tokens 8000 --workers 8
