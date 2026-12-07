@@ -172,7 +172,13 @@ pub fn statement(
     {
         bamboo_core::ObjectId::parse(old)?;
         p.insert("old".into(), Value::String(old.to_string()));
-        clauses.push("WITH f CALL memory.invalidate($old, f) YIELD edge".into());
+        // The old fact ends when the new one starts: at its `valid_from` when
+        // given, otherwise now (the statement's time).
+        clauses.push(if p.contains_key("vf") {
+            "WITH f CALL memory.invalidate($old, f, $vf) YIELD edge".into()
+        } else {
+            "WITH f CALL memory.invalidate($old, f) YIELD edge".into()
+        });
     }
     if let Some(sg) = call
         .suggestion
@@ -280,9 +286,22 @@ mod tests {
              MERGE (s:Episode {source_uri: $src}) ON CREATE SET s.visibility = $vis \
              CREATE (f:Fact {text: $text, visibility: $vis, confidence: $conf, valid_from: $vf, embedding: $emb}), \
              (f)-[:ABOUT]->(a0), (f)-[:ABOUT]->(a1), (f)-[:FROM]->(s) \
-             WITH f CALL memory.invalidate($old, f) YIELD edge RETURN id(f) AS id"
+             WITH f CALL memory.invalidate($old, f, $vf) YIELD edge RETURN id(f) AS id"
         );
         assert_eq!(p.len(), 9);
+
+        // Without valid_from, the old fact ends now.
+        let now = RememberCall {
+            text: "t".into(),
+            supersedes: Some("01a22151-612d-772d-be29-759a24a63df5".into()),
+            ..RememberCall::default()
+        };
+        let (q, _) = statement(&now, None).unwrap();
+        assert_eq!(
+            q,
+            "CREATE (f:Fact {text: $text}) WITH f CALL memory.invalidate($old, f) YIELD edge RETURN id(f) AS id"
+        );
+        bamboo_cypher::parse(&q).unwrap();
         bamboo_cypher::parse(&q).unwrap();
 
         // A long memory's pieces go in as a list of vectors.

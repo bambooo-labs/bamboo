@@ -391,6 +391,20 @@ fn identity(endpoint: String) -> WriterIdentity {
     }
 }
 
+/// Turn "the writer lease is held" into what to do about it.
+fn in_use(e: BambooError, storage: &str) -> anyhow::Error {
+    match e {
+        BambooError::LeaseHeld {
+            partition, holder, ..
+        } => anyhow::anyhow!(
+            "another Bamboo is already using the memory at {storage}: `{holder}` holds partition \
+             `{partition}` and is still running. Stop it first (`bamboo service status` shows a \
+             background service), or give this one its own folder with --storage"
+        ),
+        e => e.into(),
+    }
+}
+
 type DynEmbedder = Arc<dyn bamboo_engine::embed::Embedder>;
 
 /// `bamboo reembed`: takes each partition's writer lease, so a running
@@ -602,7 +616,8 @@ async fn run(cli: Cli) -> Result<()> {
                     identity(String::new()),
                     &parts,
                 )
-                .await?,
+                .await
+                .map_err(|e| in_use(e, &cfg.storage.redacted_url()))?,
                 &emb,
             ));
             let router = Router::new(
@@ -680,7 +695,8 @@ async fn run(cli: Cli) -> Result<()> {
                     identity(endpoint.clone()),
                     &parts,
                 )
-                .await?,
+                .await
+                .map_err(|e| in_use(e, &cfg.storage.redacted_url()))?,
                 &emb,
             ));
             let index = engine.spawn_vector_index();
@@ -1459,6 +1475,28 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_lease_says_what_to_do() {
+        let e = in_use(
+            BambooError::LeaseHeld {
+                partition: "part-01".into(),
+                holder: "laptop-4242-01a2".into(),
+                expires_at_ms: 1_796_644_893_983,
+            },
+            "file:///home/me/.local/share/bamboo/data",
+        )
+        .to_string();
+        assert!(e.contains("another Bamboo is already using the memory at file:///home/me/.local/share/bamboo/data"), "{e}");
+        assert!(
+            e.contains("`laptop-4242-01a2`") && e.contains("--storage"),
+            "{e}"
+        );
+        assert!(!e.contains("1796644893983"), "{e}");
+        // Other errors pass through unchanged.
+        let other = in_use(BambooError::Storage("disk full".into()), "file:///x").to_string();
+        assert_eq!(other, "storage error: disk full");
+    }
 
     #[test]
     fn partitions_default_to_all_configured_and_must_exist() {
