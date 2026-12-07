@@ -143,22 +143,24 @@ The README chart plots the EmbeddingGemma hybrid with the weighted fusion defaul
 
 Four models that run on a laptop CPU, each with the task prefixes Bamboo adds (`known_prefixes`), documents cut to Bamboo's 2,048-byte piece size, on the session corpus. Each ran as its Hugging Face ONNX build on 4 vCPUs (fastembed 0.9.1; EmbeddingGemma 2's 270M text model through ONNX Runtime, without its vision and audio encoders). Ollama's builds of the same models may differ slightly.
 
-Every fifth question in dataset order (83 scored) was used to choose; the other four in five (336 scored) were held out and give the table below. Recall_all@k: the share of questions whose evidence sessions are all in the top k.
+Every fifth question in dataset order (83 scored) was used to choose; the other four in five (336 scored) were held out and give the table below. Recall_all@k: the share of questions whose evidence sessions are all in the top k. "Hybrid" is `memory.recall` with the current defaults (weighted fusion), and "Previous weights" is the same procedure with the weights before it (equal-weight fusion, with recency and confidence in the score: `--w-vector 1 --w-recency 0.2 --w-confidence 0.15 --w-time 0.3 --w-latest 0.05`). Both were run for every model on main at `4913ea7` with `--as-of-after-history`, so only the weights differ; for EmbeddingGemma 1 the previous-weights rankings are identical to the `recall_before` run in `results/p2b-b2-fusion.json`.
 
-| Model | Vector top 5 | Vector top 10 | Hybrid top 5 | Hybrid top 10 | ms per question | Download | Peak memory |
-|---|---|---|---|---|---|---|---|
-| **EmbeddingGemma 1** (`embeddinggemma`, 300M) | **96.1%** | **99.4%** | **90.5%** | **96.1%** | 84.8 | 1,256 MB | 3.0 GB |
-| EmbeddingGemma 2 (text, 270M) | 89.9% | 96.7% | **90.5%** | 95.8% | 43.2 | 1,117 MB | 6.6 GB |
-| `bge-base-en-v1.5` | 91.4% | 96.1% | 89.0% | 94.9% | 25.2 | 219 MB | 2.6 GB |
-| `nomic-embed-text-v1.5` | 83.3% | 90.8% | 87.8% | 93.5% | 25.7 | 548 MB | 4.5 GB |
+| Model | Vector top 5 | Vector top 10 | Hybrid top 5 | Hybrid top 10 | Previous weights top 5 / top 10 | ms per question | Download | Peak memory |
+|---|---|---|---|---|---|---|---|---|
+| **EmbeddingGemma 1** (`embeddinggemma`, 300M) | **96.1%** | **99.4%** | **92.3%** | **97.9%** | 83.3% / 92.6% | 84.8 | 1,256 MB | 3.0 GB |
+| EmbeddingGemma 2 (text, 270M) | 89.9% | 96.7% | 90.2% | 96.4% | 84.5% / 92.0% | 43.2 | 1,117 MB | 6.6 GB |
+| `bge-base-en-v1.5` | 91.4% | 96.1% | 91.4% | 96.1% | 82.4% / 92.9% | 25.2 | 219 MB | 2.6 GB |
+| `nomic-embed-text-v1.5` | 83.3% | 90.8% | 84.8% | 93.5% | 80.7% / 90.5% | 25.7 | 548 MB | 4.5 GB |
 
-Keywords alone (BM25) on the same held-out questions: 81.5% at top 5, 89.6% at top 10. "Hybrid" is `memory.recall` (BM25 and vectors fused). "ms per question" is the median time to embed one question on its own; peak memory is the embedding process while it embedded the corpus.
+Keywords alone (`memory.keyword`, with stemming) on the same held-out questions: 85.1% at top 5, 92.3% at top 10 (the first runs, before stemming and without `as_of`: 81.5% and 89.6%). "ms per question" is the median time to embed one question on its own; peak memory is the embedding process while it embedded the corpus. Both come from the first, uninterrupted embedding runs (`results/p2a-*.json`); the re-run embedded bge-base again, resumed nomic and EmbeddingGemma 2 after interruptions, and reused EmbeddingGemma 1's vectors from an uninterrupted run of the same `embed_local.py` on 2026-12-05, whose stats are the ones in `p2c-embeddinggemma.json`; each `p2c` file records where its vectors came from (`vectors`). Vector search scores are identical to the first runs for every model.
 
-- **EmbeddingGemma 1 is the default for `BAMBOO_EMBEDDING_URL=ollama`.** On the tuning questions it led vector search at top 5 and top 10 (92.8% / 98.8%, next best 89.2% / 95.2%) and tied for first in the hybrid (89.2% at top 5). It costs about 85 ms per question on CPU.
-- **With strong vectors, the hybrid ranks below vectors alone** (EmbeddingGemma 1: 90.5% against 96.1% at top 5). Fusing in BM25 helps the weaker nomic vectors and costs the stronger ones.
+- **EmbeddingGemma 1 stays the default for `BAMBOO_EMBEDDING_URL=ollama`.** On the tuning questions it leads vector search at top 5 and top 10 (92.8% / 98.8%, next best 89.2% / 95.2%) and the hybrid (95.2% / 98.8%, next best 92.8% / 97.6%). It costs about 85 ms per question on CPU.
+- **The current weights raise the hybrid for every model**, by 4 to 9 points at top 5 (EmbeddingGemma 1 83.3% to 92.3%, bge-base 82.4% to 91.4%, EmbeddingGemma 2 84.5% to 90.2%, nomic 80.7% to 84.8%). nomic's hybrid stays about level with keywords alone (84.8% against 85.1%).
+- **The first runs are not a like-for-like baseline.** They used the previous weights without `as_of` (EmbeddingGemma 1 90.5% / 96.1%, nomic 87.8% / 93.5%, in `results/p2a-*.json`); with `--as-of-after-history` the same weights score lower, so comparing them with the current hybrid mixes two changes.
+- **Vectors alone still lead the hybrid at top 5 for EmbeddingGemma 1** (96.1% against 92.3%); see [Combining keywords and vectors](#combining-keywords-and-vectors).
 - **Prefixes help nomic but do not close the gap:** 83.3% at top 5 with them, against 79.0% without in the earlier Ollama run.
 
-Numbers are in `results/p2a-*.json` (one file per model, plus `p2a-keyword.json`), each split into `tuning` and `heldout` and scored with LongMemEval's `eval_utils.py`.
+Numbers are in `results/p2c-*.json` (one file per model with `vector`, `recall` and `recall_previous_weights` runs, plus `p2c-keyword.json`; the first runs are in `results/p2a-*.json`), each split into `tuning` and `heldout` and scored with LongMemEval's `eval_utils.py`.
 
 ## Recall vs conversation length
 
@@ -303,13 +305,41 @@ Numbers, per-type tables, the extraction statistics and the grid are in `results
 
 ## Answer accuracy: measured with DeepSeek
 
-Bamboo's answer accuracy was measured on **all 500 questions** of `LongMemEval_S`, with **DeepSeek-V4.1-Flash**, DeepSeek's latest Flash model, as both the answering and the grading model (API model `deepseek-flash`, temperature 0, low reasoning effort, an 8,000-token answer budget). The model was confirmed through DeepSeek's `/models` endpoint and the served build fingerprint, which was the same for all 2,000 requests; `run_qa_compat.py` records both in `run_meta.json`. `qa/run_qa_compat.py` reuses LongMemEval's own code for everything else:
+Bamboo's answer accuracy was measured on **all 500 questions** of `LongMemEval_S`, with **DeepSeek-V4.1-Flash** as both the answering and the grading model (API model `deepseek-flash`, temperature 0, low reasoning effort, an 8,000-token answer budget). The model was confirmed through DeepSeek's `/models` endpoint and the served build fingerprint, which was the same for every request; `run_qa_compat.py` records both in `run_meta.json`. `qa/run_qa_compat.py` reuses LongMemEval's own code for everything else:
 
-- **Prompts:** built by LongMemEval's `prepare_prompt` (Chain-of-Note, top 10 sessions retrieved by Bamboo's `memory.keyword`).
+- **Prompts:** built by LongMemEval's `prepare_prompt` (Chain-of-Note, the top 10 sessions retrieved by Bamboo).
+- **Retrieval:** Bamboo's default `memory.recall` with EmbeddingGemma vectors, as in [Combining keywords and vectors](#combining-keywords-and-vectors) (`bamboo-bench --mode recall --k 1000 --as-of-after-history`, built from main at `4913ea7`).
 - **Grading:** uses LongMemEval's `get_anscheck_prompt`, the same yes/no prompt per question type as `evaluate_qa.py`.
-- **Ceiling:** the same 500 questions were also run with only the true evidence sessions ("perfect memory", from `longmemeval_oracle.json`), with the same model and settings.
+- **Ceiling:** the same 500 questions were also run with only the true evidence sessions ("perfect memory", from `longmemeval_oracle.json`), with the same model and settings, on the same days.
 
 | Question type | n | Bamboo, top 10 sessions | Perfect memory |
+|---|---|---|---|
+| single-session-user | 70 | 95.7% | 97.1% |
+| single-session-assistant | 56 | 98.2% | 100.0% |
+| single-session-preference | 30 | 70.0% | 70.0% |
+| multi-session | 133 | 86.5% | 88.0% |
+| knowledge-update | 78 | 89.7% | 94.9% |
+| temporal-reasoning | 133 | 95.5% | 98.5% |
+| **Overall** | **500** | **91.0%** | **93.4%** |
+| Task-averaged | | 89.3% | 91.4% |
+| Abstention questions | 30 | 76.7% | 83.3% |
+
+**What it shows:**
+
+- **Bamboo is 2.4 points below perfect memory** (91.0% vs 93.4%) with the same model. It was right on 9 questions where perfect memory was wrong, and wrong on 21 where perfect memory was right.
+- **Net gap by question type** (questions only perfect memory answered, minus those only Bamboo answered): knowledge-update 4 (5 − 1), temporal-reasoning 4 (4 − 0), multi-session 2 (5 − 3), single-session 2 (3 − 1), preference 0 (4 − 4).
+- **The 500 questions include the 100 tuning questions** on which the fusion weights and the default model were chosen. On the 400 held-out questions alone, Bamboo scores 91.2% against 94.2% for perfect memory (3.0 points below); on the tuning questions both score 90.0%.
+- **The margin of error** on 500 questions is about ±2.5 points for Bamboo and ±2.2 for perfect memory.
+- **Every answer finished normally.** No answer hit the token budget.
+- **Tokens:** 15.3M input tokens for Bamboo and 3.3M for perfect memory.
+
+Per-question grades and Bamboo's answers are in `results/qa_deepseek_flash_500_recall.json`. Answer accuracy depends on the answering and grading model as well as on retrieval, so only compare results measured with the same model, and each run with its own perfect-memory ceiling.
+
+### Earlier run: keyword search
+
+The first measurement (2026-11-27, `results/qa_deepseek_flash_500.json`) gave the reader the top 10 sessions from `memory.keyword`, before Bamboo combined keywords with vectors by default. It scored **84.6%**, against **91.0%** for perfect memory on the same day: 6.4 points below.
+
+| Question type | n | `memory.keyword`, top 10 | Perfect memory (then) |
 |---|---|---|---|
 | single-session-user | 70 | 98.6% | 97.1% |
 | single-session-assistant | 56 | 94.6% | 100.0% |
@@ -318,19 +348,8 @@ Bamboo's answer accuracy was measured on **all 500 questions** of `LongMemEval_S
 | knowledge-update | 78 | 88.5% | 93.6% |
 | temporal-reasoning | 133 | 85.7% | 97.0% |
 | **Overall** | **500** | **84.6%** | **91.0%** |
-| Task-averaged | | 83.8% | 87.7% |
-| Abstention questions | 30 | 76.7% | 80.0% |
 
-**What it shows:**
-
-- **Bamboo is 6.4 points below perfect memory** (84.6% vs 91.0%) with the same model. It was right on 17 questions where perfect memory was wrong, and wrong on 49 where perfect memory was right.
-- **The gap is in multi-session and temporal-reasoning questions.** These need every related session, and keyword search misses sessions that describe the same thing in other words: for "order of my trips", two of three trip sessions can rank outside the top 10. Hybrid (keyword + vector) retrieval targets exactly this.
-- **Preference questions** score higher with Bamboo than with perfect memory (60.0% vs 53.3%), and the model finds them hard either way.
-- **The margin of error** on 500 questions is about ±3.2 points for Bamboo and ±2.5 for perfect memory.
-- **Every answer finished normally.** No answer hit the token budget; an earlier 200-question sample with a 2,000-token budget had 4 blank answers.
-- **Cost and time:** 14.5M input tokens for Bamboo and 3.3M for perfect memory, about $3 together, each taking a few minutes with 8 parallel requests.
-
-Per-question grades and Bamboo's answers are in `results/qa_deepseek_flash_500.json`. Answer accuracy depends on the answering and grading model as well as on retrieval, so only compare results measured with the same model.
+**Why the two runs are compared through their ceilings:** DeepSeek served the same build fingerprint both times, but at low reasoning effort it now spends some reasoning tokens (about 470 per answer; the first run recorded none), and perfect memory rose from 91.0% to 93.4% with no change on Bamboo's side. So part of the rise from 84.6% to 91.0% is the model. The gap to perfect memory, which uses the same model on the same days, narrowed from 6.4 points to 2.4. Most of that came from multi-session questions (75.2% to 86.5%) and temporal reasoning (85.7% to 95.5%): these need every related session, and keyword search missed sessions that describe the same thing in other words.
 
 ## Answer accuracy with GPT-4o
 
@@ -448,7 +467,7 @@ qa/run_qa.sh /path/to/longmemeval data/longmemeval_s_cleaned.json out/bamboo_key
 With DeepSeek or any other OpenAI-compatible API:
 
 ```bash
-venv/bin/python qa/make_retrieval_log.py data/longmemeval_s_cleaned.json out/bamboo_keyword_session.ranks.jsonl session out/retrieval_log.jsonl
+venv/bin/python qa/make_retrieval_log.py data/longmemeval_s_cleaned.json out/fuse.ranks.jsonl session out/retrieval_log.jsonl   # memory.recall defaults run
 OPENAI_API_KEY=... venv/bin/python qa/run_qa_compat.py --lme /path/to/longmemeval \
   --data data/longmemeval_s_cleaned.json --retrieval-log out/retrieval_log.jsonl \
   --out out/qa_deepseek --base-url https://api.deepseek.com --model deepseek-flash --reader-max-tokens 8000 --workers 8
@@ -522,16 +541,30 @@ python embed_local.py out/emb_gemma.bin out/corpus_session.jsonl --model google/
     --max-bytes 2048 --threads 4 --batch 8 --stats out/stats_gemma.json
 ```
 
-Then rank and score both modes, and collect the runs:
+Then rank and score vector search, the hybrid with the current defaults and the hybrid with the previous weights, and collect the runs. The outputs get their own names, so they do not overwrite `out/gemma_recall.ranks.jsonl` from the first runs (used by `recall_by_k.py` below):
 
 ```bash
-for m in vector recall; do
-  ../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/gemma_$m.ranks.jsonl --mode $m --embeddings out/emb_gemma.bin --k 1000
-  venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/gemma_$m.ranks.jsonl session out/gemma_$m
+B=../../target/release/bamboo-bench
+OLD="--w-vector 1 --w-recency 0.2 --w-confidence 0.15 --w-time 0.3 --w-latest 0.05"
+$B --input out/corpus_session.jsonl --output out/gemma_vec.ranks.jsonl --mode vector --embeddings out/emb_gemma.bin --k 1000 --as-of-after-history
+$B --input out/corpus_session.jsonl --output out/gemma_now.ranks.jsonl --mode recall --embeddings out/emb_gemma.bin --k 1000 --as-of-after-history
+$B --input out/corpus_session.jsonl --output out/gemma_oldw.ranks.jsonl --mode recall --embeddings out/emb_gemma.bin --k 1000 --as-of-after-history $OLD
+for r in vec now oldw; do
+  venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/gemma_$r.ranks.jsonl session out/gemma_$r
 done
-python bakeoff.py out/corpus_session.jsonl results/p2a-embeddinggemma.json --name embeddinggemma \
-    --stats out/stats_gemma.json --run vector=out/gemma_vector --run recall=out/gemma_recall
+python bakeoff.py out/corpus_session.jsonl results/p2c-embeddinggemma.json --name embeddinggemma --stats out/stats_gemma.json \
+    --run vector=out/gemma_vec --run recall=out/gemma_now --run recall_previous_weights=out/gemma_oldw
 ```
+
+The keyword baseline (`results/p2c-keyword.json`):
+
+```bash
+$B --input out/corpus_session.jsonl --output out/keyword_p2c.ranks.jsonl --mode keyword --k 1000 --as-of-after-history
+venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/keyword_p2c.ranks.jsonl session out/keyword_p2c
+python bakeoff.py out/corpus_session.jsonl results/p2c-keyword.json --name keyword --run keyword=out/keyword_p2c
+```
+
+The first runs (`results/p2a-*.json`) used the same commands at commit `fd6ef29`, with `--mode $m` for `vector` and `recall`, no `--as-of-after-history` and that commit's defaults, writing `out/gemma_vector` and `out/gemma_recall`.
 
 Recall_all at every cut-off from 1 to 30 on the held-out questions (the README chart and the top-10 card), for any set of rankings of the same corpus:
 
@@ -544,7 +577,7 @@ venv/bin/python recall_by_k.py /path/to/longmemeval out/corpus_session.jsonl res
   bamboo_memory_recall_weighted_embeddinggemma=out/fuse.ranks.jsonl
 ```
 
-`out/fuse.ranks.jsonl` is the defaults run from [Combining keywords and vectors](#combining-keywords-and-vectors) below.
+`out/gemma_recall.ranks.jsonl` is the first run at `fd6ef29` (the "previous weights" row of the per-cut-off table, without `as_of`); check out `fd6ef29` to reproduce it. The current binary does not, even with the previous weights and no `as_of` (485 of 500 top-10 lists differ), because stemming, time phrases and shared ranks were added to recall after that commit. `out/fuse.ranks.jsonl` is the defaults run from [Combining keywords and vectors](#combining-keywords-and-vectors) below, and is the same ranking as `out/gemma_now.ranks.jsonl`.
 
 The other models: `BAAI/bge-base-en-v1.5`, `nomic-ai/nomic-embed-text-v1.5`, `onnx-community/embeddinggemma-2-ONNX`. `embed_local.py` saves progress every 2,000 texts and resumes if it is run again.
 
@@ -581,7 +614,7 @@ venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/keywo
 | `lme_common.py` | Shared corpus construction and scoring helpers. |
 | `length_sweep.py` | Rebuilds each history at nested token budgets, always keeping the evidence sessions. |
 | `baseline_bm25_prepared.py` | LongMemEval's `flat-bm25` over any prepared corpus, written as rankings for `score.py`. |
-| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` and `results/nomic_results.json` hold the vector comparisons, `results/recall_by_k.json` the per-cut-off recall; `results/p2b-b1-keyword.json` holds the stemming and BM25 tuning results, `results/p2b-b2-fusion.json` the fusion weights and `results/p2b-b4-expansion.json` graph expansion. |
+| `make_charts.py`, `results/` | The README's metric cards and length chart, and the Recall@k chart above, generated from the measured results. `results/vector_results.json` and `results/nomic_results.json` hold the vector comparisons, `results/recall_by_k.json` the per-cut-off recall; `results/p2b-b1-keyword.json` holds the stemming and BM25 tuning results, `results/p2b-b2-fusion.json` the fusion weights and `results/p2b-b4-expansion.json` graph expansion. `results/p2a-*.json` are the first embedding model comparison and `results/p2c-*.json` its re-run with the current defaults (plus `p2c-keyword.json`). `results/qa_deepseek_flash_500_recall.json` is answer accuracy with `memory.recall` and `results/qa_deepseek_flash_500.json` the earlier run with `memory.keyword`. |
 | `qa/run_qa.sh` | Answer accuracy: retrieval log, then LongMemEval's reader and GPT-4o judge, then a summary. `--mock` runs it for free and estimates the cost. |
 | `qa/make_retrieval_log.py` | Converts Bamboo rankings into LongMemEval's retrieval-log format. |
 | `qa/summarize_qa.py` | Overall, task-averaged and per-type accuracy (as `print_qa_metrics.py` computes them). |

@@ -44,12 +44,12 @@
   ],
   "cards": [
     {
-      "value": "84.6%",
+      "value": "91.0%",
       "label": "Answer accuracy, top 10 sessions",
       "bench": "LongMemEval-S \u00b7 DeepSeek"
     },
     {
-      "value": "91.0%",
+      "value": "93.4%",
       "label": "Perfect memory (true evidence)",
       "bench": "LongMemEval-S \u00b7 same model"
     },
