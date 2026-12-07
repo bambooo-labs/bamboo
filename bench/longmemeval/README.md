@@ -143,22 +143,23 @@ The README chart plots the EmbeddingGemma hybrid with the weighted fusion defaul
 
 Four models that run on a laptop CPU, each with the task prefixes Bamboo adds (`known_prefixes`), documents cut to Bamboo's 2,048-byte piece size, on the session corpus. Each ran as its Hugging Face ONNX build on 4 vCPUs (fastembed 0.9.1; EmbeddingGemma 2's 270M text model through ONNX Runtime, without its vision and audio encoders). Ollama's builds of the same models may differ slightly.
 
-Every fifth question in dataset order (83 scored) was used to choose; the other four in five (336 scored) were held out and give the table below. Recall_all@k: the share of questions whose evidence sessions are all in the top k.
+Every fifth question in dataset order (83 scored) was used to choose; the other four in five (336 scored) were held out and give the table below. Recall_all@k: the share of questions whose evidence sessions are all in the top k. "Hybrid" is `memory.recall` with the current defaults (weighted fusion, `--as-of-after-history`), re-run for every model on main at `4913ea7`; "Earlier hybrid" is the same procedure with its previous weights (equal-weight fusion, with recency and confidence in the score), from the first runs.
 
-| Model | Vector top 5 | Vector top 10 | Hybrid top 5 | Hybrid top 10 | ms per question | Download | Peak memory |
-|---|---|---|---|---|---|---|---|
-| **EmbeddingGemma 1** (`embeddinggemma`, 300M) | **96.1%** | **99.4%** | **90.5%** | **96.1%** | 84.8 | 1,256 MB | 3.0 GB |
-| EmbeddingGemma 2 (text, 270M) | 89.9% | 96.7% | **90.5%** | 95.8% | 43.2 | 1,117 MB | 6.6 GB |
-| `bge-base-en-v1.5` | 91.4% | 96.1% | 89.0% | 94.9% | 25.2 | 219 MB | 2.6 GB |
-| `nomic-embed-text-v1.5` | 83.3% | 90.8% | 87.8% | 93.5% | 25.7 | 548 MB | 4.5 GB |
+| Model | Vector top 5 | Vector top 10 | Hybrid top 5 | Hybrid top 10 | Earlier hybrid top 5 / top 10 | ms per question | Download | Peak memory |
+|---|---|---|---|---|---|---|---|---|
+| **EmbeddingGemma 1** (`embeddinggemma`, 300M) | **96.1%** | **99.4%** | **92.3%** | **97.9%** | 90.5% / 96.1% | 84.8 | 1,256 MB | 3.0 GB |
+| EmbeddingGemma 2 (text, 270M) | 89.9% | 96.7% | 90.2% | 96.4% | 90.5% / 95.8% | 43.2 | 1,117 MB | 6.6 GB |
+| `bge-base-en-v1.5` | 91.4% | 96.1% | 91.4% | 96.1% | 89.0% / 94.9% | 25.2 | 219 MB | 2.6 GB |
+| `nomic-embed-text-v1.5` | 83.3% | 90.8% | 84.8% | 93.5% | 87.8% / 93.5% | 25.7 | 548 MB | 4.5 GB |
 
-Keywords alone (BM25) on the same held-out questions: 81.5% at top 5, 89.6% at top 10. "Hybrid" is `memory.recall` (BM25 and vectors fused). "ms per question" is the median time to embed one question on its own; peak memory is the embedding process while it embedded the corpus.
+Keywords alone (`memory.keyword`, with stemming) on the same held-out questions: 85.1% at top 5, 92.3% at top 10 (81.5% and 89.6% before stemming). "ms per question" is the median time to embed one question on its own; peak memory is the embedding process while it embedded the corpus. Both come from the first, uninterrupted embedding runs (`results/p2a-*.json`); the re-run embedded bge-base again, resumed nomic and EmbeddingGemma 2 after interruptions, and reused EmbeddingGemma 1's vectors from an earlier run of the same script. Its vector search scores are identical to the first runs for every model.
 
-- **EmbeddingGemma 1 is the default for `BAMBOO_EMBEDDING_URL=ollama`.** On the tuning questions it led vector search at top 5 and top 10 (92.8% / 98.8%, next best 89.2% / 95.2%) and tied for first in the hybrid (89.2% at top 5). It costs about 85 ms per question on CPU.
-- **With strong vectors, the hybrid ranks below vectors alone** (EmbeddingGemma 1: 90.5% against 96.1% at top 5). Fusing in BM25 helps the weaker nomic vectors and costs the stronger ones.
+- **EmbeddingGemma 1 stays the default for `BAMBOO_EMBEDDING_URL=ollama`.** On the tuning questions it leads vector search at top 5 and top 10 (92.8% / 98.8%, next best 89.2% / 95.2%) and the hybrid (95.2% / 98.8%, next best 92.8% / 97.6%). It costs about 85 ms per question on CPU.
+- **The weighted hybrid helps strong vectors and costs weak ones.** It raises EmbeddingGemma 1 (90.5% to 92.3% at top 5) and bge-base (89.0% to 91.4%), where vectors now count three times as much as keywords. With nomic's weaker vectors it falls from 87.8% to 84.8%, just below keywords alone (85.1%).
+- **Vectors alone still lead the hybrid at top 5 for EmbeddingGemma 1** (96.1% against 92.3%); see [Combining keywords and vectors](#combining-keywords-and-vectors).
 - **Prefixes help nomic but do not close the gap:** 83.3% at top 5 with them, against 79.0% without in the earlier Ollama run.
 
-Numbers are in `results/p2a-*.json` (one file per model, plus `p2a-keyword.json`), each split into `tuning` and `heldout` and scored with LongMemEval's `eval_utils.py`.
+Numbers are in `results/p2c-*.json` (one file per model, plus `p2c-keyword.json`; the first runs are in `results/p2a-*.json`), each split into `tuning` and `heldout` and scored with LongMemEval's `eval_utils.py`.
 
 ## Recall vs conversation length
 
@@ -542,10 +543,10 @@ Then rank and score both modes, and collect the runs:
 
 ```bash
 for m in vector recall; do
-  ../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/gemma_$m.ranks.jsonl --mode $m --embeddings out/emb_gemma.bin --k 1000
+  ../../target/release/bamboo-bench --input out/corpus_session.jsonl --output out/gemma_$m.ranks.jsonl --mode $m --embeddings out/emb_gemma.bin --k 1000 --as-of-after-history
   venv/bin/python score.py /path/to/longmemeval out/corpus_session.jsonl out/gemma_$m.ranks.jsonl session out/gemma_$m
 done
-python bakeoff.py out/corpus_session.jsonl results/p2a-embeddinggemma.json --name embeddinggemma \
+python bakeoff.py out/corpus_session.jsonl results/p2c-embeddinggemma.json --name embeddinggemma \
     --stats out/stats_gemma.json --run vector=out/gemma_vector --run recall=out/gemma_recall
 ```
 
