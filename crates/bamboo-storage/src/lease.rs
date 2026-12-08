@@ -203,14 +203,38 @@ impl LeaseManager {
         endpoint: &str,
         timeout: Duration,
     ) -> Result<Lease> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let started = tokio::time::Instant::now();
+        let deadline = started + timeout;
+        let mut announced = false;
         loop {
             match self.acquire(partition, holder, endpoint).await {
-                Err(BambooError::LeaseHeld { expires_at_ms, .. })
-                    if tokio::time::Instant::now() < deadline =>
-                {
+                Err(BambooError::LeaseHeld {
+                    holder: other,
+                    expires_at_ms,
+                    ..
+                }) if tokio::time::Instant::now() < deadline => {
+                    // Say so at once: a live holder keeps renewing, and the
+                    // wait would otherwise look like a hang.
+                    if !announced {
+                        announced = true;
+                        tracing::warn!(
+                            "partition `{partition}` is in use by `{other}`; waiting up to {:.1} s for it \
+                             to stop or for its lease to expire (a crashed holder's lease expires within {:.1} s)",
+                            timeout.as_secs_f64(),
+                            self.ttl_ms as f64 / 1000.0,
+                        );
+                    }
                     let wait = (expires_at_ms - self.now_ms()).clamp(10, 250);
                     tokio::time::sleep(Duration::from_millis(wait.unsigned_abs())).await;
+                }
+                Ok(lease) => {
+                    if announced {
+                        tracing::info!(
+                            "took over partition `{partition}` after {:.1} s",
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                    return Ok(lease);
                 }
                 other => return other,
             }

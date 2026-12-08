@@ -125,7 +125,7 @@ It returns `{id, partition, seq, deduplicated, embedded}` and writes one stateme
 * a `:Fact` with the text (at most 32 KiB), visibility, confidence, `valid_from` and, when embeddings are on, its vector;
 * `(fact)-[:ABOUT]->(:Entity {name})` for each `about` name (at most 16; existing entities are reused by name);
 * `(fact)-[:FROM]->(:Episode {source_uri})` for `source`;
-* with `supersedes`, `memory.invalidate(old, new)`: the old memory gets `valid_to` and `(new)-[:SUPERSEDES]->(old)`, so current recall drops it and `as_of` recall still finds it.
+* with `supersedes`, `memory.invalidate(old, new, at)`: the old memory gets `valid_to = at` and `(new)-[:SUPERSEDES]->(old)`, so current recall drops it and `as_of` recall still finds it. `at` is the new memory's `valid_from` when given (so the two never overlap), otherwise now. A future `valid_from` schedules the change: the old memory stays in current recall until then. A `valid_from` before the old memory's own is refused (`400 INVALID_ARGUMENT`); before this release such a change was accepted and closed the old memory at write time.
 
 New entities and episodes get the memory's visibility. Retries with the same `idempotency_key` return the first result with `deduplicated: true`.
 

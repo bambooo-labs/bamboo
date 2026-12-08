@@ -662,6 +662,74 @@ async fn remember_text_and_recall_by_meaning() {
     let l = router.execute(&agent(), lineage).await.unwrap();
     assert_eq!(l.rows, vec![vec![b["id"].clone(), a["id"].clone()]]);
 
+    // A change with its own valid_from closes the old fact then, not now, so
+    // as_of between the two dates sees only the fact that was true.
+    let (s, old) = http(&app, "POST", "/v1/remember", None,
+        Some(json!({"text": "checkout-api timeout is 10 seconds", "valid_from": "2026-01-05T09:00:00Z", "visibility": "company"})), &[]).await;
+    assert_eq!(s, 200, "{old}");
+    let (s, new) = http(&app, "POST", "/v1/remember", None,
+        Some(json!({"text": "checkout-api timeout is 30 seconds", "valid_from": "2026-02-01T00:00:00Z", "supersedes": old["id"], "visibility": "company"})), &[]).await;
+    assert_eq!(s, 200, "{new}");
+    let timeout_at = |as_of: &'static str| {
+        let app = app.clone();
+        async move {
+            let (s, r) = http(
+                &app,
+                "POST",
+                "/v1/recall",
+                None,
+                Some(json!({"query": "checkout-api timeout", "as_of": as_of})),
+                &[],
+            )
+            .await;
+            assert_eq!(s, 200, "{r}");
+            r["facts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["text"].as_str().unwrap().to_string())
+                .filter(|t| t.starts_with("checkout-api timeout"))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        timeout_at("2026-01-20T00:00:00Z").await,
+        vec!["checkout-api timeout is 10 seconds"]
+    );
+    assert_eq!(
+        timeout_at("2026-02-15T00:00:00Z").await,
+        vec!["checkout-api timeout is 30 seconds"]
+    );
+    let mut ended = call(
+        "MATCH (o:Fact) WHERE id(o) = $id RETURN o.valid_to AS valid_to",
+        json!({"id": old["id"]}),
+    );
+    ended.temporal = bamboo_core::model::TemporalFilter::All;
+    let e = router.execute(&agent(), ended).await.unwrap();
+    assert_eq!(e.rows[0][0], json!("2026-02-01T00:00:00Z"), "{:?}", e.rows);
+    // A change dated before the fact it replaces is refused, and nothing is stored.
+    let (s, early) = http(&app, "POST", "/v1/remember", None,
+        Some(json!({"text": "checkout-api timeout is 5 seconds", "valid_from": "2025-12-01T00:00:00Z", "supersedes": new["id"], "visibility": "company"})), &[]).await;
+    assert_eq!(s, 400, "{early}");
+    let mut after = call(
+        "MATCH (f:Fact) WHERE f.text = 'checkout-api timeout is 5 seconds' RETURN count(f) AS n",
+        json!({}),
+    );
+    after.temporal = bamboo_core::model::TemporalFilter::All;
+    let n = router.execute(&agent(), after).await.unwrap();
+    assert_eq!(n.rows, vec![vec![json!(0)]], "the refused fact was stored");
+    let mut still = call(
+        "MATCH (n:Fact) WHERE id(n) = $id RETURN n.valid_to AS valid_to",
+        json!({"id": new["id"]}),
+    );
+    still.temporal = bamboo_core::model::TemporalFilter::All;
+    let v = router.execute(&agent(), still).await.unwrap();
+    assert_eq!(
+        v.rows,
+        vec![vec![J::Null]],
+        "the refused change closed the current fact"
+    );
+
     // Validation errors come back as 400s.
     for body in [
         json!({"text": ""}),
