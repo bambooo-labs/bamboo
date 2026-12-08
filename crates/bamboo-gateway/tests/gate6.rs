@@ -711,6 +711,24 @@ async fn remember_text_and_recall_by_meaning() {
     let (s, early) = http(&app, "POST", "/v1/remember", None,
         Some(json!({"text": "checkout-api timeout is 5 seconds", "valid_from": "2025-12-01T00:00:00Z", "supersedes": new["id"], "visibility": "company"})), &[]).await;
     assert_eq!(s, 400, "{early}");
+    let mut after = call(
+        "MATCH (f:Fact) WHERE f.text = 'checkout-api timeout is 5 seconds' RETURN count(f) AS n",
+        json!({}),
+    );
+    after.temporal = bamboo_core::model::TemporalFilter::All;
+    let n = router.execute(&agent(), after).await.unwrap();
+    assert_eq!(n.rows, vec![vec![json!(0)]], "the refused fact was stored");
+    let mut still = call(
+        "MATCH (n:Fact) WHERE id(n) = $id RETURN n.valid_to AS valid_to",
+        json!({"id": new["id"]}),
+    );
+    still.temporal = bamboo_core::model::TemporalFilter::All;
+    let v = router.execute(&agent(), still).await.unwrap();
+    assert_eq!(
+        v.rows,
+        vec![vec![J::Null]],
+        "the refused change closed the current fact"
+    );
 
     // Validation errors come back as 400s.
     for body in [

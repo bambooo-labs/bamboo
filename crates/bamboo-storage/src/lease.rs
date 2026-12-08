@@ -218,10 +218,10 @@ impl LeaseManager {
                     if !announced {
                         announced = true;
                         tracing::warn!(
-                            "partition `{partition}` is in use by `{other}`; waiting up to {} s for it \
-                             to stop or for its lease to expire (a crashed holder's lease expires within {} s)",
-                            timeout.as_secs(),
-                            (self.ttl_ms + 999) / 1000,
+                            "partition `{partition}` is in use by `{other}`; waiting up to {:.1} s for it \
+                             to stop or for its lease to expire (a crashed holder's lease expires within {:.1} s)",
+                            timeout.as_secs_f64(),
+                            self.ttl_ms as f64 / 1000.0,
                         );
                     }
                     let wait = (expires_at_ms - self.now_ms()).clamp(10, 250);

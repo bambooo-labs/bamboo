@@ -289,6 +289,7 @@ mod tests {
              WITH f CALL memory.invalidate($old, f, $vf) YIELD edge RETURN id(f) AS id"
         );
         assert_eq!(p.len(), 9);
+        bamboo_cypher::parse(&q).unwrap();
 
         // Without valid_from, the old fact ends now.
         let now = RememberCall {
@@ -301,7 +302,6 @@ mod tests {
             q,
             "CREATE (f:Fact {text: $text}) WITH f CALL memory.invalidate($old, f) YIELD edge RETURN id(f) AS id"
         );
-        bamboo_cypher::parse(&q).unwrap();
         bamboo_cypher::parse(&q).unwrap();
 
         // A long memory's pieces go in as a list of vectors.

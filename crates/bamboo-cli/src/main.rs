@@ -391,18 +391,35 @@ fn identity(endpoint: String) -> WriterIdentity {
     }
 }
 
-/// Turn "the writer lease is held" into what to do about it.
-fn in_use(e: BambooError, storage: &str) -> anyhow::Error {
+/// Turn "the writer lease is held" into what to do about it. `now_ms` is the
+/// lease clock (Unix milliseconds).
+fn in_use(e: BambooError, storage: &str, now_ms: i64) -> anyhow::Error {
     match e {
         BambooError::LeaseHeld {
-            partition, holder, ..
-        } => anyhow::anyhow!(
-            "another Bamboo is already using the memory at {storage}: `{holder}` holds partition \
-             `{partition}` and is still running. Stop it first (`bamboo service status` shows a \
-             background service), or give this one its own folder with --storage"
-        ),
+            partition,
+            holder,
+            expires_at_ms,
+        } => {
+            let left = (expires_at_ms - now_ms).max(0).div_euclid(1000) + 1;
+            anyhow::anyhow!(
+                "another Bamboo is using the memory at {storage}: `{holder}` holds partition \
+                 `{partition}`. Either it is still running, or it stopped without releasing its \
+                 lease, which expires in about {left} s. Stop it (`bamboo service status` shows a \
+                 background service) or wait for the lease to expire, or point this one at \
+                 different storage with --storage"
+            )
+        }
         e => e.into(),
     }
+}
+
+/// [`in_use`] at the current time.
+fn in_use_now(e: BambooError, storage: &str) -> anyhow::Error {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    in_use(e, storage, now_ms)
 }
 
 type DynEmbedder = Arc<dyn bamboo_engine::embed::Embedder>;
@@ -617,7 +634,7 @@ async fn run(cli: Cli) -> Result<()> {
                     &parts,
                 )
                 .await
-                .map_err(|e| in_use(e, &cfg.storage.redacted_url()))?,
+                .map_err(|e| in_use_now(e, &cfg.storage.redacted_url()))?,
                 &emb,
             ));
             let router = Router::new(
@@ -696,7 +713,7 @@ async fn run(cli: Cli) -> Result<()> {
                     &parts,
                 )
                 .await
-                .map_err(|e| in_use(e, &cfg.storage.redacted_url()))?,
+                .map_err(|e| in_use_now(e, &cfg.storage.redacted_url()))?,
                 &emb,
             ));
             let index = engine.spawn_vector_index();
@@ -1478,23 +1495,32 @@ mod tests {
 
     #[test]
     fn a_held_lease_says_what_to_do() {
-        let e = in_use(
-            BambooError::LeaseHeld {
-                partition: "part-01".into(),
-                holder: "laptop-4242-01a2".into(),
-                expires_at_ms: 1_796_644_893_983,
-            },
-            "file:///home/me/.local/share/bamboo/data",
-        )
-        .to_string();
-        assert!(e.contains("another Bamboo is already using the memory at file:///home/me/.local/share/bamboo/data"), "{e}");
+        let held = || BambooError::LeaseHeld {
+            partition: "part-01".into(),
+            holder: "laptop-4242-01a2".into(),
+            expires_at_ms: 1_796_644_893_983,
+        };
+        let e = in_use(held(), "s3://***@team-bucket/memory", 1_796_644_581_000).to_string();
         assert!(
-            e.contains("`laptop-4242-01a2`") && e.contains("--storage"),
+            e.contains("another Bamboo is using the memory at s3://***@team-bucket/memory"),
             "{e}"
         );
+        assert!(
+            e.contains("`laptop-4242-01a2` holds partition `part-01`"),
+            "{e}"
+        );
+        // A crashed holder's long lease: say when it expires, not only "stop it".
+        assert!(
+            e.contains("stopped without releasing its lease, which expires in about 313 s"),
+            "{e}"
+        );
+        assert!(e.contains("different storage with --storage"), "{e}");
         assert!(!e.contains("1796644893983"), "{e}");
+        // An already expired lease still reads sensibly.
+        let late = in_use(held(), "file:///x", 1_796_644_999_000).to_string();
+        assert!(late.contains("expires in about 1 s"), "{late}");
         // Other errors pass through unchanged.
-        let other = in_use(BambooError::Storage("disk full".into()), "file:///x").to_string();
+        let other = in_use(BambooError::Storage("disk full".into()), "file:///x", 0).to_string();
         assert_eq!(other, "storage error: disk full");
     }
 
