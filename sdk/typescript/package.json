@@ -1,6 +1,6 @@
 {
   "name": "bamboo-memory",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "TypeScript client for Bamboo, graph memory for AI agents",
   "license": "Elastic-2.0",
   "repository": { "type": "git", "url": "https://github.com/bambooo-labs/bamboo", "directory": "sdk/typescript" },

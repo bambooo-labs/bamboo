@@ -287,7 +287,7 @@ Yes: two calls store two facts, and recall can return both. Send an `idempotency
 <details>
 <summary><b>I started <code>bamboo serve</code> and it seems stuck.</b></summary>
 
-Only one `bamboo serve` can write to a data folder at a time. A second one on the same folder waits up to 60 seconds for the first to stop, then exits with ``lease for partition `part-01` is held by `<host>-<pid>-<id>` until <time in ms>``. After a crash, the next start waits a few seconds (about 10 at most) for the old lease to expire. Run `bamboo doctor`: it says when the ports are already in use. Use `--storage` to give a second server its own folder.
+Only one `bamboo serve` can write to a data folder at a time. A second one on the same folder logs at once that ``partition `part-01` is in use``, waits up to 60 seconds for the first to stop, then exits with ``another Bamboo is using the memory at …``, naming the server that holds it and when its lease expires. After a crash, the next start waits a few seconds (about 10 at most) for the old lease to expire, then logs ``took over partition `part-01` ``. Run `bamboo doctor`: it says when the ports are already in use. Use `--storage` to give a second server its own folder.
 </details>
 
 <details>
