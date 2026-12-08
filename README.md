@@ -116,7 +116,7 @@ curl -s localhost:8080/v1/remember --json '{
 
 ### Preferences that follow a person
 
-*"How does Alex like summaries?"* A preference saved once ("Alex likes summaries as three bullets") is recalled by every tool Alex uses. Memories are **private** by default, so only Alex's own token, and the apps connected with it, can read it.
+*"How does Alex like summaries?"* A preference saved once ("Alex likes summaries as three bullets") is recalled by every tool Alex uses. Memories are **private** by default: once tokens are required (`--require-token`), only Alex's own token, and the apps connected with it, can read it.
 
 ### Facts change, history stays
 
@@ -131,6 +131,8 @@ Recall also understands time phrases in the question itself, such as "last week"
 ### Private, team and company memory
 
 Each memory has a visibility: `private` (the default), `team:<id>` or `company`. Each token says which teams it belongs to and whether it may read company memory. Bamboo applies this inside every search, so an AI can never read what its token may not, whatever it asks.
+
+These rules apply once tokens are required (`bamboo serve --require-token`). Without it, Bamboo runs in single-user mode: every request on this computer acts as one local administrator and can read and save everything.
 
 <p align="center">
   <img alt="Terminal recording: bamboo serve --require-token; tokens are created for alex and priya on the payments team and for sam with no team. Alex saves a team:payments fact and a private fact. The same recall returns both facts for alex, only the team fact for priya and nothing for sam. Saving a company fact with alex's token is refused with FORBIDDEN because the token lacks --company." src="docs/assets/demo-teams.gif" width="820">
@@ -159,7 +161,17 @@ memory.remember("Alex raised the checkout-api timeout to 30 seconds after ERR_50
 prompt_block = memory.context("why did checkout-api return ERR_504?")  # a cited <memory> block
 ```
 
-For TypeScript, clone the repository and run `npm install ./sdk/typescript`. Anything else can use the [HTTP API](docs/REFERENCE.md#http-api), gRPC (`proto/bamboo/v1/gateway.proto`) or openCypher at `POST /v1/cypher`.
+For TypeScript, build the package from a clone of this repository, then install it into your project:
+
+```bash
+(cd bamboo/sdk/typescript && npm install && npm run build)
+```
+
+```bash
+npm install ./bamboo/sdk/typescript
+```
+
+ Anything else can use the [HTTP API](docs/REFERENCE.md#http-api), gRPC (`proto/bamboo/v1/gateway.proto`) or openCypher at `POST /v1/cypher`.
 
 ### Memory for an app you already have
 
@@ -184,12 +196,14 @@ The app keeps its own API key, which is passed through. Options are in [Memory p
 
 ### Recall: words, meaning and connections
 
-Every recall, from MCP, HTTP, the SDKs or the proxy, runs the same steps. Keyword search (BM25) and meaning search (int8 vectors) run side by side. Weighted reciprocal rank fusion combines them, giving meaning three times the weight of keywords. Graph expansion then adds facts connected to the best matches. Relevance decides the order; confidence and recency only break ties.
+Every recall, from MCP, HTTP, the SDKs or the proxy, runs the same steps. Keyword search (BM25) and, once an embedding model is set up, meaning search (int8 vectors) run side by side; without a model, recall uses keywords and the graph. Weighted reciprocal rank fusion combines them, giving meaning three times the weight of keywords. Graph expansion then adds facts connected to the best matches. Relevance decides the order; confidence and recency only break ties.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/diagram-recall-dark.svg">
-  <img alt="Recall pipeline: the question runs a BM25 keyword search and an int8 vector search in parallel; weighted reciprocal rank fusion combines them (keyword weight 1, vector weight 3, k 60); graph expansion adds connected facts; results are ranked by relevance and packed into a token budget as a numbered memory block. Visibility and time are filtered inside every scan." src="docs/assets/diagram-recall-light.svg">
+  <img alt="Recall pipeline: the question runs a BM25 keyword search and an int8 vector search in parallel; weighted reciprocal rank fusion combines them (keyword weight 1, vector weight 3, k 60); graph expansion adds connected facts; results are ranked by relevance and packed into a 1,500-token budget as a numbered memory block. Vector search needs an embedding model; without one, recall uses keywords and the graph. Visibility and time are filtered inside every scan." src="docs/assets/diagram-recall-light.svg">
 </picture>
+
+The exact formulas and defaults are in [Algorithms](docs/REFERENCE.md#algorithms).
 
 ### Storage: one atomic write per statement
 
@@ -265,7 +279,7 @@ Yes: two calls store two facts, and recall can return both. Send an `idempotency
 <details>
 <summary><b>How do I back it up, upgrade or uninstall?</b></summary>
 
-* **Back up:** stop Bamboo and copy the data folder (or the bucket prefix). A copy starts with `bamboo serve --storage file:///path/to/copy`.
+* **Back up:** stop Bamboo and copy the data folder (or the bucket prefix). The memory itself is in its `data` subfolder, so a copy of `~/.local/share/bamboo` starts with `bamboo serve --storage file:///path/to/copy/data`.
 * **Upgrade:** `brew upgrade bamboo`, or run `install.sh` again. Memory is kept; a newer version upgrades the stored indexes on its first start.
 * **Uninstall:** `bamboo connect --remove` (takes Bamboo out of your apps and revokes their tokens), `bamboo service uninstall` if you installed the service, then remove the binary and the data folder.
 </details>
@@ -273,7 +287,7 @@ Yes: two calls store two facts, and recall can return both. Send an `idempotency
 <details>
 <summary><b>I started <code>bamboo serve</code> and it seems stuck.</b></summary>
 
-Only one `bamboo serve` can write to a data folder at a time. A second one on the same folder waits up to 60 seconds for the first to stop, then exits with `lease for partition 'part-01' is held by …`. After a crash, the next start waits a few seconds (about 10 at most) for the old lease to expire. Run `bamboo doctor`: it says when the ports are already in use. Use `--storage` to give a second server its own folder.
+Only one `bamboo serve` can write to a data folder at a time. A second one on the same folder waits up to 60 seconds for the first to stop, then exits with ``lease for partition `part-01` is held by `<host>-<pid>-<id>` until <time in ms>``. After a crash, the next start waits a few seconds (about 10 at most) for the old lease to expire. Run `bamboo doctor`: it says when the ports are already in use. Use `--storage` to give a second server its own folder.
 </details>
 
 <details>

@@ -12,7 +12,10 @@ real output; the only edits are cosmetic: the temporary home folder is shown
 as `~`, ANSI colours are dropped, log timestamps are cut to HH:MM:SS and
 very long log fields are shortened. Ports 8080 and 9090 must be free.
 
-Needs Pillow and the DejaVu Sans Mono font. Writes docs/assets/demo-*.gif.
+Needs Pillow, the DejaVu Sans Mono font, bash, jq and curl 7.82 or later (for
+`--json`); main() checks for them. A command that exits non-zero, or a step
+that would record a wrong result (an empty id), stops the run. Writes
+docs/assets/demo-*.gif.
 Edit this script and regenerate; never hand-edit the GIFs.
 """
 from __future__ import annotations
@@ -20,7 +23,9 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import select
 import shutil
+import signal
 import subprocess
 import tempfile
 import textwrap
@@ -67,24 +72,41 @@ class Shell:
         env = {"HOME": home, "PATH": f"{bindir}:/usr/local/bin:/usr/bin:/bin", "TERM": "dumb",
                "LANG": "C.UTF-8", "NO_COLOR": "1"}
         self.home = home
-        self.p = subprocess.Popen(["bash", "--noprofile", "--norc"], cwd=home, env=env, text=True,
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        # Its own process group, so close() can stop bash and the background
+        # `bamboo serve` together, even when a command hangs.
+        self.p = subprocess.Popen(["bash", "--noprofile", "--norc"], cwd=home, env=env,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  start_new_session=True)
+        self.buf = b""
 
-    def run(self, cmd: str, timeout: float = 30) -> str:
+    def run(self, cmd: str, timeout: float = 30, check: bool = True) -> str:
+        """Run one command; its output, without the trailing blank lines.
+
+        Fails when the command exits non-zero (with check) or takes longer
+        than `timeout` seconds, whether or not it prints anything."""
         assert self.p.stdin and self.p.stdout
-        self.p.stdin.write(cmd + "\nprintf '\\n__DONE__\\n'\n")
+        self.p.stdin.write((cmd + "\nprintf '\\n__DONE__ %d\\n' $?\n").encode())
         self.p.stdin.flush()
-        out, start = [], time.time()
+        deadline = time.monotonic() + timeout
+        fd = self.p.stdout.fileno()
         while True:
-            line = self.p.stdout.readline()
-            if line.strip() == "__DONE__" or not line:
+            m = re.search(rb"\n__DONE__ (\d+)\n", self.buf)
+            if m:
+                out, status = self.buf[: m.start()].decode("utf-8", "replace"), int(m.group(1))
+                self.buf = self.buf[m.end():]
                 break
-            out.append(line.rstrip("\n"))
-            if time.time() - start > timeout:
-                raise SystemExit(f"timed out: {cmd}")
-        while out and not out[-1].strip():
-            out.pop()
-        return "\n".join(out)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise SystemExit(f"timed out after {timeout} s: {cmd}")
+            ready, _, _ = select.select([fd], [], [], left)
+            if ready:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    raise SystemExit(f"bash exited during: {cmd}")
+                self.buf += chunk
+        if check and status != 0:
+            raise SystemExit(f"exit {status}: {cmd}\n{out}")
+        return out.rstrip("\n ")
 
     def wait_for(self, path: str, needle: str, timeout: float = 30):
         start = time.time()
@@ -106,9 +128,15 @@ class Shell:
 
     def close(self):
         try:
-            self.run("kill %1 2>/dev/null; wait 2>/dev/null", timeout=10)
+            self.run("kill %1 2>/dev/null; wait 2>/dev/null", timeout=10, check=False)
+        except SystemExit:
+            pass
         finally:
-            self.p.kill()
+            try:
+                os.killpg(self.p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.p.wait()
 
 
 class Term:
@@ -221,6 +249,7 @@ SCENES = {
         ("comment", "# A fact that was true from Nov 3 ..."),
         ("cmd", "OLD=$(curl -s localhost:8080/v1/remember --json '{\"text\": \"checkout-api timeout is 10 seconds\", "
                 "\"valid_from\": \"2026-11-03T09:00:00Z\"}' | jq -r .id)"),
+        ("hidden", 'test -n "$OLD" && test "$OLD" != null'),   # an empty id would record no history
         ("comment", "# ... is replaced today. The old fact is closed, not deleted"),
         ("cmd", "curl -s localhost:8080/v1/remember --json '{\"text\": \"Alex raised the checkout-api timeout to 30 seconds "
                 "after ERR_504\", \"supersedes\": \"'$OLD'\"}'"),
@@ -303,6 +332,12 @@ def main():
     ap.add_argument("--bamboo", default=os.path.join(REPO, "target", "release", "bamboo"))
     ap.add_argument("--only", choices=sorted(SCENES), action="append")
     a = ap.parse_args()
+    for tool in ("bash", "jq", "curl"):
+        if not shutil.which(tool):
+            raise SystemExit(f"{tool} not found: the scenes need bash, jq and curl 7.82+")
+    v = re.search(r"curl (\d+)\.(\d+)", subprocess.run(["curl", "--version"], capture_output=True, text=True).stdout)
+    if not v or (int(v.group(1)), int(v.group(2))) < (7, 82):
+        raise SystemExit("curl 7.82 or later is needed (the scenes use --json)")
     if not os.path.exists(a.bamboo):
         raise SystemExit(f"{a.bamboo} not found: cargo build --release -p bamboo-cli")
     for name in a.only or SCENES:

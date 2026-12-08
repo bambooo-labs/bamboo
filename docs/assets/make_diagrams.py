@@ -219,13 +219,14 @@ def architecture(t):
 
 def recall_pipeline(t):
     s = Svg(1000, 484, t, "How recall picks the facts",
-            "memory.recall: the same steps behind MCP, HTTP, the SDKs and the proxy. Default settings shown.",
+            "memory.recall: the same steps behind MCP, HTTP and the SDKs (the proxy packs ≤ 1,200 tokens). Default settings shown.",
             "Recall pipeline: the question runs a BM25 keyword search and an int8 vector search in parallel; weighted reciprocal rank fusion "
             "combines them (keyword weight 1, vector weight 3, k 60); graph expansion adds connected facts; results are ranked by relevance and "
-            "packed into a token budget as a numbered memory block. Visibility and time are filtered inside every scan.")
+            "packed into a 1,500-token budget as a numbered memory block. Vector search needs an embedding model; without one, recall uses "
+            "keywords and the graph. Visibility and time are filtered inside every scan.")
     s.box(32, 150, 140, 92, "Question", [("why did",), ("checkout-api", ), ("return ERR_504?",)], kind="code", title_size=13)
     s.box(204, 100, 190, 88, "Keyword search", ["BM25 over FT/ postings", "stemmed English", "k1 0.6 · b 0.75"], title_size=13)
-    s.box(204, 204, 190, 88, "Meaning search", ["int8 dot product (SIMD)", "over VEC/ or VI/ clusters", "local EmbeddingGemma"], title_size=13)
+    s.box(204, 204, 190, 88, "Meaning search", ["optional: needs a model", "int8 dot product over VEC/", "or VI/ clusters"], kind="ghost", title_size=13)
     s.arrow([(172, 180), (188, 180), (188, 146), (204, 146)])
     s.arrow([(172, 212), (188, 212), (188, 246), (204, 246)])
     s.box(424, 144, 164, 104, "Weighted RRF", [("1/(60+rank_kw)",), ("+ 3/(60+rank_vec)",), "ties share a rank"], kind="accent", title_size=13)
@@ -233,7 +234,7 @@ def recall_pipeline(t):
     s.arrow([(394, 246), (409, 246), (409, 212), (424, 212)])
     s.box(614, 144, 156, 104, "Graph expansion", ["top 8 seeds, 1 hop", "neighbour × 0.5", "shared entity × 0.05"], kind="accent", title_size=13)
     s.arrow([(588, 196), (614, 196)])
-    s.box(796, 144, 176, 104, "Rank & pack", ["relevance first; ties go to", "confidence, then newer", "≤ 2,000 tokens"], title_size=13, line_size=11.5)
+    s.box(796, 144, 176, 104, "Rank & pack", ["relevance first; ties go to", "confidence, then newer", "≤ 1,500 tokens"], title_size=13, line_size=11.5)
     s.arrow([(770, 196), (796, 196)])
 
     # output block
