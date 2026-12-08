@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "bamboo-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bamboo-core",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "bamboo-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "bamboo-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bincode",
  "chrono",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "bamboo-cypher"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bamboo-core",
  "proptest",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "bamboo-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "bamboo-gateway"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "bamboo-index"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bamboo-core",
  "chrono",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "bamboo-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bamboo-core",

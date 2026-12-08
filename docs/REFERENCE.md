@@ -346,7 +346,7 @@ Registration is rate limited per client address (5 at once, then one a minute; `
 | `.deb` | Built with `cargo deb -p bamboo-cli`. Installs `/usr/bin/bamboo`, the `bamboo` system user, `/etc/bamboo/bamboo.env` (mode 0640) and `bamboo.service` (hardened: `ProtectSystem=strict`, `ProtectHome`, `NoNewPrivileges`; data in `/var/lib/bamboo`). Not enabled by default: `sudo systemctl enable --now bamboo`. |
 | Source | `cargo install --path crates/bamboo-cli`. |
 
-Pushing a tag that matches the workspace version (`v0.2.0`) runs `.github/workflows/release.yml`: archives for `x86_64`/`aarch64` Linux (built on Ubuntu 22.04 for an older glibc) and macOS, `.deb` packages (installed and checked on the runner), the Homebrew formula, `SHA256SUMS` and `install.sh`, published as a GitHub release.
+Pushing a tag that matches the workspace version (`v0.3.0`) runs `.github/workflows/release.yml`: archives for `x86_64`/`aarch64` Linux (built on Ubuntu 22.04 for an older glibc) and macOS, `.deb` packages (installed and checked on the runner), the Homebrew formula, `SHA256SUMS` and `install.sh`, published as a GitHub release.
 
 **`bamboo service`** runs `bamboo serve` for the current user, started at login:
 
