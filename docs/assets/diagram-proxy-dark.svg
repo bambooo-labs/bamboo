@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="436" viewBox="0 0 1000 436" role="img" aria-label="Memory proxy sequence: the app sends a chat request to bamboo proxy; the proxy recalls from Bamboo using the latest user message, adds the memory block as a system message, forwards the request with the app&#x27;s own API key to the provider, and returns the answer unchanged with an x-bamboo-memory header. If Bamboo is down or slow the request is forwarded unchanged.">
+<title>Memory for an app you already have</title><desc>Memory proxy sequence: the app sends a chat request to bamboo proxy; the proxy recalls from Bamboo using the latest user message, adds the memory block as a system message, forwards the request with the app&#x27;s own API key to the provider, and returns the answer unchanged with an x-bamboo-memory header. If Bamboo is down or slow the request is forwarded unchanged.</desc>
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#a3a7ad"/></marker>
+<marker id="ah-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#338ced"/></marker>
+<marker id="ah-store" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2fbf8f"/></marker>
+<marker id="ah-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e0a040"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="999" height="435" rx="12" fill="#191919" stroke="#3b3d42"/>
+<g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
+<text x="32" y="44" font-size="20" font-weight="600" fill="#efefef">Memory for an app you already have</text>
+<text x="32" y="68" font-size="13" fill="#a3a7ad">bamboo proxy sits between your app and OpenAI or Anthropic. The app changes only its base URL.</text>
+<rect x="20" y="90" width="200" height="56" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="120.0" y="115" font-size="13" font-weight="600" fill="#efefef" text-anchor="middle">Your app</text>
+<text x="120.0" y="133" font-size="11" fill="#a3a7ad" text-anchor="middle">OPENAI_BASE_URL=…:8787/v1</text>
+<line x1="120" y1="146" x2="120" y2="372" stroke="#3b3d42" stroke-width="1" stroke-dasharray="4 4"/>
+<rect x="280" y="90" width="200" height="56" rx="10" fill="#1a2738" stroke="#338ced"/>
+<text x="380.0" y="115" font-size="13" font-weight="600" fill="#efefef" text-anchor="middle">bamboo proxy</text>
+<text x="380.0" y="133" font-size="11" fill="#a3a7ad" text-anchor="middle">127.0.0.1:8787</text>
+<line x1="380" y1="146" x2="380" y2="372" stroke="#3b3d42" stroke-width="1" stroke-dasharray="4 4"/>
+<rect x="540" y="90" width="200" height="56" rx="10" fill="#16302a" stroke="#2fbf8f"/>
+<text x="640.0" y="115" font-size="13" font-weight="600" fill="#efefef" text-anchor="middle">Bamboo</text>
+<text x="640.0" y="133" font-size="11" fill="#a3a7ad" text-anchor="middle">127.0.0.1:8080</text>
+<line x1="640" y1="146" x2="640" y2="372" stroke="#3b3d42" stroke-width="1" stroke-dasharray="4 4"/>
+<rect x="780" y="90" width="200" height="56" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="880.0" y="115" font-size="13" font-weight="600" fill="#efefef" text-anchor="middle">OpenAI / Anthropic</text>
+<text x="880.0" y="133" font-size="11" fill="#a3a7ad" text-anchor="middle">or any OpenAI-compatible URL</text>
+<line x1="880" y1="146" x2="880" y2="372" stroke="#3b3d42" stroke-width="1" stroke-dasharray="4 4"/>
+<path d="M124,186 L376,186" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<text x="250.0" y="178" font-size="11.5" fill="#efefef" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">1  POST /v1/chat/completions (your API key)</text>
+<path d="M384,220 L636,220" fill="none" stroke="#338ced" stroke-width="1.4" marker-end="url(#ah-accent)"/>
+<text x="510.0" y="212" font-size="11.5" fill="#efefef" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">2  recall(latest user message)</text>
+<path d="M636,254 L384,254" fill="none" stroke="#2fbf8f" stroke-width="1.4" marker-end="url(#ah-store)"/>
+<text x="510.0" y="246" font-size="11.5" fill="#efefef" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">3  &lt;memory&gt; block, ≤ 1,200 tokens</text>
+<path d="M384,288 L876,288" fill="none" stroke="#338ced" stroke-width="1.4" marker-end="url(#ah-accent)"/>
+<text x="630.0" y="280" font-size="11.5" fill="#efefef" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">4  same request + memory as a system message</text>
+<path d="M876,322 L384,322" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<text x="630.0" y="314" font-size="11.5" fill="#efefef" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">5  answer (streamed or not)</text>
+<path d="M376,356 L124,356" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<text x="250.0" y="348" font-size="11.5" fill="#efefef" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">6  answer unchanged · x-bamboo-memory: facts=N</text>
+<rect x="240" y="380" width="732" height="34" rx="8" fill="#2d2515" stroke="#e0a040"/>
+<text x="256" y="402" font-size="11.5" fill="#efefef">Bamboo down, slower than 5 s or nothing found → forwarded unchanged. --remember also saves each message.</text>
+</g>
+</svg>

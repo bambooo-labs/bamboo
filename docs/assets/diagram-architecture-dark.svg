@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="600" viewBox="0 0 1000 600" role="img" aria-label="Architecture: AI apps reach bamboo serve through MCP, HTTP, gRPC or the memory proxy. Inside, a gateway checks tokens and scopes, the engine runs openCypher and memory.recall and a single fenced writer commits each statement as one SlateDB WriteBatch. SlateDB with a foyer cache stores everything in a local folder or an S3-compatible bucket. Embeddings are optional.">
+<title>How Bamboo fits together</title><desc>Architecture: AI apps reach bamboo serve through MCP, HTTP, gRPC or the memory proxy. Inside, a gateway checks tokens and scopes, the engine runs openCypher and memory.recall and a single fenced writer commits each statement as one SlateDB WriteBatch. SlateDB with a foyer cache stores everything in a local folder or an S3-compatible bucket. Embeddings are optional.</desc>
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#a3a7ad"/></marker>
+<marker id="ah-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#338ced"/></marker>
+<marker id="ah-store" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2fbf8f"/></marker>
+<marker id="ah-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e0a040"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="999" height="599" rx="12" fill="#191919" stroke="#3b3d42"/>
+<g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
+<text x="32" y="44" font-size="20" font-weight="600" fill="#efefef">How Bamboo fits together</text>
+<text x="32" y="68" font-size="13" fill="#a3a7ad">One program, bamboo serve. Every write is one atomic batch in SlateDB, kept in a folder or a bucket.</text>
+<text x="32" y="100" font-size="11" fill="#6e7378" font-weight="600">YOUR AI</text>
+<text x="252" y="100" font-size="11" fill="#6e7378" font-weight="600">WAYS IN</text>
+<text x="812" y="100" font-size="11" fill="#6e7378" font-weight="600">STORAGE</text>
+<rect x="32" y="112" width="190" height="72" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="46" y="137" font-size="13" font-weight="600" fill="#efefef">Claude Desktop · Claude Code</text>
+<text x="46" y="156" font-size="12" fill="#a3a7ad">Cursor · Windsurf · VS Code</text>
+<rect x="252" y="112" width="196" height="72" rx="10" fill="#26282c" stroke="#3b3d42"/>
+<text x="266" y="136.5" font-size="12.5" font-weight="600" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">bamboo mcp</text>
+<text x="266" y="155.5" font-size="12" fill="#a3a7ad">stdio bridge, added to each</text>
+<text x="266" y="173.5" font-size="12" fill="#a3a7ad">app by bamboo connect</text>
+<path d="M222,148 L252,148" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<rect x="32" y="200" width="190" height="72" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="46" y="225" font-size="13" font-weight="600" fill="#efefef">ChatGPT, online assistants</text>
+<text x="46" y="244" font-size="12" fill="#a3a7ad">remote MCP over HTTPS</text>
+<rect x="252" y="200" width="196" height="72" rx="10" fill="#26282c" stroke="#3b3d42"/>
+<text x="266" y="224.5" font-size="12.5" font-weight="600" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">POST /mcp</text>
+<text x="266" y="243.5" font-size="12" fill="#a3a7ad">OAuth 2.1 sign-in</text>
+<text x="266" y="261.5" font-size="12" fill="#a3a7ad">HTTPS (rustls)</text>
+<path d="M222,236 L252,236" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<rect x="32" y="288" width="190" height="72" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="46" y="313" font-size="13" font-weight="600" fill="#efefef">Your own agents</text>
+<text x="46" y="332" font-size="12" fill="#a3a7ad">Python · TypeScript SDK · curl</text>
+<rect x="252" y="288" width="196" height="72" rx="10" fill="#26282c" stroke="#3b3d42"/>
+<text x="266" y="312.5" font-size="12.5" font-weight="600" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">/v1/remember  /v1/recall</text>
+<text x="266" y="331.5" font-size="12" fill="#a3a7ad">/v1/cypher · HTTP/2 JSON</text>
+<text x="266" y="349.5" font-size="12" fill="#a3a7ad">gRPC bamboo.v1.Bamboo</text>
+<path d="M222,324 L252,324" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<rect x="32" y="376" width="190" height="72" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="46" y="401" font-size="13" font-weight="600" fill="#efefef">An OpenAI / Anthropic app</text>
+<text x="46" y="420" font-size="12" fill="#a3a7ad">only its base URL changes</text>
+<rect x="252" y="376" width="196" height="72" rx="10" fill="#26282c" stroke="#3b3d42"/>
+<text x="266" y="400.5" font-size="12.5" font-weight="600" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">bamboo proxy :8787</text>
+<text x="266" y="419.5" font-size="12" fill="#a3a7ad">adds a &lt;memory&gt; block</text>
+<text x="266" y="437.5" font-size="12" fill="#a3a7ad">to each request</text>
+<path d="M222,412 L252,412" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<rect x="252" y="480" width="196" height="56" rx="10" fill="#191919" stroke="#6e7378" stroke-dasharray="5 4"/>
+<text x="266" y="504.5" font-size="12.5" font-weight="600" fill="#6e7378">OpenAI / Anthropic API</text>
+<text x="266" y="523.5" font-size="12" fill="#6e7378">your key, passed through</text>
+<path d="M350,448 L350,480" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<rect x="484" y="92" width="300" height="480" rx="14" fill="none" stroke="#338ced" stroke-dasharray="6 5"/>
+<text x="500" y="114" font-size="13" fill="#338ced" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace" font-weight="600">bamboo serve</text>
+<text x="768" y="114" font-size="11" fill="#a3a7ad" text-anchor="end">~20 MB idle</text>
+<path d="M448,148 L500,148" fill="none" stroke="#338ced" stroke-width="1.4" marker-end="url(#ah-accent)"/>
+<path d="M448,236 L500,236" fill="none" stroke="#338ced" stroke-width="1.4" marker-end="url(#ah-accent)"/>
+<path d="M448,324 L500,324" fill="none" stroke="#338ced" stroke-width="1.4" marker-end="url(#ah-accent)"/>
+<path d="M448,412 L500,412" fill="none" stroke="#338ced" stroke-width="1.4" marker-end="url(#ah-accent)"/>
+<rect x="500" y="128" width="268" height="304" rx="10" fill="#1a2738" stroke="#338ced"/>
+<text x="516" y="154" font-size="14" fill="#efefef" font-weight="600">Gateway</text>
+<text x="516" y="176" font-size="12" fill="#a3a7ad">bearer tokens (stored hashed)</text>
+<text x="516" y="194" font-size="12" fill="#a3a7ad">or anonymous on 127.0.0.1</text>
+<text x="516" y="212" font-size="12" fill="#a3a7ad">scopes: private · team:&lt;id&gt; · company</text>
+<text x="516" y="230" font-size="12" fill="#a3a7ad">rate limits · audit actor</text>
+<rect x="516" y="260" width="236" height="160" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="530" y="285" font-size="13" font-weight="600" fill="#efefef">Engine</text>
+<text x="530" y="303.5" font-size="11.5" fill="#a3a7ad">reads: openCypher planner,</text>
+<text x="530" y="321.0" font-size="11.5" fill="#a3a7ad">  memory.recall (BM25 ∥ vectors</text>
+<text x="530" y="338.5" font-size="11.5" fill="#a3a7ad">  → weighted RRF → graph)</text>
+<text x="530" y="356.0" font-size="11.5" fill="#a3a7ad">writes: one fenced writer per</text>
+<text x="530" y="373.5" font-size="11.5" fill="#a3a7ad">  partition, lease in the bucket</text>
+<text x="530" y="391.0" font-size="11.5" fill="#a3a7ad">visibility checked inside scans</text>
+<rect x="500" y="448" width="268" height="108" rx="10" fill="#16302a" stroke="#2fbf8f"/>
+<text x="514" y="473" font-size="13" font-weight="600" fill="#efefef">SlateDB + foyer cache</text>
+<text x="514" y="491" font-size="11" fill="#a3a7ad">one atomic WriteBatch per statement:</text>
+<text x="514" y="508" font-size="10.5" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">V/ E/ AO/ AI/ LB/ PI/ FT/ VEC/ TX/ AU/</text>
+<text x="514" y="525" font-size="11" fill="#a3a7ad">records, adjacency, BM25, int8 vectors,</text>
+<text x="514" y="542" font-size="11" fill="#a3a7ad">idempotency and audit commit together</text>
+<path d="M634,420 L634,448" fill="none" stroke="#2fbf8f" stroke-width="1.4" marker-start="url(#ah-store)" marker-end="url(#ah-store)"/>
+<rect x="812" y="236" width="160" height="96" rx="10" fill="#191919" stroke="#6e7378" stroke-dasharray="5 4"/>
+<text x="826" y="261" font-size="13" font-weight="600" fill="#6e7378">Embeddings</text>
+<text x="826" y="280" font-size="12" fill="#6e7378">optional · local Ollama</text>
+<text x="826" y="298" font-size="12" fill="#6e7378">or any OpenAI-</text>
+<text x="826" y="316" font-size="12" fill="#6e7378">compatible endpoint</text>
+<path d="M752,300 L812,300" fill="none" stroke="#a3a7ad" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#ah)"/>
+<text x="782.0" y="292.0" font-size="11" fill="#a3a7ad" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">text → vector</text>
+<rect x="812" y="380" width="160" height="176" rx="10" fill="#16302a" stroke="#2fbf8f"/>
+<text x="826" y="405" font-size="13" font-weight="600" fill="#efefef">Object storage</text>
+<text x="826" y="424" font-size="12" fill="#a3a7ad">a local folder (file://)</text>
+<text x="826" y="442" font-size="12" fill="#a3a7ad">Amazon S3</text>
+<text x="826" y="460" font-size="12" fill="#a3a7ad">Cloudflare R2</text>
+<text x="826" y="478" font-size="12" fill="#a3a7ad">SeaweedFS · RustFS</text>
+<text x="826" y="496" font-size="12" fill="#a3a7ad">conditional puts for</text>
+<text x="826" y="514" font-size="12" fill="#a3a7ad">the writer lease</text>
+<path d="M768,502 L812,502" fill="none" stroke="#2fbf8f" stroke-width="1.4" marker-end="url(#ah-store)"/>
+</g>
+</svg>

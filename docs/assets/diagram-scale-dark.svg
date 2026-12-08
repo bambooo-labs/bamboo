@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="456" viewBox="0 0 1000 456" role="img" aria-label="Scale-out deployment: agents connect to several stateless gateways. Gateways send reads to readers chosen by rendezvous hashing and writes to the writer that holds the partition lease. Writers, readers and the compactor work on SlateDB in one bucket, which also holds leases, hashed tokens and sign-in records.">
+<title>Running it for a team</title><desc>Scale-out deployment: agents connect to several stateless gateways. Gateways send reads to readers chosen by rendezvous hashing and writes to the writer that holds the partition lease. Writers, readers and the compactor work on SlateDB in one bucket, which also holds leases, hashed tokens and sign-in records.</desc>
+<defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#a3a7ad"/></marker>
+<marker id="ah-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#338ced"/></marker>
+<marker id="ah-store" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#2fbf8f"/></marker>
+<marker id="ah-warn" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#e0a040"/></marker>
+</defs>
+<rect x="0.5" y="0.5" width="999" height="455" rx="12" fill="#191919" stroke="#3b3d42"/>
+<g font-family="system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
+<text x="32" y="44" font-size="20" font-weight="600" fill="#efefef">Running it for a team</text>
+<text x="32" y="68" font-size="13" fill="#a3a7ad">The same binary in roles. Gateways and readers keep no state; one fenced writer per partition; everything lives in the bucket.</text>
+<rect x="32" y="150" width="150" height="120" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="46" y="175" font-size="13" font-weight="600" fill="#efefef">Agents &amp; people</text>
+<text x="46" y="194" font-size="12" fill="#a3a7ad">Claude, ChatGPT,</text>
+<text x="46" y="212" font-size="12" fill="#a3a7ad">your agents, SDKs</text>
+<text x="46" y="230" font-size="12" fill="#a3a7ad">one token each</text>
+<rect x="232" y="120" width="180" height="120" rx="10" fill="#222326" stroke="#3b3d42"/>
+<rect x="240" y="128" width="180" height="120" rx="10" fill="#222326" stroke="#3b3d42"/>
+<rect x="248" y="136" width="180" height="120" rx="10" fill="#1a2738" stroke="#338ced"/>
+<rect x="248" y="136" width="180" height="120" rx="10" fill="#1a2738" stroke="#338ced"/>
+<text x="262" y="161" font-size="13" font-weight="600" fill="#efefef">bamboo gateway ×N</text>
+<text x="262" y="179.5" font-size="11.5" fill="#a3a7ad">tokens · scopes · OAuth</text>
+<text x="262" y="197.0" font-size="11.5" fill="#a3a7ad">rate limits, team quotas</text>
+<text x="262" y="214.5" font-size="11.5" fill="#a3a7ad">rendezvous hashing</text>
+<text x="262" y="232.0" font-size="11.5" fill="#a3a7ad">(xxh3) picks a reader</text>
+<path d="M182,210 L232,210" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<rect x="500" y="96" width="190" height="98" rx="10" fill="#222326" stroke="#3b3d42"/>
+<rect x="508" y="104" width="190" height="98" rx="10" fill="#222326" stroke="#3b3d42"/>
+<rect x="508" y="104" width="190" height="98" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="522" y="129" font-size="13" font-weight="600" fill="#efefef">bamboo reader ×N</text>
+<text x="522" y="147.5" font-size="11.5" fill="#a3a7ad">warm foyer cache per</text>
+<text x="522" y="165.0" font-size="11.5" fill="#a3a7ad">partition, follows the</text>
+<text x="522" y="182.5" font-size="11.5" fill="#a3a7ad">latest commit</text>
+<rect x="500" y="228" width="198" height="98" rx="10" fill="#1a2738" stroke="#338ced"/>
+<text x="514" y="253" font-size="13" font-weight="600" fill="#efefef">bamboo writer</text>
+<text x="514" y="271.5" font-size="11.5" fill="#a3a7ad">one per partition, fenced:</text>
+<text x="514" y="289.0" font-size="11.5" fill="#a3a7ad">lease with If-None-Match /</text>
+<text x="514" y="306.5" font-size="11.5" fill="#a3a7ad">If-Match conditional puts</text>
+<rect x="500" y="344" width="198" height="60" rx="10" fill="#222326" stroke="#3b3d42"/>
+<text x="514" y="369" font-size="13" font-weight="600" fill="#efefef">bamboo compactor</text>
+<text x="514" y="387.5" font-size="11.5" fill="#a3a7ad">merges SlateDB files</text>
+<path d="M428,170 L508,150" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<text x="468.0" y="152.0" font-size="11" fill="#a3a7ad" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">reads</text>
+<path d="M428,230 L500,270" fill="none" stroke="#a3a7ad" stroke-width="1.4" marker-end="url(#ah)"/>
+<text x="464.0" y="264.0" font-size="11" fill="#a3a7ad" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">writes</text>
+<rect x="764" y="104" width="208" height="300" rx="10" fill="#16302a" stroke="#2fbf8f"/>
+<text x="778" y="129" font-size="13" font-weight="600" fill="#efefef">Bucket (S3 / R2 / …)</text>
+<text x="778" y="147.5" font-size="11.0" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">_catalog/</text>
+<text x="778" y="165.0" font-size="11.0" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">  leases/part-01.json</text>
+<text x="778" y="182.5" font-size="11.0" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">  tokens/&lt;id&gt;.json</text>
+<text x="778" y="200.0" font-size="11.0" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">  oauth/</text>
+<text x="778" y="217.5" font-size="11.0" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">part-01/  (SlateDB)</text>
+<text x="778" y="235.0" font-size="11.0" fill="#efefef" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">part-02/  …</text>
+<text x="778" y="252.5" font-size="11.5" fill="#a3a7ad"></text>
+<text x="778" y="270.0" font-size="11.5" fill="#a3a7ad">no database servers;</text>
+<text x="778" y="287.5" font-size="11.5" fill="#a3a7ad">readers and gateways</text>
+<text x="778" y="305.0" font-size="11.5" fill="#a3a7ad">can come and go</text>
+<path d="M698,152 L764,172" fill="none" stroke="#2fbf8f" stroke-width="1.4" marker-end="url(#ah-store)"/>
+<path d="M698,276 L764,262" fill="none" stroke="#2fbf8f" stroke-width="1.4" marker-end="url(#ah-store)"/>
+<text x="731.0" y="261.0" font-size="11" fill="#a3a7ad" text-anchor="middle" stroke="#191919" stroke-width="4" paint-order="stroke" stroke-linejoin="round">WriteBatch</text>
+<path d="M698,374 L764,352" fill="none" stroke="#2fbf8f" stroke-width="1.4" marker-end="url(#ah-store)"/>
+<text x="32" y="436" font-size="11.5" fill="#a3a7ad">Commands: bamboo gateway · reader · writer · compactor --config … (see docs/REFERENCE.md, Running in the cloud)</text>
+</g>
+</svg>
