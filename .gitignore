@@ -4,3 +4,5 @@ __pycache__/
 /bench/longmemeval/data/
 /bench/longmemeval/out/
 /bench/longmemeval/venv/
+/bench/codewiki/out/
+/bench/codewiki/venv*/
