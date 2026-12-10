@@ -730,12 +730,12 @@ Line coverage is **92.7%** (measured with [`cargo-llvm-cov`](https://github.com/
 | `bamboo-core` | 95.8% |
 | `bamboo-index` | 98.4% |
 | `bamboo-storage` | 91.3% |
-| `bamboo-cypher` | 93.2% |
+| `bamboo-cypher` | 93.1% |
 | `bamboo-engine` | 91.6% |
-| `bamboo-gateway` | 94.4% |
-| `bamboo-cli` | 85.7% |
+| `bamboo-gateway` | 94.8% |
+| `bamboo-cli` | 86.3% |
 | `bamboo-bench` | 96.1% |
-| **Total** | **92.7%** |
+| **Total** | **92.8%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 
