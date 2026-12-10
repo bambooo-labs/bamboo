@@ -57,7 +57,7 @@ bamboo doctor
 bamboo serve
 ```
 
-No config file is needed: memory is saved in a folder on your computer and Bamboo listens only on this computer, at `http://127.0.0.1:8080`; apps that take an MCP URL use `http://127.0.0.1:8080/mcp`, which `bamboo serve` prints when it starts. To keep it running in the background and start it at login, use `brew services start bamboo` on macOS or `bamboo service install` on Linux instead.
+No config file is needed: memory is saved in a folder on your computer and Bamboo listens only on this computer, at `http://127.0.0.1:8080`; apps that take an MCP URL use `http://127.0.0.1:8080/mcp`, and the admin console is at `http://127.0.0.1:8080/admin`; `bamboo serve` prints both when it starts. To keep it running in the background and start it at login, use `brew services start bamboo` on macOS or `bamboo service install` on Linux instead.
 
 **3. Connect your AI apps:**
 
@@ -96,6 +96,7 @@ Tools are optional for a model: an app with Bamboo connected may still answer wi
 | **Who can use it** | Anyone on this computer. To share it, start with `--require-token` and give each person or AI a token from `bamboo token create`. |
 | **Search by meaning** | Off until you turn it on: keyword and graph search work without it. See [below](#questions-before-you-start). |
 | **Is it working?** | `bamboo doctor` checks everything and says what to fix. |
+| **Admin console** | `http://127.0.0.1:8080/admin` in a browser: memories, the knowledge graph, conflicts, tokens, teams, the audit trail and a query console. |
 
 ## What you can do with it
 
@@ -271,7 +272,9 @@ Start with `bamboo serve --require-token --http 0.0.0.0:8080 --tls-cert cert.pem
 <details>
 <summary><b>How do I see everything that is stored, or delete something?</b></summary>
 
-With openCypher at `POST /v1/cypher`:
+Open the admin console at `http://127.0.0.1:8080/admin`. **Memories** lists, searches and corrects facts, with each one's history and audit trail; **Graph** shows how memories, subjects and sources connect, 50 memories at a time. On a server started with `--require-token`, sign in with a token from `bamboo token create <name> --admin`.
+
+Or with openCypher at `POST /v1/cypher`:
 
 ```bash
 curl -s localhost:8080/v1/cypher --json '{"query": "MATCH (f:Fact) RETURN f.text, f.valid_from, f.valid_to"}'

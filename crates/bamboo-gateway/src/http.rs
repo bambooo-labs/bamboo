@@ -19,6 +19,8 @@
 //!   see [`crate::mcp`])
 //! * `GET /v1/health`
 //! * `GET /v1/metrics` — Prometheus text format
+//! * `GET /admin` and `/v1/admin/*` — the admin console and its API (see
+//!   [`crate::admin`])
 
 use crate::auth::Authenticator;
 use crate::metrics::Metrics;
@@ -52,6 +54,8 @@ pub struct AppState {
     pub oauth: Option<Arc<crate::oauth::OAuth>>,
     /// Company sign-in on the OAuth page (`[gateway.oidc]`); needs `oauth`.
     pub oidc: Option<Arc<crate::oidc::Oidc>>,
+    /// What the admin console shows about this server.
+    pub info: Arc<crate::admin::ServerInfo>,
 }
 
 /// Carries a verified client certificate's common name from the TLS layer
@@ -579,6 +583,111 @@ async fn metrics(State(st): State<AppState>) -> Response {
         .into_response()
 }
 
+/// One of the console's files, with headers that keep it to itself.
+fn console_file(content_type: &'static str, body: &'static str) -> Response {
+    use axum::http::header;
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_SECURITY_POLICY, crate::admin::CSP),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn admin_page() -> Response {
+    console_file("text/html; charset=utf-8", crate::admin::PAGE)
+}
+
+async fn admin_script() -> Response {
+    console_file("text/javascript; charset=utf-8", crate::admin::SCRIPT)
+}
+
+async fn admin_style() -> Response {
+    console_file("text/css; charset=utf-8", crate::admin::STYLE)
+}
+
+async fn admin_overview(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+) -> Response {
+    let st2 = st.clone();
+    as_caller(&st, &headers, &peer, false, |c| async move {
+        crate::admin::overview(&st2, &c).await
+    })
+    .await
+}
+
+async fn admin_config(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+) -> Response {
+    let st2 = st.clone();
+    as_caller(&st, &headers, &peer, false, |c| async move {
+        crate::admin::config(&st2, &c)
+    })
+    .await
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TokenListQuery {
+    #[serde(default)]
+    all: bool,
+}
+
+async fn admin_tokens(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    q: axum::extract::Query<TokenListQuery>,
+) -> Response {
+    let st2 = st.clone();
+    as_caller(&st, &headers, &peer, false, |c| async move {
+        crate::admin::tokens(&st2, &c, q.all).await
+    })
+    .await
+}
+
+async fn admin_token_create(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    body: std::result::Result<
+        Json<crate::admin::NewTokenBody>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Response {
+    let body = match body {
+        Ok(Json(b)) => b,
+        Err(e) => return body_error(e),
+    };
+    let st2 = st.clone();
+    as_caller(&st, &headers, &peer, true, |c| async move {
+        crate::admin::create_token(&st2, &c, body).await
+    })
+    .await
+}
+
+async fn admin_token_revoke(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let st2 = st.clone();
+    as_caller(&st, &headers, &peer, true, |c| async move {
+        crate::admin::revoke_token(&st2, &c, &id).await
+    })
+    .await
+}
+
 /// Build the axum router.
 pub fn app(state: AppState) -> axum::Router {
     axum::Router::new()
@@ -615,6 +724,20 @@ pub fn app(state: AppState) -> axum::Router {
         .route("/oauth/token", post(crate::oauth::token))
         .route("/oauth/oidc/start", get(crate::oidc::start))
         .route("/oauth/oidc/callback", get(crate::oidc::callback))
+        .route("/admin", get(admin_page))
+        .route("/admin/", get(admin_page))
+        .route("/admin/app.js", get(admin_script))
+        .route("/admin/app.css", get(admin_style))
+        .route("/v1/admin/overview", get(admin_overview))
+        .route("/v1/admin/config", get(admin_config))
+        .route(
+            "/v1/admin/tokens",
+            get(admin_tokens).post(admin_token_create),
+        )
+        .route(
+            "/v1/admin/tokens/:id",
+            axum::routing::delete(admin_token_revoke),
+        )
         .route("/v1/health", get(health))
         .route("/v1/metrics", get(metrics))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))

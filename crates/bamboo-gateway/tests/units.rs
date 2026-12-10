@@ -527,6 +527,7 @@ fn harness(cfg: GatewayConfig) -> Harness {
         embedder: None,
         oauth: None,
         oidc: None,
+        info: Default::default(),
     });
     Harness {
         mock,
