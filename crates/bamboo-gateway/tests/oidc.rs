@@ -201,6 +201,7 @@ async fn bamboo_with(oidc: OidcConfig) -> axum::Router {
         embedder: None,
         oauth: Some(Arc::new(OAuth::new(store, PUBLIC, false))),
         oidc: Some(Arc::new(Oidc::new(oidc).unwrap())),
+        info: Default::default(),
     })
 }
 

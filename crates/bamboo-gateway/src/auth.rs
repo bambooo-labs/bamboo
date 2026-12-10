@@ -273,6 +273,18 @@ impl Authenticator {
         self
     }
 
+    /// The bucket's issued tokens, when this authenticator accepts them.
+    pub fn token_store(&self) -> Option<&TokenStore> {
+        self.issued.as_ref().map(|i| &i.store)
+    }
+
+    /// Drop a token from the cache so a revocation applies at once here.
+    pub async fn forget_token(&self, id: &str) {
+        if let Some(i) = &self.issued {
+            i.cache.lock().await.remove(id);
+        }
+    }
+
     /// Authenticate a request: anonymous, a `[[gateway.tokens]]` entry, or an
     /// issued token. Storage failures while checking an issued token are
     /// `Unavailable` (retryable), not `Unauthenticated`.

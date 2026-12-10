@@ -22,7 +22,7 @@ crates/
   bamboo-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
   bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
   bamboo-engine    partition writer, readers, graph transactions, executor, memory.* and org.* procedures, embeddings
-  bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, OAuth and OIDC sign-in, mTLS, routing, fan-out, recall blocks, remember, MCP
+  bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, OAuth and OIDC sign-in, mTLS, routing, fan-out, recall blocks, remember, MCP, admin console
   bamboo-cli       the `bamboo` binary (including `bamboo mcp`, `connect`, `recall`, `remember` and `guide`)
   bamboo-bench     `bamboo-bench`, the retrieval benchmark harness (LongMemEval); not shipped
 proto/bamboo/v1/gateway.proto   gRPC service definition
@@ -43,10 +43,10 @@ cargo build --release
 ./target/release/bamboo serve
 ```
 
-No config file is needed (`--config config/local-dev.toml` applies the same defaults). The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`. MCP has no port of its own: it is served on the HTTP port at `/mcp`, and the line gives its URL (with `127.0.0.1` in place of a wildcard listen address):
+No config file is needed (`--config config/local-dev.toml` applies the same defaults). The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`. MCP and the [admin console](#admin-console) have no port of their own: they are served on the HTTP port at `/mcp` and `/admin`, and the line gives both URLs (with `127.0.0.1` in place of a wildcard listen address):
 
 ```text
-READY role=serve http=127.0.0.1:8080 grpc=127.0.0.1:9090 mcp=http://127.0.0.1:8080/mcp scheme=http startup_ms=16
+READY role=serve http=127.0.0.1:8080 grpc=127.0.0.1:9090 mcp=http://127.0.0.1:8080/mcp admin=http://127.0.0.1:8080/admin scheme=http startup_ms=16
 ```
 
 Write a fact with its provenance. `default_vec_dims` is 768 in `local-dev.toml`, so pass 768-float embeddings; leave `embedding` out to use keyword-only recall.
@@ -85,6 +85,8 @@ CALL memory.invalidate($old_id, $new_id, '2026-11-19T14:30:00Z') YIELD edge RETU
 | `POST /mcp` | Model Context Protocol (see [MCP](#mcp)). |
 | `GET /v1/health` | Status, role and partitions. |
 | `GET /v1/metrics` | Prometheus text format. |
+| `GET /admin` | The admin console (see [Admin console](#admin-console)). |
+| `GET /v1/admin/overview`, `GET /v1/admin/config`, `GET /v1/admin/tokens` (`?all=true` adds revoked), `POST /v1/admin/tokens`, `DELETE /v1/admin/tokens/{id or name}` | The console's API; administrators only (`403 FORBIDDEN` otherwise). `POST` takes `{name, principal?, teams?, company?, admin?, partitions?}` and returns `{token, record}`, the token shown once. Revoking here takes effect at once on this gateway. A server whose tokens are only in the config file answers the token calls with `409 PRECONDITION`. |
 
 Send `Authorization: Bearer <token>` with each request. A token maps to a principal, teams, company scope, admin flag and partition allowlist, and comes from one of two places:
 
@@ -419,6 +421,22 @@ Successful responses look like `{columns, rows, partitions: [{partition, seq}], 
 
 The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Recall`, `Remember` and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
 
+### Admin console
+
+Open `http://127.0.0.1:8080/admin` (the `admin=` URL that `bamboo serve` prints). It is part of the binary: plain HTML, CSS and JavaScript with no build step, no web fonts and nothing loaded from other sites, served with a strict Content-Security-Policy (`script-src 'self'`, no inline code, `frame-ancestors 'none'`) and `Cache-Control: no-store`. Stored text is always shown as text, never as HTML.
+
+* **Signing in.** In single-user mode the console opens straight away. With `--require-token`, paste an administrator token (`bamboo token create ops --admin`); it is kept in the browser tab's session storage and sent only to this server. Tokens that are not admin tokens are refused with `403`.
+* **Overview.** Health, version, uptime, storage (credentials hidden), embeddings, the MCP URL, request and error counters with a live chart (refreshed every 5 s while the page is open), counts of current and replaced memories, subjects, sources, open conflicts and active tokens, the most remembered subjects and the latest writes.
+* **Memories.** Browse 50 at a time (newest first, then *Load more*), filter by words, subject, owner and visibility, include replaced versions, and look at memory as of a past time. *Recall test* runs `POST /v1/recall` and shows each fact's score, how it was found (`bm25`, `vector`, `graph`) and the exact block an agent receives. A memory's panel shows its subjects, sources, history (`SUPERSEDES`, up to 3 hops), conflicts and audit entries; it can be replaced with a new version (history kept) or deleted (`DETACH DELETE`, after typing `delete`).
+* **Graph.** Memories (blue), subjects (green), sources (amber) and their links (`ABOUT`, `FROM`, `SUPERSEDES` dashed, `CONFLICTS_WITH` red), drawn with a force layout. It loads the 50 newest memories by default (10, 25, 100 or 200 on request) with everything linked to them; *Focus on a subject* loads the memories about matching subjects instead, and *Include replaced* adds old versions. Hover to highlight a node's neighbours, click for its links, double-click a subject or source to load more memories about it, drag to move, scroll to zoom. The settings stay in the URL (`#/graph?subject=vault&limit=10`).
+* **Review.** Pairs linked by `CONFLICTS_WITH`: keep one (the other is closed with `memory.invalidate` and stays in history) or dismiss the flag. Consolidation preview (`dry_run`) and run, and suggested memories waiting for approval.
+* **Access.** Issued tokens (create, shown once; revoke after typing the name), teams (`org.setTeam`) and members (`org.addMember`, `org.removeMember`). With several partitions, team changes are applied in each.
+* **Audit.** `memory.audit` filtered by actor, object id and time, 50 entries by default, exported as JSON or CSV.
+* **Maintenance.** Indexes (`SHOW INDEXES`; create and drop property indexes, names checked against `[A-Za-z_][A-Za-z0-9_]*`), the effective settings with secrets replaced by `***` (keys ending in `token`, `secret`, `api_key` or `password`, and credentials in URLs), and the commands for doctor, reembed, connect, tokens and the service.
+* **Query.** openCypher with JSON parameters, a choice of versions, as-of time and partition, examples, the last 20 queries (browser local storage) and table or JSON output.
+
+Everything the console does goes through the same APIs as any client (`/v1/cypher`, `/v1/recall`, `/v1/remember`, `/v1/suggestions` and `/v1/admin/*`) as the signed-in administrator, so visibility rules apply and every change is in the audit trail. The theme follows the system and can be set to light or dark.
+
 ### Teams and organisation
 
 A memory's visibility names a team (`team:<id>`), never a list of readers, so who may read it is decided when a statement runs. A caller's teams are the teams their token grants, plus the teams they belong to in the organisation records (`MB/`), plus every parent of those teams.
@@ -712,12 +730,12 @@ Line coverage is **92.7%** (measured with [`cargo-llvm-cov`](https://github.com/
 | `bamboo-core` | 95.8% |
 | `bamboo-index` | 98.4% |
 | `bamboo-storage` | 91.3% |
-| `bamboo-cypher` | 93.2% |
+| `bamboo-cypher` | 93.1% |
 | `bamboo-engine` | 91.6% |
-| `bamboo-gateway` | 94.4% |
-| `bamboo-cli` | 85.7% |
+| `bamboo-gateway` | 94.8% |
+| `bamboo-cli` | 86.3% |
 | `bamboo-bench` | 96.1% |
-| **Total** | **92.7%** |
+| **Total** | **92.8%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 

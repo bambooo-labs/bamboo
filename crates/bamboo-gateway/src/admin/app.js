@@ -1,0 +1,1679 @@
+// SPDX-License-Identifier: Elastic-2.0
+// Bamboo admin console. Plain JavaScript, no dependencies, no build step.
+// Every value from the server is written with textContent, never as HTML,
+// so stored memory text cannot run in the page.
+'use strict';
+
+/* ---------- state ---------- */
+
+const S = {
+  token: null,
+  overview: null,
+  partitions: [],
+  timer: null,
+  traffic: [],
+  lastCompleted: null,
+  lastAt: null,
+};
+try { S.token = sessionStorage.getItem('bamboo_admin_token'); } catch (_) { /* private mode */ }
+
+/* ---------- DOM helpers ---------- */
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  setAttrs(el, attrs);
+  append(el, kids);
+  return el;
+}
+const SVG = 'http://www.w3.org/2000/svg';
+function s(tag, attrs, ...kids) {
+  const el = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, v);
+  append(el, kids);
+  return el;
+}
+function setAttrs(el, attrs) {
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'value' || k === 'checked' || k === 'disabled' || k === 'selected') el[k] = v;
+    else el.setAttribute(k, v === true ? '' : String(v));
+  }
+}
+function append(el, kids) {
+  for (const k of kids.flat(Infinity)) {
+    if (k === null || k === undefined || k === false) continue;
+    el.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  }
+}
+const $ = (sel, root = document) => root.querySelector(sel);
+/** Replace an element's children; skips null and flattens arrays (the DOM's replaceChildren would print "null"). */
+function fill(el, ...kids) { el.replaceChildren(); append(el, kids); return el; }
+
+/* ---------- formatting ---------- */
+
+const nf = new Intl.NumberFormat();
+function num(n) { return n === null || n === undefined ? '–' : nf.format(n); }
+function when(iso) {
+  if (!iso) return '–';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+function ago(iso) {
+  const d = new Date(iso);
+  const sec = Math.round((Date.now() - d.getTime()) / 1000);
+  if (!Number.isFinite(sec)) return '';
+  if (sec < 60) return 'just now';
+  if (sec < 3600) return Math.round(sec / 60) + ' min ago';
+  if (sec < 86400) return Math.round(sec / 3600) + ' h ago';
+  return Math.round(sec / 86400) + ' d ago';
+}
+function timeCell(iso) { return h('span', { class: 'nowrap', title: iso || '' }, when(iso)); }
+function duration(secs) {
+  const d = Math.floor(secs / 86400), hr = Math.floor(secs % 86400 / 3600), m = Math.floor(secs % 3600 / 60);
+  if (d) return `${d} d ${hr} h`;
+  if (hr) return `${hr} h ${m} min`;
+  return `${m} min`;
+}
+function short(id) { return id ? String(id).slice(-12) : ''; }
+function toIso(local) { return local ? new Date(local).toISOString() : undefined; }
+function badge(text, kind) { return h('span', { class: 'badge' + (kind ? ' ' + kind : '') }, text); }
+function visBadge(v) {
+  if (!v) return badge('private');
+  if (v === 'company') return badge('company', 'info');
+  if (String(v).startsWith('team:')) return badge(v, 'green');
+  return badge(v);
+}
+function chips(list) { return h('span', { class: 'chips' }, (list || []).map(x => badge(x))); }
+
+/* ---------- API ---------- */
+
+async function api(path, opts = {}) {
+  const headers = { accept: 'application/json' };
+  if (opts.body !== undefined) headers['content-type'] = 'application/json';
+  if (S.token) headers.authorization = 'Bearer ' + S.token;
+  const r = await fetch(path, {
+    method: opts.method || 'GET',
+    headers,
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    cache: 'no-store',
+  });
+  const text = await r.text();
+  let data = null;
+  if (opts.text) data = text;
+  else { try { data = text ? JSON.parse(text) : null; } catch (_) { data = null; } }
+  if (!r.ok) {
+    const err = data && data.error;
+    const e = new Error(err ? `${err.code}: ${err.message}` : `HTTP ${r.status} ${text.slice(0, 200)}`);
+    e.status = r.status;
+    e.code = err && err.code;
+    throw e;
+  }
+  return data;
+}
+
+function objects(r) {
+  return (r.rows || []).map(row => Object.fromEntries((r.columns || []).map((c, i) => [c, row[i]])));
+}
+
+/** Run Cypher; reads fan out to every partition by default. */
+async function cypher(query, params = {}, opts = {}) {
+  const body = { query, params, partitions: opts.partitions || S.partitions };
+  if (opts.temporal) body.temporal = opts.temporal;
+  if (opts.as_of) body.as_of = opts.as_of;
+  const r = await api('/v1/cypher', { method: 'POST', body });
+  return Object.assign(r, { objs: objects(r) });
+}
+
+/** Run a write in each partition in turn (membership and indexes live per partition). */
+async function writeAll(query, params = {}) {
+  let last = null;
+  for (const p of S.partitions) last = await cypher(query, params, { partitions: [p] });
+  return last;
+}
+
+/* ---------- feedback ---------- */
+
+function toast(msg, bad) {
+  let box = $('.toasts');
+  if (!box) { box = h('div', { class: 'toasts', role: 'status' }); document.body.append(box); }
+  const t = h('div', { class: 'toast' + (bad ? ' bad' : '') }, msg);
+  box.append(t);
+  setTimeout(() => t.remove(), bad ? 7000 : 3500);
+}
+function fail(e) { console.error(e); toast(e.message || String(e), true); }
+function errorBox(e) { return h('div', { class: 'notice bad' }, e.message || String(e)); }
+function loading(text) { return h('div', { class: 'loading' }, h('span', { class: 'spin' }), ' ', text || 'Loading…'); }
+
+function copyButton(text, label) {
+  return h('button', {
+    class: 'sm', type: 'button', title: 'Copy',
+    onclick: async (ev) => {
+      ev.stopPropagation();
+      try { await navigator.clipboard.writeText(text); toast('Copied'); } catch (_) { toast('Copy failed: select and copy by hand', true); }
+    },
+  }, label || 'Copy');
+}
+function copyLine(text) { return h('div', { class: 'copy' }, h('code', { title: text }, text), copyButton(text)); }
+
+function modal(build) {
+  const scrim = h('div', { class: 'scrim' });
+  const box = h('div', { class: 'box', role: 'dialog', 'aria-modal': 'true' });
+  const wrap = h('div', { class: 'modal' }, box);
+  const close = () => { scrim.remove(); wrap.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  wrap.addEventListener('mousedown', (e) => { if (e.target === wrap) close(); });
+  document.addEventListener('keydown', onKey);
+  append(box, [build(close)]);
+  document.body.append(scrim, wrap);
+  const first = box.querySelector('input, textarea, select, button.primary');
+  if (first) first.focus();
+  return close;
+}
+
+/** Ask before acting. With `word`, the person types it to confirm. */
+function confirmAction({ title, body, word, label, danger }) {
+  return new Promise((resolve) => {
+    modal((close) => {
+      const input = word ? h('input', { placeholder: word, 'aria-label': `Type ${word} to confirm` }) : null;
+      const go = h('button', { class: danger ? 'danger solid' : 'primary', disabled: !!word }, label || 'Confirm');
+      if (input) input.addEventListener('input', () => { go.disabled = input.value.trim() !== word; });
+      go.addEventListener('click', () => { close(); resolve(true); });
+      return h('div', { class: 'form' },
+        h('h2', null, title),
+        body ? h('div', null, body) : null,
+        word ? h('label', { class: 'field' }, `Type “${word}” to confirm`, input) : null,
+        h('div', { class: 'row end' }, h('button', { onclick: () => { close(); resolve(false); } }, 'Cancel'), go));
+    });
+  });
+}
+
+let drawerClose = null;
+function drawer(title, body, foot) {
+  if (drawerClose) drawerClose();
+  const scrim = h('div', { class: 'scrim' });
+  const el = h('aside', { class: 'drawer', role: 'dialog', 'aria-label': 'Details' },
+    h('div', { class: 'drawer-head' }, h('div', null, title), h('button', { class: 'ghost', 'aria-label': 'Close', onclick: () => close() }, '✕')),
+    h('div', { class: 'drawer-body' }, body),
+    foot ? h('div', { class: 'drawer-foot' }, foot) : null);
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  function close() { scrim.remove(); el.remove(); document.removeEventListener('keydown', onKey); drawerClose = null; }
+  scrim.addEventListener('click', close);
+  document.addEventListener('keydown', onKey);
+  document.body.append(scrim, el);
+  drawerClose = close;
+  return { el, close, body: $('.drawer-body', el) };
+}
+
+function download(name, type, text) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = h('a', { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function table(cols, rows, opts = {}) {
+  if (!rows.length) return h('div', { class: 'empty' }, opts.empty || 'Nothing here yet.');
+  return h('div', { class: 'table-wrap' }, h('table', null,
+    h('thead', null, h('tr', null, cols.map(c => h('th', { class: c.num ? 'num' : null }, c.label)))),
+    h('tbody', null, rows.map(r => h('tr', {
+      class: opts.onRow ? 'click' : null,
+      tabindex: opts.onRow ? '0' : null,
+      onclick: opts.onRow ? () => opts.onRow(r) : null,
+      onkeydown: opts.onRow ? (e) => { if (e.key === 'Enter') opts.onRow(r); } : null,
+    }, cols.map(c => h('td', { class: c.num ? 'num' : null }, c.cell(r))))))));
+}
+
+/* ---------- sign-in ---------- */
+
+const LOGO = () => h('span', { class: 'logo' }, s('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: '#fff', 'stroke-width': '2.4', 'stroke-linecap': 'round' },
+  s('path', { d: 'M8 3v18M16 3v18M8 9l-3-2M16 15l3-2M8 15l-3 2' })));
+
+function signIn(message) {
+  stopTimer();
+  const input = h('input', { type: 'password', autocomplete: 'off', placeholder: 'bmb_…', 'aria-label': 'Admin token' });
+  const form = h('form', {
+    class: 'form',
+    onsubmit: (e) => {
+      e.preventDefault();
+      S.token = input.value.trim() || null;
+      try { if (S.token) sessionStorage.setItem('bamboo_admin_token', S.token); } catch (_) { /* ignore */ }
+      boot();
+    },
+  },
+  h('label', { class: 'field' }, 'Admin token', input),
+  h('button', { class: 'primary', type: 'submit' }, 'Sign in'));
+  fill($('#app'), h('div', { class: 'signin' }, h('div', { class: 'card' },
+    h('div', { class: 'brand' }, LOGO(), h('div', null, 'Bamboo', h('small', null, 'Admin console'))),
+    message ? h('div', { class: 'notice warn' }, message) : null,
+    h('p', { class: 'muted' }, 'This server asks for a token. Use an administrator token, made on the server with:'),
+    copyLine('bamboo token create ops --admin'),
+    h('p', { class: 'muted small' }, 'The token is kept only in this browser tab and sent only to this server.'),
+    form)));
+  input.focus();
+}
+
+function signOut() {
+  S.token = null;
+  try { sessionStorage.removeItem('bamboo_admin_token'); } catch (_) { /* ignore */ }
+  boot();
+}
+
+/* ---------- shell and routing ---------- */
+
+const PAGES = [
+  ['overview', 'Overview', 'Memory'],
+  ['memories', 'Memories', 'Memory'],
+  ['graph', 'Graph', 'Memory'],
+  ['review', 'Review', 'Memory'],
+  ['access', 'Access', 'Administration'],
+  ['audit', 'Audit', 'Administration'],
+  ['maintenance', 'Maintenance', 'Administration'],
+  ['query', 'Query', 'Administration'],
+];
+
+/* Line icons (24 × 24, stroked). */
+const ICONS = {
+  overview: [['path', { d: 'M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z' }]],
+  memories: [['path', { d: 'M6 3h9l4 4v14H6zM14 3v5h5M9 13h7M9 17h5' }]],
+  graph: [['circle', { cx: 6, cy: 7, r: 2.5 }], ['circle', { cx: 18, cy: 6, r: 2.5 }], ['circle', { cx: 12, cy: 18, r: 2.5 }], ['path', { d: 'M7.2 9.2l3.6 6.6M16.8 8.2l-3.6 7.6M8.5 6.8h7' }]],
+  review: [['path', { d: 'M12 3v18M7 21h10M5 7h14M5 7l-3 6a3 3 0 0 0 6 0zM19 7l-3 6a3 3 0 0 0 6 0z' }]],
+  access: [['circle', { cx: 8, cy: 15, r: 4 }], ['path', { d: 'M10.8 12.2 20 3M16 7l3 3M14 9l2 2' }]],
+  audit: [['path', { d: 'M9 3h6v3H9zM7 4.5H5V21h14V4.5h-2M8 11h8M8 15h6' }]],
+  maintenance: [['path', { d: 'M14.7 6.3a4 4 0 0 0-5.4 5.2L3 17.8V21h3.2l6.3-6.3a4 4 0 0 0 5.2-5.4l-2.6 2.6-2.4-.6-.6-2.4z' }]],
+  query: [['rect', { x: 3, y: 4, width: 18, height: 16, rx: 2 }], ['path', { d: 'M7 9l3 3-3 3M13 15h4' }]],
+  search: [['circle', { cx: 11, cy: 11, r: 7 }], ['path', { d: 'M20 20l-4-4' }]],
+  sun: [['circle', { cx: 12, cy: 12, r: 4 }], ['path', { d: 'M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4' }]],
+  moon: [['path', { d: 'M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z' }]],
+  auto: [['rect', { x: 3, y: 4, width: 18, height: 12, rx: 2 }], ['path', { d: 'M8 20h8M12 16v4' }]],
+  plus: [['path', { d: 'M12 5v14M5 12h14' }]],
+  minus: [['path', { d: 'M5 12h14' }]],
+  fit: [['path', { d: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5' }]],
+  reload: [['path', { d: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7' }]],
+};
+function icon(name) { return s('svg', { class: 'icon', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, (ICONS[name] || []).map(([t, a]) => s(t, a))); }
+
+/* ---------- theme ---------- */
+
+function theme() { try { return localStorage.getItem('bamboo_admin_theme') || 'system'; } catch (_) { return 'system'; } }
+function applyTheme(t) {
+  if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+  try { localStorage.setItem('bamboo_admin_theme', t); } catch (_) { /* storage off */ }
+  for (const b of document.querySelectorAll('.theme button')) b.classList.toggle('on', b.dataset.t === t);
+}
+applyTheme(theme());
+function themeSwitch() {
+  return h('div', { class: 'theme', role: 'group', 'aria-label': 'Theme' },
+    [['light', 'sun', 'Light'], ['dark', 'moon', 'Dark'], ['system', 'auto', 'Match the system']].map(([t, i, label]) =>
+      h('button', { type: 'button', 'data-t': t, title: label, 'aria-label': label, class: theme() === t ? 'on' : null, onclick: () => applyTheme(t) }, icon(i))));
+}
+
+async function boot() {
+  fill($('#app'), loading('Connecting to Bamboo…'));
+  try {
+    S.overview = await api('/v1/admin/overview');
+  } catch (e) {
+    if (e.status === 401) return signIn(S.token ? 'That token was not accepted.' : null);
+    if (e.status === 403) return signIn('That token is not an administrator token.');
+    fill($('#app'), h('div', { class: 'signin' }, h('div', { class: 'card' },
+      h('h2', null, 'Bamboo is not answering'), errorBox(e), h('button', { onclick: boot }, 'Try again'))));
+    return;
+  }
+  S.partitions = S.overview.health.partitions || [];
+  renderShell();
+  route();
+}
+
+function navCount(id) {
+  const c = (S.overview && S.overview.counts) || {};
+  if (id === 'memories' && c.current_facts !== null && c.current_facts !== undefined) return h('span', { class: 'count' }, num(c.current_facts));
+  if (id === 'review' && c.conflicts) return h('span', { class: 'count alert' }, num(c.conflicts));
+  if (id === 'access' && c.tokens !== null && c.tokens !== undefined) return h('span', { class: 'count' }, num(c.tokens));
+  return null;
+}
+
+function renderShell() {
+  const o = S.overview;
+  const nav = h('nav', { class: 'nav', 'aria-label': 'Sections' });
+  let group = null;
+  for (const [id, label, g] of PAGES) {
+    if (g !== group) { group = g; nav.append(h('div', { class: 'nav-label' }, g)); }
+    nav.append(h('a', { href: '#/' + id, 'data-page': id }, icon(id), h('span', null, label), navCount(id)));
+  }
+  const quick = h('input', { type: 'search', placeholder: 'Search memories', 'aria-label': 'Search memories', id: 'quick' });
+  quick.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && quick.value.trim()) { location.hash = '#/memories?q=' + encodeURIComponent(quick.value.trim()); quick.value = ''; quick.blur(); }
+  });
+  fill($('#app'), h('div', { class: 'shell' },
+    h('aside', { class: 'side' },
+      h('div', { class: 'brand' }, LOGO(), h('div', null, 'Bamboo', h('small', null, 'Admin console'))),
+      h('label', { class: 'quick' }, icon('search'), quick, h('kbd', null, '/')),
+      nav,
+      h('div', { class: 'side-foot' },
+        h('div', { class: 'who' }, h('span', { class: 'avatar' }, String(o.caller.principal || '?').slice(0, 1)),
+          h('div', null, o.caller.principal, h('div', { class: 'small muted' }, o.caller.admin ? 'Administrator' : 'Member'))),
+        h('div', { class: 'row section' }, h('span', { class: 'small' }, `v${o.server.version} · ${o.server.role}`), h('span', { class: 'spacer' }), themeSwitch()),
+        S.token ? h('button', { class: 'link small section', onclick: signOut }, 'Sign out') : null)),
+    h('main', { class: 'main', id: 'main' })));
+}
+document.addEventListener('keydown', (e) => {
+  const tag = (e.target && e.target.tagName) || '';
+  if (e.key === '/' && !/INPUT|TEXTAREA|SELECT/.test(tag) && $('#quick')) { e.preventDefault(); $('#quick').focus(); }
+});
+
+function refreshNav() {
+  for (const a of document.querySelectorAll('.nav a')) {
+    const id = a.dataset.page;
+    const old = a.querySelector('.count');
+    if (old) old.remove();
+    const c = navCount(id);
+    if (c) a.append(c);
+  }
+}
+
+function stopTimer() { if (S.timer) { clearInterval(S.timer); S.timer = null; } }
+
+function route() {
+  stopTimer();
+  if (S.cleanup) { S.cleanup(); S.cleanup = null; }
+  if (drawerClose) drawerClose();
+  const [path, query] = (location.hash.replace(/^#\/?/, '') || 'overview').split('?');
+  const id = PAGES.some(([p]) => p === path) ? path : 'overview';
+  for (const a of document.querySelectorAll('.nav a')) a.classList.toggle('active', a.dataset.page === id);
+  const main = $('#main');
+  if (!main) return;
+  fill(main, loading());
+  S.page = PAGES.find(([p]) => p === id);
+  document.title = `${S.page[1]} · Bamboo admin`;
+  const params = new URLSearchParams(query || '');
+  Promise.resolve(VIEWS[id](main, params)).catch((e) => fill(main, errorBox(e)));
+}
+window.addEventListener('hashchange', () => { if ($('#main')) route(); });
+
+function header(title, sub, ...actions) {
+  const crumbs = h('div', { class: 'crumbs' }, h('span', null, 'Bamboo'), h('span', { class: 'sep' }, '›'),
+    h('span', null, S.page ? S.page[2] : 'Admin'), h('span', { class: 'sep' }, '›'), h('span', { class: 'here' }, title));
+  return h('div', { class: 'top' },
+    h('div', null, crumbs, h('h1', null, title), sub ? h('div', { class: 'sub' }, sub) : null),
+    h('div', { class: 'row' }, actions));
+}
+
+/* ---------- Overview ---------- */
+
+function sparkline(points) {
+  const w = 600, ht = 70, max = Math.max(1, ...points);
+  const step = points.length > 1 ? w / (points.length - 1) : w;
+  const xy = points.map((p, i) => [i * step, ht - 4 - (p / max) * (ht - 10)]);
+  const line = xy.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+  const area = xy.length ? `${line} L${xy[xy.length - 1][0].toFixed(1)},${ht} L0,${ht} Z` : '';
+  return s('svg', { class: 'spark', viewBox: `0 0 ${w} ${ht}`, preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Requests per second' },
+    s('path', { class: 'area', d: area }), s('path', { class: 'line', d: line }));
+}
+
+function sampleTraffic(o) {
+  const now = Date.now(), done = o.metrics.completed;
+  if (S.lastCompleted !== null && now > S.lastAt) {
+    S.traffic.push(Math.max(0, (done - S.lastCompleted) / ((now - S.lastAt) / 1000)));
+    if (S.traffic.length > 60) S.traffic.shift();
+  }
+  S.lastCompleted = done;
+  S.lastAt = now;
+}
+
+async function viewOverview(main) {
+  const o = S.overview = await api('/v1/admin/overview');
+  sampleTraffic(o);
+  refreshNav();
+  const c = o.counts;
+  const stat = (label, value, hint, alert, href) => h(href ? 'a' : 'div', { class: 'card stat' + (alert ? ' alert' : ''), href: href || null },
+    h('div', { class: 'label' }, label), h('div', { class: 'value' }, num(value)), hint ? h('div', { class: 'hint' }, hint) : null);
+  const superseded = c.facts !== null && c.current_facts !== null ? c.facts - c.current_facts : null;
+
+  const notices = [];
+  if (o.server.anonymous_admin) notices.push(h('div', { class: 'notice' }, 'Single-user mode: anyone on this computer is an administrator without a token. To share Bamboo, start it with ', h('code', null, '--require-token'), ' and give each person or AI its own token.'));
+  if (!o.server.embedding) notices.push(h('div', { class: 'notice warn' }, 'Search by meaning is off: recall uses keywords and the graph. Turn it on by starting Bamboo with ', h('code', null, 'BAMBOO_EMBEDDING_URL=ollama'), ' (or openai), then run ', h('code', null, 'bamboo reembed'), ' once.'));
+  for (const err of c.errors || []) notices.push(h('div', { class: 'notice warn' }, 'A count could not be read: ', err));
+
+  const trafficBody = h('div');
+  const drawTraffic = () => {
+    const m = S.overview.metrics;
+    const errors = Object.entries(m.errors || {});
+    const totalErr = errors.reduce((a, [, n]) => a + n, 0);
+    fill(trafficBody,
+      S.traffic.length > 1 ? sparkline(S.traffic) : h('div', { class: 'muted small' }, 'Collecting… the chart fills in every 5 seconds while this page is open.'),
+      h('div', { class: 'grid g3' },
+        h('div', { class: 'stat' }, h('div', { class: 'label' }, 'Reads'), h('div', { class: 'value' }, num(m.reads))),
+        h('div', { class: 'stat' }, h('div', { class: 'label' }, 'Writes'), h('div', { class: 'value' }, num(m.writes))),
+        h('div', { class: 'stat' }, h('div', { class: 'label' }, 'Avg latency'), h('div', { class: 'value' }, (m.avg_latency_ms || 0).toFixed(1), h('span', { class: 'muted small' }, ' ms')))),
+      h('h3', null, `Errors (${num(totalErr)})`),
+      errors.length ? h('div', { class: 'chips' }, errors.map(([code, n]) => badge(`${code} ${num(n)}`, code === 'UNAUTHENTICATED' || code === 'FORBIDDEN' ? 'warn' : 'bad'))) : h('div', { class: 'muted small' }, 'No errors since the server started.'));
+  };
+  drawTraffic();
+
+  const sv = o.server;
+  const serverCard = h('div', { class: 'card' }, h('h2', null, 'Server'),
+    h('dl', { class: 'kv' },
+      h('dt', null, 'Status'), h('dd', null, h('span', { class: 'dot ' + (o.health.status === 'ok' ? 'ok' : 'bad') }), ' ', o.health.status),
+      h('dt', null, 'Version'), h('dd', null, `${sv.version} (${sv.role})`),
+      h('dt', null, 'Up for'), h('dd', null, duration(o.uptime_seconds), h('span', { class: 'muted small' }, ` · since ${when(sv.started_at)}`)),
+      h('dt', null, 'Partitions'), h('dd', null, chips(o.health.partitions)),
+      h('dt', null, 'Storage'), h('dd', null, h('code', null, sv.storage || '–')),
+      h('dt', null, 'Embeddings'), h('dd', null, sv.embedding ? sv.embedding : badge('off', 'warn')),
+      h('dt', null, 'Access'), h('dd', null, sv.allow_anonymous ? (sv.anonymous_admin ? badge('single-user (no token)', 'warn') : badge('anonymous, not admin')) : badge('token required', 'green')),
+      h('dt', null, 'MCP URL'), h('dd', null, copyLine(sv.mcp_url)),
+      h('dt', null, 'HTTP API'), h('dd', null, h('code', null, sv.http_url))));
+
+  const subjects = h('div', null, loading());
+  const activity = h('div', null, loading());
+
+  fill(main,
+    header('Overview', `Bamboo ${sv.version} · ${sv.role} · up ${duration(o.uptime_seconds)}`,
+      h('span', { class: 'muted small' }, h('span', { class: 'dot ok' }), ' live')),
+    notices.length ? h('div', { class: 'grid' }, notices) : null,
+    h('div', { class: 'grid g6' },
+      stat('Current memories', c.current_facts, 'what recall returns', false, '#/memories'),
+      stat('Superseded', superseded, 'kept for history'),
+      stat('Subjects', c.entities, 'people, services, topics'),
+      stat('Sources', c.sources, 'tickets, URLs, chats'),
+      stat('Open conflicts', c.conflicts, c.conflicts ? 'need a decision' : 'all clear', !!c.conflicts, '#/review'),
+      stat('Active tokens', c.tokens, 'people and apps', false, '#/access')),
+    h('div', { class: 'grid g2' },
+      h('div', { class: 'card' }, h('h2', null, 'Traffic'), trafficBody),
+      serverCard),
+    h('div', { class: 'grid g2' },
+      h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', null, 'Most remembered subjects'), h('span', { class: 'spacer' }), h('a', { href: '#/graph', class: 'small' }, 'See how they connect →')), subjects),
+      h('div', { class: 'card pad0' }, h('div', { class: 'card-head' }, h('h2', null, 'Recent writes'), h('a', { href: '#/audit' }, 'Audit trail →')), activity)));
+
+  cypher('MATCH (f:Fact)-[:ABOUT]->(e:Entity) RETURN e.name AS name, count(f) AS n ORDER BY n DESC LIMIT 8', {}, { temporal: 'current' })
+    .then((r) => {
+      const rows = mergeCounts(r.objs);
+      const max = Math.max(1, ...rows.map(x => x.n));
+      fill(subjects, rows.length ? h('div', { class: 'bars' }, rows.map(x => h('div', { class: 'bar' },
+        h('a', { href: '#/memories?subject=' + encodeURIComponent(x.name) }, x.name), h('span', { class: 'muted' }, num(x.n)),
+        h('div', { class: 'track' }, h('div', { class: 'fill', 'data-w': x.n / max }))))) : h('div', { class: 'empty' }, 'No subjects yet. Memories saved with “about” show up here.'));
+      for (const f of subjects.querySelectorAll('.fill')) f.style.width = (Number(f.dataset.w) * 100).toFixed(1) + '%';
+    }).catch(e => fill(subjects, errorBox(e)));
+
+  audit({ limit: 8 }).then((rows) => fill(activity, auditTable(rows, true)))
+    .catch(e => fill(activity, h('div', { class: 'card' }, errorBox(e))));
+
+  S.timer = setInterval(async () => {
+    try {
+      S.overview = await api('/v1/admin/overview');
+      sampleTraffic(S.overview);
+      drawTraffic();
+      refreshNav();
+    } catch (_) { /* keep the last view */ }
+  }, 5000);
+}
+
+function mergeCounts(rows) {
+  const m = new Map();
+  for (const r of rows) m.set(r.name, (m.get(r.name) || 0) + (r.n || 0));
+  return [...m.entries()].map(([name, n]) => ({ name, n })).sort((a, b) => b.n - a.n).slice(0, 8);
+}
+
+/* ---------- Memories ---------- */
+
+function statusOf(f) {
+  if (!f.valid_to) return badge('current', 'green');
+  return new Date(f.valid_to) > new Date() ? badge('ends ' + when(f.valid_to), 'warn') : badge('superseded');
+}
+
+async function viewMemories(main, params) {
+  const st = {
+    mode: params.get('mode') || 'browse',
+    q: params.get('q') || '',
+    subject: params.get('subject') || '',
+    owner: params.get('owner') || '',
+    vis: params.get('vis') || '',
+    history: params.get('history') === '1',
+    asOf: params.get('as_of') || '',
+    skip: 0,
+  };
+  const results = h('div');
+  const more = h('div', { class: 'row end hidden' });
+  const qInput = h('input', { type: 'search', placeholder: 'Words in the memory…', value: st.q, 'aria-label': 'Search memories' });
+  const subj = h('input', { placeholder: 'e.g. checkout-api', value: st.subject });
+  const owner = h('input', { placeholder: 'principal', value: st.owner });
+  const vis = h('select', null, ['', 'private', 'team', 'company'].map(v => h('option', { value: v, selected: v === st.vis }, v || 'any')));
+  const hist = h('input', { type: 'checkbox', checked: st.history });
+  const asOf = h('input', { type: 'datetime-local', value: st.asOf });
+  const k = h('select', null, [10, 20, 50].map(n => h('option', { value: n, selected: n === 20 }, n)));
+  const modeTabs = h('div', { class: 'tabs', role: 'tablist' });
+  const browseFilters = h('div', { class: 'form cols' },
+    h('label', { class: 'field' }, 'About (subject)', subj),
+    h('label', { class: 'field' }, 'Owner', owner),
+    h('label', { class: 'field' }, 'Visibility', vis),
+    h('label', { class: 'field' }, 'As of (time travel)', asOf),
+    h('label', { class: 'check' }, hist, 'Include superseded'));
+  const recallFilters = h('div', { class: 'form cols' },
+    h('label', { class: 'field' }, 'Facts', k),
+    h('label', { class: 'field' }, 'As of (time travel)', asOf.cloneNode()));
+
+  const setMode = (m) => {
+    st.mode = m;
+    for (const b of modeTabs.children) b.classList.toggle('on', b.dataset.mode === m);
+    browseFilters.classList.toggle('hidden', m !== 'browse');
+    recallFilters.classList.toggle('hidden', m !== 'recall');
+    qInput.placeholder = m === 'recall' ? 'Ask the way an agent would: “why did checkout fail?”' : 'Words in the memory…';
+  };
+  modeTabs.append(
+    h('button', { 'data-mode': 'browse', role: 'tab', onclick: () => { setMode('browse'); run(); } }, 'Browse'),
+    h('button', { 'data-mode': 'recall', role: 'tab', onclick: () => { setMode('recall'); if (qInput.value.trim()) run(); else fill(results, h('div', { class: 'empty' }, 'Type a question to see what an agent would recall.')); } }, 'Recall test'));
+
+  async function run(append) {
+    if (!append) st.skip = 0;
+    st.q = qInput.value.trim();
+    if (!append) fill(results, loading());
+    try {
+      if (st.mode === 'recall') return await runRecall();
+      await runBrowse(append);
+    } catch (e) { fill(results, errorBox(e)); }
+  }
+
+  async function runBrowse(appendRows) {
+    const limit = 50;
+    const conds = [];
+    const p = { skip: st.skip, limit };
+    if (st.q) { conds.push('toLower(f.text) CONTAINS toLower($q)'); p.q = st.q; }
+    if (owner.value.trim()) { conds.push('f.owner = $owner'); p.owner = owner.value.trim(); }
+    if (vis.value === 'team') conds.push("f.visibility STARTS WITH 'team:'");
+    else if (vis.value) { conds.push('f.visibility = $vis'); p.vis = vis.value; }
+    const subject = subj.value.trim();
+    let q = subject ? 'MATCH (f:Fact)-[:ABOUT]->(s:Entity) WHERE toLower(s.name) CONTAINS toLower($subject)' : 'MATCH (f:Fact)';
+    if (subject) p.subject = subject;
+    if (conds.length) q += (subject ? ' AND ' : ' WHERE ') + conds.join(' AND ');
+    q += ' WITH DISTINCT f OPTIONAL MATCH (f)-[:ABOUT]->(e:Entity) WITH f, collect(DISTINCT e.name) AS about' +
+      ' RETURN id(f) AS id, f.text AS text, f.visibility AS visibility, f.owner AS owner, f.valid_from AS valid_from, f.valid_to AS valid_to, about' +
+      ' ORDER BY valid_from DESC SKIP $skip LIMIT $limit';
+    const opts = { temporal: hist.checked ? 'all' : 'current' };
+    if (asOf.value) opts.as_of = toIso(asOf.value);
+    const r = await cypher(q, p, opts);
+    const rows = r.objs.sort((a, b) => String(b.valid_from).localeCompare(String(a.valid_from)));
+    const tbl = table([
+      { label: 'Memory', cell: f => h('div', { class: 'clip' }, f.text) },
+      { label: 'About', cell: f => chips(f.about) },
+      { label: 'Visibility', cell: f => visBadge(f.visibility) },
+      { label: 'Owner', cell: f => f.owner || '–' },
+      { label: 'Saved', cell: f => timeCell(f.valid_from) },
+      { label: 'Status', cell: statusOf },
+    ], rows, { onRow: f => openFact(f.id, run), empty: 'No memories match.' });
+    if (appendRows && rows.length) {
+      const body = results.querySelector('tbody');
+      const newBody = tbl.querySelector && tbl.querySelector('tbody');
+      if (body && newBody) body.append(...newBody.children);
+    } else {
+      fill(results, tbl);
+    }
+    more.classList.toggle('hidden', rows.length < limit);
+  }
+
+  async function runRecall() {
+    more.classList.add('hidden');
+    if (!st.q) { fill(results, h('div', { class: 'empty' }, 'Type a question to see what an agent would recall.')); return; }
+    const body = { query: st.q, k: Number(k.value), partitions: S.partitions };
+    const at = recallFilters.querySelector('input').value;
+    if (at) body.as_of = toIso(at);
+    const r = await api('/v1/recall', { method: 'POST', body });
+    const block = h('div', { class: 'drawer-body hidden' }, h('pre', null, r.context));
+    fill(results,
+      h('div', { class: 'card-head' }, h('span', { class: 'muted small' }, `${r.facts.length} facts · about ${num(r.tokens)} tokens in the prompt`),
+        h('button', { class: 'sm', onclick: () => block.classList.toggle('hidden') }, 'What the agent sees')),
+      block,
+      table([
+        { label: '#', cell: f => `[${f.n}]` },
+        { label: 'Memory', cell: f => h('div', { class: 'clip' }, f.text) },
+        { label: 'Found by', cell: f => h('span', { class: 'chips' }, (f.via || []).map(v => badge(v, v === 'vector' ? 'info' : v === 'bm25' ? 'green' : null))) },
+        { label: 'Score', num: true, cell: f => (f.score || 0).toFixed(3) },
+        { label: 'About', cell: f => chips(f.entities) },
+        { label: 'Saved', cell: f => timeCell(f.valid_from) },
+      ], r.facts, { onRow: f => openFact(f.id, run), empty: 'Nothing would be recalled for this question.' }));
+  }
+
+  const form = h('form', { class: 'search', onsubmit: (e) => { e.preventDefault(); run(); } },
+    qInput, h('button', { class: 'primary', type: 'submit' }, 'Search'));
+  more.append(h('button', { onclick: () => { st.skip += 50; run(true); } }, 'Load more'));
+  for (const el of [vis, hist, asOf]) el.addEventListener('change', () => run());
+
+  fill(main,
+    header('Memories', 'Browse, search and correct what your agents remember.',
+      h('button', { class: 'primary', onclick: () => addMemory(run) }, '+ Add memory')),
+    h('div', { class: 'card' }, h('div', { class: 'form' }, h('div', { class: 'row' }, modeTabs), form, browseFilters, recallFilters)),
+    h('div', { class: 'card pad0 section' }, results),
+    more);
+  setMode(st.mode);
+  run();
+}
+
+function memoryForm(init) {
+  const text = h('textarea', { rows: 4, required: true, value: init.text || '' });
+  const about = h('input', { placeholder: 'checkout-api, Alex', value: (init.about || []).join(', ') });
+  const source = h('input', { placeholder: 'ticket://INC-1234 or a URL', value: init.source || '' });
+  const vis = h('input', { value: init.visibility || 'private', list: 'vis-options' });
+  const list = h('datalist', { id: 'vis-options' }, ['private', 'company', 'team:'].map(v => h('option', { value: v })));
+  return {
+    fields: [
+      h('label', { class: 'field' }, 'Memory (one self-contained fact)', text),
+      h('label', { class: 'field' }, 'About (comma-separated)', about),
+      h('label', { class: 'field' }, 'Source', source),
+      h('label', { class: 'field' }, 'Visibility (private, team:<id> or company)', vis, list),
+    ],
+    body() {
+      const b = { text: text.value.trim() };
+      const a = about.value.split(',').map(x => x.trim()).filter(Boolean);
+      if (a.length) b.about = a;
+      if (source.value.trim()) b.source = source.value.trim();
+      if (vis.value.trim()) b.visibility = vis.value.trim();
+      return b;
+    },
+  };
+}
+
+function addMemory(after) {
+  modal((close) => {
+    const f = memoryForm({});
+    const save = h('button', { class: 'primary', type: 'submit' }, 'Save memory');
+    return h('form', {
+      class: 'form',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        const body = f.body();
+        if (!body.text) return toast('Write the memory first', true);
+        save.disabled = true;
+        try {
+          const r = await api('/v1/remember', { method: 'POST', body: Object.assign(body, S.partitions.length === 1 ? { partition: S.partitions[0] } : {}) });
+          toast(r.deduplicated ? 'Already remembered' : 'Saved');
+          close();
+          if (after) after();
+        } catch (err) { fail(err); save.disabled = false; }
+      },
+    }, h('h2', null, 'Add a memory'), f.fields, h('div', { class: 'row end' }, h('button', { type: 'button', onclick: close }, 'Cancel'), save));
+  });
+}
+
+async function openFact(id, after) {
+  const d = drawer(h('div', null, h('div', { class: 'muted small' }, 'Memory'), h('code', null, id)), loading());
+  try {
+    const [main, newer, older, conflicts, trail] = await Promise.all([
+      cypher('MATCH (f:Fact) WHERE id(f) = $id OPTIONAL MATCH (f)-[:ABOUT]->(e:Entity) OPTIONAL MATCH (f)-[:FROM]->(s:Episode) ' +
+        'RETURN f.text AS text, f.visibility AS visibility, f.owner AS owner, f.valid_from AS valid_from, f.valid_to AS valid_to, f.confidence AS confidence, ' +
+        'collect(DISTINCT e.name) AS about, collect(DISTINCT s.source_uri) AS sources', { id }, { temporal: 'all' }),
+      cypher('MATCH (n:Fact)-[:SUPERSEDES*1..3]->(f:Fact) WHERE id(f) = $id RETURN id(n) AS id, n.text AS text, n.valid_from AS valid_from', { id }, { temporal: 'all' }),
+      cypher('MATCH (f:Fact)-[:SUPERSEDES*1..3]->(o:Fact) WHERE id(f) = $id RETURN id(o) AS id, o.text AS text, o.valid_from AS valid_from', { id }, { temporal: 'all' }),
+      cypher('MATCH (f:Fact)-[r:CONFLICTS_WITH]-(o:Fact) WHERE id(f) = $id RETURN id(o) AS id, o.text AS text, r.similarity AS similarity, r.reason AS reason', { id }, { temporal: 'all' }),
+      audit({ object: id, limit: 20 }).catch(() => []),
+    ]);
+    const f = main.objs[0];
+    if (!f) { fill(d.body, h('div', { class: 'empty' }, 'This id is not a memory you can see (it may be a subject, a source or a link).')); return; }
+    const history = [
+      ...newer.objs.map(x => Object.assign(x, { rel: 'newer' })),
+      Object.assign({ id, text: f.text, valid_from: f.valid_from, rel: 'this' }),
+      ...older.objs.map(x => Object.assign(x, { rel: 'older' })),
+    ].sort((a, b) => String(b.valid_from).localeCompare(String(a.valid_from)));
+    fill(d.body,
+      h('p', { class: 'fact-text' }, f.text),
+      h('div', { class: 'row' }, statusOf(f), visBadge(f.visibility), f.confidence !== null && f.confidence < 1 ? badge(`confidence ${f.confidence}`, 'warn') : null),
+      h('h3', null, 'Details'),
+      h('dl', { class: 'kv' },
+        h('dt', null, 'Id'), h('dd', null, copyLine(id)),
+        h('dt', null, 'Owner'), h('dd', null, f.owner || '–'),
+        h('dt', null, 'Valid from'), h('dd', null, timeCell(f.valid_from)),
+        h('dt', null, 'Valid to'), h('dd', null, f.valid_to ? timeCell(f.valid_to) : 'still true'),
+        h('dt', null, 'About'), h('dd', null, f.about.length ? chips(f.about) : '–'),
+        h('dt', null, 'Sources'), h('dd', null, f.sources.length ? f.sources.map(x => h('div', null, h('code', null, x))) : '–')),
+      history.length > 1 ? [h('h3', null, 'History'), h('ul', { class: 'timeline' }, history.map(x => h('li', { class: x.rel === 'this' && !f.valid_to ? 'now' : null },
+        h('div', { class: 'small muted' }, when(x.valid_from), x.rel === 'this' ? ' · this version' : ''),
+        x.rel === 'this' ? h('div', null, x.text) : h('button', { class: 'link', onclick: () => openFact(x.id, after) }, x.text))))] : null,
+      conflicts.objs.length ? [h('h3', null, 'Conflicts'), conflicts.objs.map(c => h('div', { class: 'notice warn' },
+        h('button', { class: 'link', onclick: () => openFact(c.id, after) }, c.text),
+        h('div', { class: 'small muted' }, `${c.reason || ''}${c.similarity ? ' · similarity ' + Number(c.similarity).toFixed(2) : ''}`)))] : null,
+      h('h3', null, 'Audit trail'), trail.length ? auditTable(trail, true) : h('div', { class: 'muted small' }, 'No writes recorded for this id.'));
+    const foot = $('.drawer-foot', d.el) || h('div', { class: 'drawer-foot' });
+    fill(foot,
+      f.valid_to ? null : h('button', { class: 'primary', onclick: () => replaceFact(id, f, after) }, 'Replace with a new version'),
+      h('button', { onclick: () => { location.hash = '#/query?q=' + encodeURIComponent(`MATCH (f:Fact) WHERE id(f) = $id RETURN f, f.visibility, f.owner, f.valid_from, f.valid_to`) + '&p=' + encodeURIComponent(JSON.stringify({ id })); } }, 'Open in Query'),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'danger', onclick: () => deleteFact(id, f, d, after) }, 'Delete'));
+    if (!foot.parentNode) d.el.append(foot);
+  } catch (e) { fill(d.body, errorBox(e)); }
+}
+
+function replaceFact(id, f, after) {
+  modal((close) => {
+    const form = memoryForm({ text: f.text, about: f.about, source: f.sources[0], visibility: f.visibility });
+    const save = h('button', { class: 'primary', type: 'submit' }, 'Save new version');
+    return h('form', {
+      class: 'form',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        const body = Object.assign(form.body(), { supersedes: id });
+        if (!body.text) return toast('Write the new version first', true);
+        save.disabled = true;
+        try {
+          const r = await api('/v1/remember', { method: 'POST', body });
+          toast('New version saved; the old one stays in history');
+          close();
+          openFact(r.id, after);
+          if (after) after();
+        } catch (err) { fail(err); save.disabled = false; }
+      },
+    }, h('h2', null, 'Replace with a new version'),
+    h('p', { class: 'muted' }, 'The current version is closed and linked to the new one. It drops out of recall but stays in history for “as of” questions.'),
+    form.fields, h('div', { class: 'row end' }, h('button', { type: 'button', onclick: close }, 'Cancel'), save));
+  });
+}
+
+async function deleteFact(id, f, d, after) {
+  const ok = await confirmAction({
+    title: 'Delete this memory?',
+    body: [h('p', null, h('b', null, f.text)), h('p', { class: 'muted' }, 'It is removed for good, with its links. The audit trail keeps a record that you deleted it. To correct a fact and keep its history, replace it instead.')],
+    word: 'delete', label: 'Delete memory', danger: true,
+  });
+  if (!ok) return;
+  try {
+    await writeAll('MATCH (f:Fact) WHERE id(f) = $id DETACH DELETE f', { id });
+    toast('Deleted');
+    d.close();
+    if (after) after();
+  } catch (e) { fail(e); }
+}
+
+/* ---------- Review ---------- */
+
+async function viewReview(main) {
+  const conflicts = h('div', null, loading());
+  const consolidation = h('div');
+  const suggestions = h('div', null, loading());
+
+  async function loadConflicts() {
+    fill(conflicts, loading());
+    try {
+      const r = await cypher('MATCH (a:Fact)-[r:CONFLICTS_WITH]->(b:Fact) RETURN id(a) AS a, a.text AS a_text, a.valid_from AS a_from, id(b) AS b, b.text AS b_text, b.valid_from AS b_from, r.similarity AS similarity, r.reason AS reason LIMIT 200', {}, { temporal: 'current' });
+      if (!r.objs.length) { fill(conflicts, h('div', { class: 'empty' }, 'No open conflicts. Consolidation flags facts that contradict each other here.')); return; }
+      fill(conflicts, ...r.objs.map(c => conflictCard(c, loadConflicts)));
+    } catch (e) { fill(conflicts, errorBox(e)); }
+  }
+
+  async function consolidate(dry) {
+    if (!dry) {
+      const ok = await confirmAction({ title: 'Run consolidation?', body: h('p', { class: 'muted' }, 'Exact duplicates are superseded by the newer copy and contradictions are flagged for review. Nothing is deleted, and every change is in the audit trail.'), label: 'Run' });
+      if (!ok) return;
+    }
+    fill(consolidation, loading(dry ? 'Looking for duplicates and contradictions…' : 'Consolidating…'));
+    try {
+      const r = await writeAll(`CALL memory.consolidate({dry_run: ${dry ? 'true' : 'false'}}) YIELD action, kept, other, similarity, reason RETURN action, kept, other, similarity, reason`);
+      const rows = r.objs;
+      fill(consolidation,
+        h('p', { class: 'muted' }, dry ? `Preview: ${rows.length} change(s) would be made.` : `Done: ${rows.length} change(s) made.`),
+        table([
+          { label: 'Action', cell: x => badge(x.action, x.action === 'conflict' ? 'warn' : 'green') },
+          { label: 'Kept', cell: x => h('button', { class: 'link mono', onclick: () => openFact(x.kept) }, short(x.kept)) },
+          { label: 'Other', cell: x => h('button', { class: 'link mono', onclick: () => openFact(x.other) }, short(x.other)) },
+          { label: 'Similarity', num: true, cell: x => x.similarity === null ? '–' : Number(x.similarity).toFixed(2) },
+          { label: 'Reason', cell: x => x.reason || '' },
+        ], rows, { empty: 'No duplicates or contradictions found.' }));
+      if (!dry) { loadConflicts(); S.overview = await api('/v1/admin/overview'); refreshNav(); }
+    } catch (e) {
+      fill(consolidation, e.code === 'CONFIG'
+        ? h('div', { class: 'notice warn' }, 'Consolidation is off on this server. Previews work; to apply changes, set ', h('code', null, '[engine.consolidation] enabled = true'), ' and restart. ', e.message)
+        : errorBox(e));
+    }
+  }
+
+  async function loadSuggestions() {
+    try {
+      const r = await api('/v1/suggestions');
+      const list = r.suggestions || [];
+      fill(suggestions, table([
+        { label: 'Suggested memory', cell: x => h('div', { class: 'clip' }, x.text) },
+        { label: 'About', cell: x => chips(x.about) },
+        { label: 'For', cell: x => x.owner },
+        { label: 'Expires', cell: x => timeCell(x.expires_at) },
+        { label: '', cell: x => h('div', { class: 'row' },
+          x.owner === S.overview.caller.principal ? h('button', { class: 'sm primary', onclick: async () => { try { await api(`/v1/suggestions/${encodeURIComponent(x.id)}/approve`, { method: 'POST' }); toast('Approved and saved'); loadSuggestions(); } catch (e) { fail(e); } } }, 'Approve') : null,
+          h('button', { class: 'sm', onclick: async () => { try { await api(`/v1/suggestions/${encodeURIComponent(x.id)}`, { method: 'DELETE' }); toast('Dismissed'); loadSuggestions(); } catch (e) { fail(e); } } }, 'Dismiss')) },
+      ], list, { empty: 'No suggestions waiting for you.' }));
+    } catch (e) { fill(suggestions, errorBox(e)); }
+  }
+
+  fill(main,
+    header('Review', 'Decide what memory should keep when facts disagree.'),
+    h('div', { class: 'card pad0' }, h('div', { class: 'card-head' }, h('h2', null, 'Conflicting facts'), h('button', { class: 'sm', onclick: loadConflicts }, 'Refresh')), h('div', { class: 'drawer-body' }, conflicts)),
+    h('div', { class: 'card section' }, h('div', { class: 'row' }, h('h2', null, 'Consolidation'), h('span', { class: 'spacer' }),
+      h('button', { onclick: () => consolidate(true) }, 'Preview'), h('button', { class: 'primary', onclick: () => consolidate(false) }, 'Run')),
+    h('p', { class: 'muted' }, 'Finds the same fact saved twice (superseded by the newer copy) and facts that contradict each other (flagged above). It never deletes anything.'),
+    consolidation),
+    h('div', { class: 'card pad0 section' }, h('div', { class: 'card-head' }, h('h2', null, 'Suggested memories waiting for you')), suggestions));
+  loadConflicts();
+  loadSuggestions();
+}
+
+function conflictCard(c, after) {
+  const side = (id, text, from, other) => h('div', { class: 'card' },
+    h('div', { class: 'small muted' }, when(from)),
+    h('p', { class: 'fact-text' }, text),
+    h('div', { class: 'row' },
+      h('button', { class: 'primary sm', onclick: () => keep(id, other, text) }, 'Keep this one'),
+      h('button', { class: 'sm', onclick: () => openFact(id, after) }, 'Details')));
+  async function keep(keepId, dropId, text) {
+    const ok = await confirmAction({ title: 'Keep this fact?', body: [h('p', null, h('b', null, text)), h('p', { class: 'muted' }, 'The other fact is closed and linked to this one: it drops out of recall and stays in history.')], label: 'Keep it' });
+    if (!ok) return;
+    try {
+      await writeAll('MATCH (o:Fact), (n:Fact) WHERE id(o) = $old AND id(n) = $new CALL memory.invalidate($old, $new) YIELD edge RETURN edge', { old: dropId, new: keepId });
+      toast('Resolved');
+      after();
+    } catch (e) { fail(e); }
+  }
+  async function dismiss() {
+    try {
+      await writeAll('MATCH (a:Fact)-[r:CONFLICTS_WITH]->(b:Fact) WHERE id(a) = $a AND id(b) = $b DELETE r', { a: c.a, b: c.b });
+      toast('Flag dismissed; both facts stay');
+      after();
+    } catch (e) { fail(e); }
+  }
+  return h('div', { class: 'section' },
+    h('div', { class: 'row' }, badge('conflict', 'warn'), h('span', { class: 'muted small' }, `${c.reason || ''}${c.similarity !== null && c.similarity !== undefined ? ' · similarity ' + Number(c.similarity).toFixed(2) : ''}`),
+      h('span', { class: 'spacer' }), h('button', { class: 'sm', onclick: dismiss }, 'Both are right: dismiss')),
+    h('div', { class: 'grid g2' }, side(c.a, c.a_text, c.a_from, c.b), side(c.b, c.b_text, c.b_from, c.a)));
+}
+
+/* ---------- Access ---------- */
+
+async function viewAccess(main) {
+  const tokens = h('div', null, loading());
+  const teams = h('div', null, loading());
+  const showRevoked = h('input', { type: 'checkbox' });
+
+  async function loadTokens() {
+    try {
+      const r = await api('/v1/admin/tokens' + (showRevoked.checked ? '?all=true' : ''));
+      const list = (r.tokens || []).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+      fill(tokens, table([
+        { label: 'Name', cell: t => h('b', null, t.name) },
+        { label: 'Acts as', cell: t => t.principal },
+        { label: 'Teams', cell: t => chips(t.teams) },
+        { label: 'Rights', cell: t => h('span', { class: 'chips' }, t.admin ? badge('admin', 'bad') : null, t.company ? badge('company', 'info') : null, !t.admin && !t.company ? badge('own + teams') : null) },
+        { label: 'Partitions', cell: t => t.partitions.length ? chips(t.partitions) : h('span', { class: 'muted' }, 'all') },
+        { label: 'Created', cell: t => timeCell(t.created_at) },
+        { label: '', cell: t => t.revoked_at ? badge('revoked ' + when(t.revoked_at)) : h('button', { class: 'sm danger', onclick: () => revoke(t) }, 'Revoke') },
+      ], list, { empty: 'No tokens yet. Create one for each person or app that should use Bamboo.' }));
+    } catch (e) {
+      fill(tokens, e.status === 409 ? h('div', { class: 'drawer-body' }, h('div', { class: 'notice' }, e.message)) : errorBox(e));
+    }
+  }
+
+  async function revoke(t) {
+    const ok = await confirmAction({ title: `Revoke “${t.name}”?`, body: h('p', { class: 'muted' }, `Apps using it stop working: here at once, on other gateways within 30 seconds. Memories it saved are kept.`), word: t.name, label: 'Revoke token', danger: true });
+    if (!ok) return;
+    try { await api('/v1/admin/tokens/' + encodeURIComponent(t.id), { method: 'DELETE' }); toast('Revoked'); loadTokens(); } catch (e) { fail(e); }
+  }
+
+  function create() {
+    modal((close) => {
+      const name = h('input', { required: true, placeholder: 'alex-laptop' });
+      const principal = h('input', { placeholder: 'defaults to the name' });
+      const teamsIn = h('input', { placeholder: 'payments, sre' });
+      const parts = h('input', { placeholder: 'all' });
+      const company = h('input', { type: 'checkbox' });
+      const admin = h('input', { type: 'checkbox' });
+      const go = h('button', { class: 'primary', type: 'submit' }, 'Create token');
+      const split = (v) => v.split(',').map(x => x.trim()).filter(Boolean);
+      return h('form', {
+        class: 'form',
+        onsubmit: async (e) => {
+          e.preventDefault();
+          go.disabled = true;
+          try {
+            const r = await api('/v1/admin/tokens', { method: 'POST', body: { name: name.value.trim(), principal: principal.value.trim() || null, teams: split(teamsIn.value), partitions: split(parts.value), company: company.checked, admin: admin.checked } });
+            close();
+            showToken(r);
+            loadTokens();
+          } catch (err) { fail(err); go.disabled = false; }
+        },
+      }, h('h2', null, 'New token'),
+      h('label', { class: 'field' }, 'Name (unique, e.g. the person or app)', name),
+      h('label', { class: 'field' }, 'Acts as principal (whose private memory it reads and writes)', principal),
+      h('label', { class: 'field' }, 'Teams (comma-separated)', teamsIn),
+      h('label', { class: 'field' }, 'Partitions (comma-separated; empty for all)', parts),
+      h('label', { class: 'check' }, company, 'Can read and publish company memory'),
+      h('label', { class: 'check' }, admin, 'Administrator (sees everything, manages tokens and teams)'),
+      h('div', { class: 'row end' }, h('button', { type: 'button', onclick: close }, 'Cancel'), go));
+    });
+  }
+
+  function showToken(r) {
+    modal((close) => h('div', { class: 'form' },
+      h('h2', null, `Token for ${r.record.name}`),
+      h('div', { class: 'notice warn' }, 'Copy it now: it is shown only once and stored only as a hash.'),
+      copyLine(r.token),
+      h('p', { class: 'muted small' }, 'Use it as ', h('code', null, 'Authorization: Bearer <token>'), ', as BAMBOO_TOKEN for bamboo mcp, recall and remember, or paste it into an app that asks for one.'),
+      h('div', { class: 'row end' }, h('button', { class: 'primary', onclick: close }, 'Done'))));
+  }
+
+  async function loadTeams() {
+    try {
+      const [t, m] = await Promise.all([
+        cypher('CALL org.teams() YIELD team, parent RETURN team, parent ORDER BY team'),
+        cypher('CALL org.members() YIELD principal, team RETURN principal, team ORDER BY team, principal'),
+      ]);
+      const teamList = uniq(t.objs, x => x.team);
+      const members = uniq(m.objs, x => x.team + '\u0000' + x.principal);
+      const teamName = h('input', { placeholder: 'eng-db', required: true });
+      const parent = h('select', null, h('option', { value: '' }, '(top level)'), teamList.map(x => h('option', { value: x.team }, x.team)));
+      const who = h('input', { placeholder: 'principal, e.g. alex', required: true });
+      const into = h('select', null, teamList.map(x => h('option', { value: x.team }, x.team)));
+      fill(teams,
+        h('div', { class: 'grid g2' },
+          h('div', null, h('h3', null, 'Teams'), table([
+            { label: 'Team', cell: x => h('b', null, x.team) },
+            { label: 'Inside', cell: x => x.parent || h('span', { class: 'muted' }, 'top level') },
+            { label: 'Members', num: true, cell: x => num(members.filter(y => y.team === x.team).length) },
+          ], teamList, { empty: 'No teams yet.' }),
+          h('form', { class: 'form cols section', onsubmit: async (e) => { e.preventDefault(); try { await writeAll('CALL org.setTeam($team, $parent) YIELD team, parent RETURN team', { team: teamName.value.trim(), parent: parent.value || null }); toast('Team saved'); loadTeams(); } catch (err) { fail(err); } } },
+            h('label', { class: 'field' }, 'Team', teamName), h('label', { class: 'field' }, 'Inside', parent), h('button', { class: 'primary', type: 'submit' }, 'Create or move'))),
+          h('div', null, h('h3', null, 'Members'), table([
+            { label: 'Principal', cell: x => x.principal },
+            { label: 'Team', cell: x => badge(x.team, 'green') },
+            { label: '', cell: x => h('button', { class: 'sm danger', onclick: async () => { try { await writeAll('CALL org.removeMember($p, $t) YIELD changed RETURN changed', { p: x.principal, t: x.team }); toast('Removed'); loadTeams(); } catch (err) { fail(err); } } }, 'Remove') },
+          ], members, { empty: 'No members yet. Members can read their teams’ memory.' }),
+          teamList.length ? h('form', { class: 'form cols section', onsubmit: async (e) => { e.preventDefault(); try { await writeAll('CALL org.addMember($p, $t) YIELD changed RETURN changed', { p: who.value.trim(), t: into.value }); toast('Added'); loadTeams(); } catch (err) { fail(err); } } },
+            h('label', { class: 'field' }, 'Principal', who), h('label', { class: 'field' }, 'Team', into), h('button', { class: 'primary', type: 'submit' }, 'Add member')) : null)),
+        S.partitions.length > 1 ? h('p', { class: 'muted small' }, `Changes are applied in each of the ${S.partitions.length} partitions.`) : null);
+    } catch (e) { fill(teams, errorBox(e)); }
+  }
+
+  showRevoked.addEventListener('change', loadTokens);
+  fill(main,
+    header('Access', 'Who and what can use this memory.', h('button', { class: 'primary', onclick: create }, '+ New token')),
+    h('div', { class: 'card pad0' }, h('div', { class: 'card-head' }, h('h2', null, 'Tokens'), h('label', { class: 'check' }, showRevoked, 'Show revoked')), tokens),
+    h('div', { class: 'card section' }, h('h2', null, 'Teams and members'),
+      h('p', { class: 'muted' }, 'Memory saved as team:<id> is visible to the team’s members and to members of the teams inside it. Tokens can also name teams directly.'),
+      teams));
+  loadTokens();
+  loadTeams();
+}
+
+function uniq(list, key) {
+  const seen = new Set();
+  return list.filter(x => { const k = key(x); if (seen.has(k)) return false; seen.add(k); return true; });
+}
+
+/* ---------- Audit ---------- */
+
+async function audit(opts) {
+  const o = {};
+  for (const [k, v] of Object.entries(opts)) if (v !== undefined && v !== '' && v !== null) o[k] = v;
+  const r = await cypher('CALL memory.audit($opts) YIELD id, at, seq, actor, action, maintenance, idempotency_key, created, updated, deleted, ids_omitted ' +
+    'RETURN id, at, seq, actor, action, maintenance, idempotency_key, created, updated, deleted, ids_omitted', { opts: o });
+  return r.objs.sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, opts.limit || 100);
+}
+
+function changes(x) {
+  const c = (x.created || []).length, u = (x.updated || []).length, d = (x.deleted || []).length;
+  return h('span', { class: 'chips' }, c ? badge(`+${c} created`, 'green') : null, u ? badge(`~${u} updated`, 'info') : null, d ? badge(`−${d} deleted`, 'bad') : null, x.ids_omitted ? badge('ids hidden') : null, !c && !u && !d && !x.ids_omitted ? h('span', { class: 'muted' }, 'settings only') : null);
+}
+
+function auditTable(rows, compact) {
+  const cols = [
+    { label: 'When', cell: x => h('span', { title: x.at }, compact ? ago(x.at) : when(x.at)) },
+    { label: 'Who', cell: x => h('span', null, x.actor, x.maintenance ? badge('server', 'info') : null) },
+    { label: 'Action', cell: x => badge(x.action) },
+    { label: 'Changes', cell: changes },
+  ];
+  return table(cols, rows, { onRow: openAudit, empty: 'No writes recorded yet.' });
+}
+
+function openAudit(x) {
+  const ids = (label, list, kind) => list && list.length ? [h('h3', null, label), h('div', { class: 'chips' }, list.map(id => h('button', { class: 'sm mono', onclick: () => openFact(id) }, short(id))))] : null;
+  drawer(h('div', null, h('div', { class: 'muted small' }, 'Audit entry'), h('code', null, x.id)), [
+    h('dl', { class: 'kv' },
+      h('dt', null, 'When'), h('dd', null, `${when(x.at)} (${x.at})`),
+      h('dt', null, 'Who'), h('dd', null, x.actor),
+      h('dt', null, 'Action'), h('dd', null, badge(x.action), x.maintenance ? ' server maintenance' : ''),
+      h('dt', null, 'Commit'), h('dd', null, `#${x.seq}`),
+      x.idempotency_key ? [h('dt', null, 'Idempotency key'), h('dd', null, h('code', null, x.idempotency_key))] : null),
+    ids('Created', x.created), ids('Updated', x.updated), ids('Deleted', x.deleted),
+    h('p', { class: 'muted small section' }, 'Ids are memories, subjects, sources or links. Opening one shows it if it is a memory that still exists.'),
+  ]);
+}
+
+async function viewAudit(main, params) {
+  const actor = h('input', { placeholder: 'principal', value: params.get('actor') || '' });
+  const object = h('input', { placeholder: 'an id', value: params.get('object') || '' });
+  const since = h('input', { type: 'datetime-local' });
+  const until = h('input', { type: 'datetime-local' });
+  const limit = h('select', null, [10, 50, 100, 500, 1000].map(n => h('option', { value: n, selected: n === 50 }, n)));
+  const serverToo = h('input', { type: 'checkbox', checked: true });
+  const out = h('div', null, loading());
+  let rows = [];
+  async function run() {
+    fill(out, loading());
+    try {
+      rows = await audit({ actor: actor.value.trim(), object: object.value.trim(), since: toIso(since.value), until: toIso(until.value), limit: Number(limit.value) });
+      if (!serverToo.checked) rows = rows.filter(x => !x.maintenance);
+      fill(out, h('div', { class: 'card-head' }, h('span', { class: 'muted' }, `${rows.length} entries, newest first`),
+        h('div', { class: 'row' }, h('button', { class: 'sm', onclick: () => download('bamboo-audit.json', 'application/json', JSON.stringify(rows, null, 2)) }, 'Export JSON'),
+          h('button', { class: 'sm', onclick: () => download('bamboo-audit.csv', 'text/csv', toCsv(rows)) }, 'Export CSV'))),
+      auditTable(rows, false));
+    } catch (e) { fill(out, h('div', { class: 'drawer-body' }, errorBox(e))); }
+  }
+  fill(main,
+    header('Audit', 'Every write: who, when and what changed. Entries cannot be edited or deleted.'),
+    h('div', { class: 'card' }, h('form', { class: 'form cols', onsubmit: (e) => { e.preventDefault(); run(); } },
+      h('label', { class: 'field' }, 'Who', actor), h('label', { class: 'field' }, 'Object id', object),
+      h('label', { class: 'field' }, 'Since', since), h('label', { class: 'field' }, 'Until', until),
+      h('label', { class: 'field' }, 'Limit', limit), h('label', { class: 'check' }, serverToo, 'Include server maintenance'),
+      h('button', { class: 'primary', type: 'submit' }, 'Filter'))),
+    h('div', { class: 'card pad0 section' }, out));
+  run();
+}
+
+function toCsv(rows) {
+  const cols = ['at', 'seq', 'actor', 'action', 'maintenance', 'id', 'created', 'updated', 'deleted'];
+  const cell = (v) => { const t = Array.isArray(v) ? v.join(' ') : v === null || v === undefined ? '' : String(v); return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+  return [cols.join(','), ...rows.map(r => cols.map(c => cell(r[c])).join(','))].join('\n') + '\n';
+}
+
+/* ---------- Maintenance ---------- */
+
+const BUILT_IN_INDEXES = new Set(['entity_name', 'episode_source_uri', 'memory_text', 'memory_embedding']);
+const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+async function viewMaintenance(main) {
+  const indexes = h('div', null, loading());
+  const settings = h('div', null, loading());
+  const health = h('div', null, loading());
+
+  async function loadIndexes() {
+    try {
+      const r = await cypher('SHOW INDEXES', {}, { partitions: [S.partitions[0]] });
+      fill(indexes, table([
+        { label: 'Name', cell: x => h('code', null, x.name) },
+        { label: 'Type', cell: x => badge(x.type) },
+        { label: 'Label', cell: x => x.label },
+        { label: 'Properties', cell: x => (x.properties || []).join(', ') },
+        { label: 'Dims', num: true, cell: x => x.dims || '' },
+        { label: '', cell: x => BUILT_IN_INDEXES.has(x.name) ? badge('built in') : h('button', { class: 'sm danger', onclick: () => drop(x.name) }, 'Drop') },
+      ], r.objs));
+    } catch (e) { fill(indexes, errorBox(e)); }
+  }
+  async function drop(name) {
+    if (!IDENT.test(name)) return toast('Unexpected index name', true);
+    const ok = await confirmAction({ title: `Drop index ${name}?`, body: h('p', { class: 'muted' }, 'Queries that filter on it get slower; no data is lost.'), word: name, label: 'Drop index', danger: true });
+    if (!ok) return;
+    try { await writeAll(`DROP INDEX ${name}`); toast('Index dropped'); loadIndexes(); } catch (e) { fail(e); }
+  }
+  const iName = h('input', { placeholder: 'fact_topic' });
+  const iLabel = h('input', { placeholder: 'Fact', value: 'Fact' });
+  const iProp = h('input', { placeholder: 'topic' });
+  const createForm = h('form', {
+    class: 'form cols section',
+    onsubmit: async (e) => {
+      e.preventDefault();
+      const [n, l, p] = [iName.value.trim(), iLabel.value.trim(), iProp.value.trim()];
+      if (![n, l, p].every(x => IDENT.test(x))) return toast('Use letters, digits and _ only', true);
+      try { await writeAll(`CREATE INDEX ${n} IF NOT EXISTS FOR (x:${l}) ON (x.${p})`); toast('Index created'); loadIndexes(); } catch (err) { fail(err); }
+    },
+  }, h('label', { class: 'field' }, 'Name', iName), h('label', { class: 'field' }, 'Label', iLabel), h('label', { class: 'field' }, 'Property', iProp), h('button', { class: 'primary', type: 'submit' }, 'Create index'));
+
+  const cmd = (title, text, note) => h('div', null, h('div', { class: 'small' }, h('b', null, title), note ? h('span', { class: 'muted' }, ' — ' + note) : null), copyLine(text));
+  fill(main,
+    header('Maintenance', 'Indexes, settings and the commands that keep Bamboo healthy.'),
+    h('div', { class: 'grid g2' },
+      h('div', { class: 'card' }, h('h2', null, 'Command line'), h('div', { class: 'form' },
+        cmd('Check the setup', 'bamboo doctor', 'config, storage, ports, exposure'),
+        cmd('Re-embed after changing models', 'bamboo reembed', 'stop the server first'),
+        cmd('Connect the AI apps on a computer', 'bamboo connect'),
+        cmd('Issue an admin token', 'bamboo token create ops --admin'),
+        cmd('Run in the background at login', 'bamboo service install'),
+        cmd('Look inside a partition (read-only)', 'bamboo inspect --prefix AU/'))),
+      h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', null, 'Health'), h('span', { class: 'spacer' }), h('a', { href: '/v1/metrics', target: '_blank', rel: 'noopener' }, 'Prometheus metrics →')), health)),
+    h('div', { class: 'card pad0 section' }, h('div', { class: 'card-head' }, h('h2', null, 'Indexes'), h('button', { class: 'sm', onclick: loadIndexes }, 'Refresh')), indexes,
+      h('div', { class: 'drawer-body' }, h('p', { class: 'muted small' }, 'Property indexes speed up queries that filter on a property. Memory text, embeddings, subjects and sources are indexed already.'), createForm)),
+    h('div', { class: 'card section' }, h('div', { class: 'row' }, h('h2', null, 'Effective settings'), h('span', { class: 'spacer' }), h('span', { class: 'muted small' }, 'secrets hidden · change them in the config file, BAMBOO_* variables or flags, then restart')), settings));
+  loadIndexes();
+  api('/v1/admin/config').then((r) => fill(settings, h('pre', null, JSON.stringify(r.settings, null, 2)))).catch(e => fill(settings, errorBox(e)));
+  api('/v1/health').then((r) => fill(health, h('dl', { class: 'kv' },
+    h('dt', null, 'Status'), h('dd', null, h('span', { class: 'dot ' + (r.status === 'ok' ? 'ok' : 'bad') }), ' ', r.status),
+    h('dt', null, 'Role'), h('dd', null, r.role),
+    h('dt', null, 'Partitions'), h('dd', null, chips(r.partitions)),
+    h('dt', null, 'Storage'), h('dd', null, h('code', null, S.overview.server.storage)),
+    h('dt', null, 'Embeddings'), h('dd', null, S.overview.server.embedding || 'off')))).catch(e => fill(health, errorBox(e)));
+}
+
+/* ---------- Query ---------- */
+
+const EXAMPLES = [
+  ['Newest memories', 'MATCH (f:Fact) RETURN f.text, f.owner, f.visibility, f.valid_from ORDER BY f.valid_from DESC LIMIT 25', '{}'],
+  ['Memories about a subject', 'MATCH (f:Fact)-[:ABOUT]->(e:Entity {name: $name}) RETURN f.text, f.valid_from ORDER BY f.valid_from DESC', '{"name": "checkout-api"}'],
+  ['Recall like an agent', 'CALL memory.recall($q) YIELD text, score, via RETURN text, score, via', '{"q": "why did checkout fail?"}'],
+  ['Superseded facts and their replacements', 'MATCH (n:Fact)-[:SUPERSEDES]->(o:Fact) RETURN o.text AS old, n.text AS new, o.valid_to AS replaced', '{}'],
+  ['Memory per owner', 'MATCH (f:Fact) RETURN f.owner AS owner, count(f) AS memories ORDER BY memories DESC', '{}'],
+  ['Company memory', 'MATCH (f:Fact) WHERE f.visibility = $v RETURN f.text, f.owner, f.valid_from', '{"v": "company"}'],
+  ['Audit: last writes', 'CALL memory.audit({limit: 20}) YIELD at, actor, action, created RETURN at, actor, action, created', '{}'],
+  ['Teams and members', 'CALL org.members() YIELD principal, team RETURN principal, team', '{}'],
+  ['Indexes', 'SHOW INDEXES', '{}'],
+];
+
+function historyLoad() { try { return JSON.parse(localStorage.getItem('bamboo_admin_queries') || '[]'); } catch (_) { return []; } }
+function historySave(q, p) {
+  try {
+    const list = historyLoad().filter(x => x.q !== q);
+    list.unshift({ q, p });
+    localStorage.setItem('bamboo_admin_queries', JSON.stringify(list.slice(0, 20)));
+  } catch (_) { /* storage off */ }
+}
+
+function cellValue(v) {
+  if (v === null || v === undefined) return h('span', { class: 'muted' }, 'null');
+  if (typeof v === 'object') return h('code', null, JSON.stringify(v));
+  return String(v);
+}
+
+async function viewQuery(main, params) {
+  const q = h('textarea', { class: 'code', rows: 7, spellcheck: 'false', 'aria-label': 'Cypher query', value: params.get('q') || EXAMPLES[0][1] });
+  const p = h('textarea', { class: 'code', rows: 3, spellcheck: 'false', 'aria-label': 'Parameters (JSON)', value: params.get('p') || '{}' });
+  const temporal = h('select', null, h('option', { value: 'all' }, 'all versions'), h('option', { value: 'current' }, 'current only'));
+  const asOf = h('input', { type: 'datetime-local' });
+  const part = h('select', null, S.partitions.length > 1 ? h('option', { value: '*' }, 'all partitions (reads)') : null, S.partitions.map(x => h('option', { value: x }, x)));
+  const examples = h('select', { 'aria-label': 'Examples' }, h('option', { value: '' }, 'Examples…'), EXAMPLES.map(([t], i) => h('option', { value: i }, t)));
+  const recent = h('select', { 'aria-label': 'Recent queries' });
+  const out = h('div');
+  const view = { json: false, last: null };
+  const fillRecent = () => fill(recent, h('option', { value: '' }, 'Recent…'), historyLoad().map((x, i) => h('option', { value: i }, x.q.slice(0, 70))));
+  fillRecent();
+  examples.addEventListener('change', () => { const e = EXAMPLES[Number(examples.value)]; if (e) { q.value = e[1]; p.value = e[2]; } examples.value = ''; });
+  recent.addEventListener('change', () => { const e = historyLoad()[Number(recent.value)]; if (e) { q.value = e.q; p.value = e.p; } recent.value = ''; });
+
+  function render() {
+    const r = view.last;
+    if (!r) return;
+    const st = r.stats || {};
+    const changed = Object.entries(st).filter(([, n]) => n).map(([k, n]) => `${k.replace(/_/g, ' ')}: ${n}`);
+    fill(out,
+      h('div', { class: 'card-head' },
+        h('span', { class: 'muted' }, `${(r.rows || []).length} rows · ${r.ms} ms`, changed.length ? ' · ' + changed.join(', ') : '', r.deduplicated ? ' · deduplicated' : ''),
+        h('div', { class: 'tabs' }, h('button', { class: view.json ? '' : 'on', onclick: () => { view.json = false; render(); } }, 'Table'), h('button', { class: view.json ? 'on' : '', onclick: () => { view.json = true; render(); } }, 'JSON'))),
+      view.json ? h('div', { class: 'drawer-body' }, h('pre', null, JSON.stringify({ columns: r.columns, rows: r.rows, stats: r.stats, partitions: r.partitions }, null, 2)))
+        : table((r.columns || []).map((c, i) => ({ label: c, cell: row => cellValue(row[i]) })), r.rows || [], { empty: 'No rows.' }));
+  }
+
+  async function run() {
+    let params;
+    try { params = JSON.parse(p.value || '{}'); } catch (e) { return toast('Parameters must be JSON: ' + e.message, true); }
+    fill(out, h('div', { class: 'drawer-body' }, loading('Running…')));
+    const t0 = performance.now();
+    try {
+      const opts = { temporal: temporal.value, partitions: part.value === '*' ? S.partitions : [part.value] };
+      if (asOf.value) opts.as_of = toIso(asOf.value);
+      const r = await cypher(q.value, params, opts);
+      r.ms = Math.round(performance.now() - t0);
+      view.last = r;
+      historySave(q.value, p.value);
+      fillRecent();
+      render();
+    } catch (e) { fill(out, h('div', { class: 'drawer-body' }, errorBox(e))); }
+  }
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); run(); } });
+
+  fill(main,
+    header('Query', 'openCypher with parameters. Runs as you, so visibility and the audit trail apply.'),
+    h('div', { class: 'card' }, h('div', { class: 'form' },
+      h('div', { class: 'row' }, examples, recent),
+      h('label', { class: 'field' }, 'Query (Ctrl or ⌘ + Enter to run)', q),
+      h('label', { class: 'field' }, 'Parameters (JSON)', p),
+      h('div', { class: 'row' },
+        h('label', { class: 'field' }, 'Versions', temporal),
+        h('label', { class: 'field' }, 'As of', asOf),
+        h('label', { class: 'field' }, 'Partition', part),
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'primary', onclick: run }, 'Run')))),
+    h('div', { class: 'card pad0 section' }, out));
+  if (params.get('q')) run();
+}
+
+/* ---------- Graph ---------- */
+
+const KINDS = ['Fact', 'Entity', 'Episode', 'Other'];
+const KIND_NAMES = { Fact: 'Memories', Entity: 'Subjects', Episode: 'Sources', Other: 'Other' };
+const KIND_ONE = { Fact: 'Memory', Entity: 'Subject', Episode: 'Source', Other: 'Node' };
+const GRAPH_LIMITS = [10, 25, 50, 100, 200];
+const GRAPH_DEFAULT = 50;
+const FACT_FIELDS = 'id(f) AS id, f.text AS text, f.valid_from AS valid_from, f.valid_to AS valid_to, f.visibility AS visibility, f.owner AS owner';
+const LINK_FIELDS = 'type(r) AS t, labels(o) AS labels, o.name AS name, o.source_uri AS uri, o.text AS text, o.valid_from AS valid_from, o.valid_to AS valid_to, r.similarity AS similarity, r.reason AS reason';
+
+function kindOf(labels) {
+  const l = labels || [];
+  for (const k of ['Fact', 'Entity', 'Episode']) if (l.includes(k)) return k;
+  return 'Other';
+}
+function clip(t, n) { const x = String(t === null || t === undefined ? '' : t); return x.length > n ? x.slice(0, n - 1) + '…' : x; }
+function relName(t) { return String(t || '').toLowerCase().replace(/_/g, ' '); }
+
+async function viewGraph(main, params) {
+  const startLimit = GRAPH_LIMITS.includes(Number(params.get('limit'))) ? Number(params.get('limit')) : GRAPH_DEFAULT;
+  const g = { nodes: new Map(), edges: new Map(), sel: null, k: 1, tx: 0, ty: 0, alpha: 0, raf: 0, fitted: false, hidden: new Set(), token: 0 };
+
+  /* controls */
+  const limit = h('select', { 'aria-label': 'How many memories to load' }, GRAPH_LIMITS.map(n => h('option', { value: n, selected: n === startLimit }, `${n} memories`)));
+  const subject = h('input', { type: 'search', placeholder: 'Focus on a subject…', value: params.get('subject') || '', list: 'graph-subjects', 'aria-label': 'Focus on a subject' });
+  const subjectList = h('datalist', { id: 'graph-subjects' });
+  const history = h('input', { type: 'checkbox', checked: params.get('history') === '1' });
+  const showLabels = h('input', { type: 'checkbox', checked: true });
+
+  /* canvas */
+  const svg = s('svg', { class: 'graph', role: 'img', 'aria-label': 'Knowledge graph of memories, subjects and sources' });
+  const view = s('g', {});
+  const edgeLayer = s('g', {});
+  const labelLayer = s('g', {});
+  const nodeLayer = s('g', {});
+  view.append(edgeLayer, labelLayer, nodeLayer);
+  svg.append(view);
+  const status = h('div', { class: 'graph-status' });
+  const legend = h('div', { class: 'legend' });
+  const stats = h('div', { class: 'mini-stats' });
+  const detail = h('div');
+
+  const temporal = () => (history.checked ? 'all' : 'current');
+
+  /* ----- data ----- */
+
+  function addNode(id, kind, data) {
+    let n = g.nodes.get(id);
+    if (!n) {
+      n = { id, kind, x: NaN, y: NaN, vx: 0, vy: 0, deg: 0 };
+      g.nodes.set(id, n);
+    }
+    Object.assign(n, Object.fromEntries(Object.entries(data).filter(([, v]) => v !== null && v !== undefined)));
+    if (kind === 'Fact' && data.valid_to !== undefined) n.valid_to = data.valid_to;
+    n.label = n.kind === 'Fact' ? clip(n.text, 34) : n.kind === 'Entity' ? clip(n.name, 26) : n.kind === 'Episode' ? clip(n.uri, 30) : clip(n.name || n.text || n.labels && n.labels[0] || 'node', 26);
+    return n;
+  }
+  function addEdge(a, t, b, extra) {
+    const key = `${a}|${t}|${b}`;
+    if (g.edges.has(key) || !g.nodes.has(a) || !g.nodes.has(b)) return;
+    g.edges.set(key, Object.assign({ key, a, t, b }, extra));
+  }
+  function addFacts(rows) {
+    for (const f of rows) addNode(f.id, 'Fact', { text: f.text, valid_from: f.valid_from, valid_to: f.valid_to, visibility: f.visibility, owner: f.owner });
+  }
+  /** Links of the given memories, both directions. Another memory joins only when it is linked to one already shown. */
+  async function addLinks(ids) {
+    if (!ids.length) return;
+    const t = temporal();
+    const [out, inc] = await Promise.all([
+      cypher(`MATCH (f:Fact)-[r]->(o) WHERE id(f) IN $ids RETURN id(f) AS a, id(o) AS b, id(o) AS other, ${LINK_FIELDS}`, { ids }, { temporal: t }),
+      cypher(`MATCH (o)-[r]->(f:Fact) WHERE id(f) IN $ids RETURN id(o) AS a, id(f) AS b, id(o) AS other, ${LINK_FIELDS}`, { ids }, { temporal: t }),
+    ]);
+    for (const x of [...out.objs, ...inc.objs]) {
+      addNode(x.other, kindOf(x.labels), { name: x.name, uri: x.uri, text: x.text, valid_from: x.valid_from, valid_to: x.valid_to, labels: x.labels });
+      addEdge(x.a, x.t, x.b, { similarity: x.similarity, reason: x.reason });
+    }
+  }
+  function newestFirst(rows, n) {
+    const seen = new Set();
+    return rows.filter(r => !seen.has(r.id) && seen.add(r.id))
+      .sort((a, b) => String(b.valid_from).localeCompare(String(a.valid_from))).slice(0, n);
+  }
+
+  async function load() {
+    const token = ++g.token;
+    const n = Number(limit.value), subj = subject.value.trim();
+    const q = new URLSearchParams();
+    if (subj) q.set('subject', subj);
+    if (n !== GRAPH_DEFAULT) q.set('limit', n);
+    if (history.checked) q.set('history', '1');
+    window.history.replaceState(null, '', '#/graph' + (q.toString() ? '?' + q : ''));
+    clear();
+    fill(status, loading(subj ? `Loading memories about “${subj}”…` : `Loading the ${n} newest memories…`));
+    try {
+      const r = subj
+        ? await cypher(`MATCH (e:Entity) WHERE toLower(e.name) CONTAINS toLower($subject) MATCH (f:Fact)-[:ABOUT]->(e) WITH DISTINCT f RETURN ${FACT_FIELDS} ORDER BY valid_from DESC LIMIT $limit`, { subject: subj, limit: n }, { temporal: temporal() })
+        : await cypher(`MATCH (f:Fact) RETURN ${FACT_FIELDS} ORDER BY valid_from DESC LIMIT $limit`, { limit: n }, { temporal: temporal() });
+      if (token !== g.token) return;
+      const facts = newestFirst(r.objs, n);
+      if (!facts.length) {
+        fill(status, h('div', { class: 'empty' }, subj ? `No memories about a subject matching “${subj}”.` : 'No memories yet. Saved memories, their subjects and sources show up here as a graph.'));
+        drawStats();
+        return;
+      }
+      addFacts(facts);
+      await addLinks(facts.map(f => f.id));
+      if (token !== g.token) return;
+      fill(status);
+      build();
+      heat(1);
+    } catch (e) { if (token === g.token) fill(status, errorBox(e)); }
+  }
+
+  async function expand(n) {
+    const lim = Number(limit.value);
+    const before = g.nodes.size;
+    try {
+      if (n.kind === 'Fact') {
+        await addLinks([n.id]);
+      } else {
+        const r = await cypher(`MATCH (f:Fact)-[r]->(o) WHERE id(o) = $id RETURN ${FACT_FIELDS} ORDER BY valid_from DESC LIMIT $limit`, { id: n.id, limit: lim }, { temporal: temporal() });
+        const facts = newestFirst(r.objs, lim);
+        addFacts(facts);
+        await addLinks(facts.map(f => f.id));
+      }
+      const added = g.nodes.size - before;
+      toast(added ? `Added ${added} node${added === 1 ? '' : 's'}` : 'Everything linked to it is already shown');
+      build();
+      heat(0.6);
+      select(n);
+    } catch (e) { fail(e); }
+  }
+
+  /* ----- drawing ----- */
+
+  function clear() {
+    g.nodes.clear(); g.edges.clear(); g.sel = null; g.fitted = false;
+    edgeLayer.replaceChildren(); labelLayer.replaceChildren(); nodeLayer.replaceChildren();
+    cancelAnimationFrame(g.raf); g.raf = 0;
+    g.k = 1; g.tx = 0; g.ty = 0; applyView();
+    drawDetail();
+  }
+
+  function radius(n) {
+    if (n.kind === 'Fact') return 6;
+    return Math.min(18, 7 + Math.sqrt(n.deg) * 2);
+  }
+
+  function build() {
+    for (const n of g.nodes.values()) n.deg = 0;
+    for (const e of g.edges.values()) { g.nodes.get(e.a).deg++; g.nodes.get(e.b).deg++; }
+    const w = svg.clientWidth || 800, ht = svg.clientHeight || 600;
+    let i = 0;
+    for (const n of g.nodes.values()) {
+      if (Number.isNaN(n.x)) {
+        // start next to something it links to, else on a spiral around the centre
+        const e = [...g.edges.values()].find(x => (x.a === n.id || x.b === n.id));
+        const o = e && g.nodes.get(e.a === n.id ? e.b : e.a);
+        if (o && !Number.isNaN(o.x)) { n.x = o.x + (Math.random() - 0.5) * 40; n.y = o.y + (Math.random() - 0.5) * 40; }
+        else { const a = i * 2.4, rr = 12 * Math.sqrt(i + 1); n.x = (w / 2 - g.tx) / g.k + rr * Math.cos(a); n.y = (ht / 2 - g.ty) / g.k + rr * Math.sin(a); }
+        i++;
+      }
+      if (!n.el) {
+        n.circleEl = s('circle', { r: radius(n) });
+        n.textEl = s('text', { x: radius(n) + 4, y: 4 }, n.label);
+        n.el = s('g', { class: `node ${n.kind}`, 'data-id': n.id, tabindex: '0', role: 'button', 'aria-label': `${KIND_ONE[n.kind]}: ${n.label}` }, s('title', {}, n.kind === 'Fact' ? n.text : n.label), n.circleEl, n.textEl);
+        nodeLayer.append(n.el);
+      }
+      n.circleEl.setAttribute('r', radius(n));
+      n.textEl.setAttribute('x', radius(n) + 4);
+      n.el.classList.toggle('old', n.kind === 'Fact' && !!n.valid_to);
+    }
+    for (const e of g.edges.values()) {
+      if (e.el) continue;
+      const ka = g.nodes.get(e.a).kind, kb = g.nodes.get(e.b).kind;
+      e.el = s('line', { class: `edge ${e.t} from-${ka} to-${kb}` });
+      e.label = s('text', { class: `edge-label from-${ka} to-${kb}`, 'text-anchor': 'middle' }, relName(e.t));
+      edgeLayer.append(e.el);
+      labelLayer.append(e.label);
+    }
+    drawStats();
+    draw();
+  }
+
+  function draw() {
+    const kf = (1 / Math.sqrt(g.k)).toFixed(3); // nodes and labels shrink slower than the zoom, so they stay readable
+    const fs = (10 * kf).toFixed(2);
+    for (const e of g.edges.values()) {
+      e.label.setAttribute('font-size', fs);
+      const a = g.nodes.get(e.a), b = g.nodes.get(e.b);
+      e.el.setAttribute('x1', a.x.toFixed(1)); e.el.setAttribute('y1', a.y.toFixed(1));
+      e.el.setAttribute('x2', b.x.toFixed(1)); e.el.setAttribute('y2', b.y.toFixed(1));
+      e.label.setAttribute('x', ((a.x + b.x) / 2).toFixed(1)); e.label.setAttribute('y', ((a.y + b.y) / 2 - 3).toFixed(1));
+    }
+    for (const n of g.nodes.values()) n.el.setAttribute('transform', `translate(${n.x.toFixed(1)},${n.y.toFixed(1)}) scale(${kf})`);
+  }
+
+  function applyView() {
+    view.setAttribute('transform', `translate(${g.tx.toFixed(1)},${g.ty.toFixed(1)}) scale(${g.k.toFixed(3)})`);
+    if (g.nodes.size && !g.raf) draw();
+  }
+
+  /* ----- force layout (repulsion, springs, gentle pull to the centre) ----- */
+
+  function tick() {
+    const ns = [...g.nodes.values()], a = g.alpha;
+    for (let i = 0; i < ns.length; i++) {
+      const p = ns[i];
+      for (let j = i + 1; j < ns.length; j++) {
+        const q = ns[j];
+        let dx = q.x - p.x, dy = q.y - p.y, d2 = dx * dx + dy * dy;
+        if (d2 > 160000) continue;
+        if (d2 < 1) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; d2 = 1; }
+        const f = 420 * a / d2;
+        p.vx -= dx * f; p.vy -= dy * f; q.vx += dx * f; q.vy += dy * f;
+      }
+    }
+    for (const e of g.edges.values()) {
+      const p = g.nodes.get(e.a), q = g.nodes.get(e.b);
+      const dx = q.x - p.x, dy = q.y - p.y, d = Math.sqrt(dx * dx + dy * dy) || 1;
+      const len = e.t === 'ABOUT' ? 55 : e.t === 'FROM' ? 45 : 75;
+      const k = (d - len) / d * a * 0.3 / Math.max(1, Math.min(p.deg, q.deg) / 2);
+      p.vx += dx * k; p.vy += dy * k; q.vx -= dx * k; q.vy -= dy * k;
+    }
+    for (const n of ns) {
+      if (n.fx !== undefined) { n.x = n.fx; n.y = n.fy; n.vx = n.vy = 0; continue; }
+      n.vx -= n.x * 0.02 * a; n.vy -= n.y * 0.02 * a;
+      n.vx *= 0.6; n.vy *= 0.6;
+      n.x += Math.max(-40, Math.min(40, n.vx)); n.y += Math.max(-40, Math.min(40, n.vy));
+    }
+    g.alpha += (0 - g.alpha) * 0.03;
+  }
+
+  function heat(a) {
+    g.alpha = Math.max(g.alpha, a);
+    if (!g.raf) g.raf = requestAnimationFrame(frame);
+  }
+  function frame() {
+    g.raf = 0;
+    const steps = g.nodes.size > 250 ? 1 : 3;
+    for (let i = 0; i < steps; i++) tick();
+    draw();
+    if (!g.fitted && g.alpha < 0.12) { g.fitted = true; fit(); }
+    if (g.alpha > 0.004) g.raf = requestAnimationFrame(frame);
+  }
+
+  function fit() {
+    const ns = [...g.nodes.values()].filter(n => !g.hidden.has(n.kind));
+    if (!ns.length) return;
+    const w = svg.clientWidth || 800, ht = svg.clientHeight || 600;
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const n of ns) { x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y); x1 = Math.max(x1, n.x + 60); y1 = Math.max(y1, n.y); }
+    const k = Math.max(0.15, Math.min(1.6, (w - 80) / Math.max(1, x1 - x0), (ht - 150) / Math.max(1, y1 - y0)));
+    g.k = k;
+    g.tx = w / 2 - (x0 + x1) / 2 * k;
+    g.ty = ht / 2 - (y0 + y1) / 2 * k + 10;
+    applyView();
+  }
+  function zoomBy(f) {
+    const w = svg.clientWidth / 2, ht = svg.clientHeight / 2;
+    const k = Math.max(0.15, Math.min(4, g.k * f));
+    g.tx = w - (w - g.tx) * k / g.k; g.ty = ht - (ht - g.ty) * k / g.k; g.k = k;
+    applyView();
+  }
+
+  /* ----- focus and selection ----- */
+
+  function neighbours(n) {
+    const out = [];
+    for (const e of g.edges.values()) {
+      if (e.a === n.id) out.push({ e, node: g.nodes.get(e.b), dir: 'out' });
+      else if (e.b === n.id) out.push({ e, node: g.nodes.get(e.a), dir: 'in' });
+    }
+    return out;
+  }
+  function focus(n) {
+    svg.classList.toggle('focus', !!n);
+    const near = new Set(n ? [n.id, ...neighbours(n).map(x => x.node.id)] : []);
+    for (const m of g.nodes.values()) m.el.classList.toggle('near', near.has(m.id));
+    for (const e of g.edges.values()) {
+      const on = !!n && (e.a === n.id || e.b === n.id);
+      e.el.classList.toggle('near', on); e.label.classList.toggle('near', on);
+    }
+  }
+  function select(n) {
+    if (g.sel && g.sel.el) g.sel.el.classList.remove('selected');
+    g.sel = n || null;
+    if (n) n.el.classList.add('selected');
+    focus(g.sel);
+    drawDetail();
+  }
+
+  function drawStats() {
+    const c = { Fact: 0, Entity: 0, Episode: 0, Other: 0 };
+    for (const n of g.nodes.values()) c[n.kind]++;
+    const tile = (label, v) => h('div', { class: 'tile' }, h('div', { class: 'label' }, label), h('div', { class: 'value' }, num(v)));
+    fill(stats, tile('Memories', c.Fact), tile('Subjects', c.Entity), tile('Sources', c.Episode), tile('Links', g.edges.size));
+    fill(legend, KINDS.filter(k => k !== 'Other' || c.Other).map(k => h('button', {
+      type: 'button', class: g.hidden.has(k) ? 'off' : null, 'aria-pressed': String(!g.hidden.has(k)),
+      title: g.hidden.has(k) ? `Show ${KIND_NAMES[k].toLowerCase()}` : `Hide ${KIND_NAMES[k].toLowerCase()}`,
+      onclick: () => { if (g.hidden.has(k)) g.hidden.delete(k); else g.hidden.add(k); svg.classList.toggle('no-' + k, g.hidden.has(k)); drawStats(); },
+    }, h('i', { class: k }), `${KIND_NAMES[k]} ${num(c[k])}`)));
+  }
+
+  function drawDetail() {
+    const n = g.sel;
+    if (!n) {
+      fill(detail, h('h2', null, 'Selection'),
+        h('p', { class: 'muted' }, 'Click a node to see what it is linked to. Hover to highlight its neighbours.'),
+        h('ul', { class: 'neigh muted small' },
+          h('li', null, 'Drag the background to move around; scroll or use + and − to zoom.'),
+          h('li', null, 'Drag a node to pull its neighbours along.'),
+          h('li', null, 'Double-click a subject or source to load more memories about it.'),
+          h('li', null, 'Grey memories have been replaced by a newer version; dashed lines show what replaced them.')));
+      return;
+    }
+    const nb = neighbours(n);
+    const list = h('ul', { class: 'neigh' }, nb.length ? nb.slice(0, 60).map(({ e, node, dir }) => h('li', null,
+      h('span', { class: 'rel' }, dir === 'out' ? `→ ${relName(e.t)}` : `← ${relName(e.t)}`),
+      h('button', { class: 'link', onclick: () => { select(node); } }, node.kind === 'Fact' ? clip(node.text, 90) : node.label))) : h('li', { class: 'muted' }, 'No links shown. Try “Load linked”.'));
+    const title = n.kind === 'Fact' ? h('p', { class: 'fact-text' }, n.text) : h('p', { class: 'fact-text' }, n.kind === 'Episode' ? n.uri : n.name || n.text || n.label);
+    const kindBadge = badge(KIND_ONE[n.kind], n.kind === 'Fact' ? 'info' : n.kind === 'Entity' ? 'green' : n.kind === 'Episode' ? 'warn' : 'violet');
+    fill(detail,
+      h('div', { class: 'row' }, kindBadge, n.kind === 'Fact' ? statusOf(n) : null, n.kind === 'Fact' && n.visibility ? visBadge(n.visibility) : null),
+      h('div', { class: 'section' }, title),
+      n.kind === 'Fact' ? h('dl', { class: 'kv' },
+        h('dt', null, 'Saved'), h('dd', null, timeCell(n.valid_from)),
+        h('dt', null, 'Owner'), h('dd', null, n.owner || '–')) : null,
+      h('h3', null, `Linked to (${nb.length})`),
+      list,
+      h('div', { class: 'row section' },
+        n.kind === 'Fact' ? h('button', { class: 'primary sm', onclick: () => openFact(n.id, load) }, 'Open memory') : null,
+        h('button', { class: 'sm', onclick: () => expand(n) }, n.kind === 'Fact' ? 'Load linked' : 'Load more memories'),
+        n.kind === 'Entity' ? h('button', { class: 'sm', onclick: () => { subject.value = n.name; load(); } }, 'Focus graph here') : null,
+        n.kind === 'Entity' ? h('a', { class: 'small', href: '#/memories?subject=' + encodeURIComponent(n.name) }, 'Browse in Memories') : null));
+  }
+
+  /* ----- pointer: pan, zoom, drag, click ----- */
+
+  let drag = null;
+  svg.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    const el = e.target.closest && e.target.closest('.node');
+    const n = el ? g.nodes.get(el.dataset.id) : null;
+    drag = { n, x: e.clientX, y: e.clientY, tx: g.tx, ty: g.ty, moved: false };
+    svg.setPointerCapture(e.pointerId);
+    svg.classList.add('dragging');
+  });
+  svg.addEventListener('pointermove', (e) => {
+    if (!drag) {
+      const el = e.target.closest && e.target.closest('.node');
+      if (!g.sel) focus(el ? g.nodes.get(el.dataset.id) : null);
+      return;
+    }
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 3) drag.moved = true;
+    if (!drag.moved) return;
+    if (drag.n) {
+      const r = svg.getBoundingClientRect();
+      drag.n.fx = (e.clientX - r.left - g.tx) / g.k;
+      drag.n.fy = (e.clientY - r.top - g.ty) / g.k;
+      heat(0.3);
+    } else {
+      g.tx = drag.tx + dx; g.ty = drag.ty + dy; applyView();
+    }
+  });
+  const endDrag = () => {
+    if (!drag) return;
+    if (!drag.moved) select(drag.n);
+    if (drag.n) { delete drag.n.fx; delete drag.n.fy; }
+    drag = null;
+    svg.classList.remove('dragging');
+  };
+  svg.addEventListener('pointerup', endDrag);
+  svg.addEventListener('pointercancel', endDrag);
+  svg.addEventListener('pointerleave', () => { if (!drag && !g.sel) focus(null); });
+  svg.addEventListener('dblclick', (e) => {
+    const el = e.target.closest && e.target.closest('.node');
+    if (el) expand(g.nodes.get(el.dataset.id));
+  });
+  svg.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const r = svg.getBoundingClientRect(), mx = e.clientX - r.left, my = e.clientY - r.top;
+    const k = Math.max(0.15, Math.min(4, g.k * Math.exp(-e.deltaY * 0.0015)));
+    g.tx = mx - (mx - g.tx) * k / g.k; g.ty = my - (my - g.ty) * k / g.k; g.k = k;
+    applyView();
+  }, { passive: false });
+  svg.addEventListener('keydown', (e) => {
+    const el = e.target.closest && e.target.closest('.node');
+    if (el && e.key === 'Enter') select(g.nodes.get(el.dataset.id));
+    if (e.key === 'Escape') select(null);
+  });
+
+  /* ----- page ----- */
+
+  for (const el of [limit, history]) el.addEventListener('change', load);
+  showLabels.addEventListener('change', () => svg.classList.toggle('hide-labels', !showLabels.checked));
+  subject.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); load(); } });
+  subject.addEventListener('search', () => { if (!subject.value) load(); });
+
+  const tools = h('div', { class: 'graph-tools' },
+    subject, subjectList, limit,
+    h('label', { class: 'check tile' }, history, 'Include replaced'),
+    h('span', { class: 'spacer' }),
+    h('button', { type: 'button', title: 'Reload', 'aria-label': 'Reload', onclick: load }, icon('reload')));
+  const zoom = h('div', { class: 'graph-zoom' },
+    h('button', { type: 'button', title: 'Zoom in', 'aria-label': 'Zoom in', onclick: () => zoomBy(1.25) }, icon('plus')),
+    h('button', { type: 'button', title: 'Zoom out', 'aria-label': 'Zoom out', onclick: () => zoomBy(0.8) }, icon('minus')),
+    h('button', { type: 'button', title: 'Fit to screen', 'aria-label': 'Fit to screen', onclick: fit }, icon('fit')));
+
+  fill(main,
+    header('Knowledge graph', 'How memories, their subjects and their sources connect. Loads the newest memories first.'),
+    h('div', { class: 'graph-wrap' },
+      h('div', { class: 'card graph-card' }, svg, tools, legend, zoom, status),
+      h('div', { class: 'graph-side' },
+        h('div', { class: 'card' }, h('h2', null, 'In view'), stats, h('label', { class: 'check section' }, showLabels, 'Show memory text on the graph')),
+        h('div', { class: 'card' }, detail))));
+  S.cleanup = () => { g.token++; cancelAnimationFrame(g.raf); };
+
+  cypher('MATCH (e:Entity) RETURN e.name AS name ORDER BY name LIMIT 500', {}, { temporal: 'current' })
+    .then(r => fill(subjectList, uniq(r.objs, x => x.name).map(x => h('option', { value: x.name })))).catch(() => { /* suggestions only */ });
+  await load();
+}
+
+/* ---------- start ---------- */
+
+const VIEWS = {
+  overview: viewOverview,
+  memories: viewMemories,
+  graph: viewGraph,
+  review: viewReview,
+  access: viewAccess,
+  audit: viewAudit,
+  maintenance: viewMaintenance,
+  query: viewQuery,
+};
+
+boot();

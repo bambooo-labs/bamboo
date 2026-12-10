@@ -76,7 +76,25 @@ fn start_serve(cfg: &std::path::Path) -> (Serve, Duration) {
         ready.contains(&format!(" mcp=http://{http}/mcp ")),
         "the READY line names the MCP URL: {ready}"
     );
+    assert!(
+        ready.contains(&format!(" admin=http://{http}/admin ")),
+        "the READY line names the admin console: {ready}"
+    );
     (Serve { child, http }, started.elapsed())
+}
+
+/// Minimal HTTP/1.1 GET; returns the raw response, head and body.
+fn get_raw(addr: &str, path: &str) -> String {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    resp
 }
 
 /// Minimal HTTP/1.1 JSON POST.
@@ -205,6 +223,21 @@ fn serve_starts_and_recalls_in_under_two_seconds() {
     );
     assert_eq!(s, 200, "{tools}");
     assert_eq!(tools["result"]["tools"][0]["name"], "recall");
+    // So does the admin console, and its API sees what was written.
+    let page = get_raw(&serve.http, "/admin");
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    assert!(
+        page.to_ascii_lowercase()
+            .contains("content-security-policy:"),
+        "{page}"
+    );
+    assert!(page.contains("/admin/app.js"), "{page}");
+    let overview = get_raw(&serve.http, "/v1/admin/overview");
+    assert!(overview.starts_with("HTTP/1.1 200"), "{overview}");
+    assert!(
+        overview.contains("\"current_facts\":") && !overview.contains("\"current_facts\":0"),
+        "{overview}"
+    );
     drop(serve);
 
     // `inspect` decodes keys read-only.

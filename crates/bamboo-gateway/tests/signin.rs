@@ -76,6 +76,7 @@ fn state(
         embedder: None,
         oauth: oauth.then(|| Arc::new(OAuth::new(store.clone(), PUBLIC, false))),
         oidc: None,
+        info: Default::default(),
     }
 }
 

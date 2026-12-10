@@ -642,6 +642,23 @@ async fn run_front_ends(
     let metrics = Arc::new(Metrics::default());
     let (http_l, http_addr) = bind(&cfg.gateway.http_listen).await?;
     let (grpc_l, grpc_addr) = bind(&cfg.gateway.grpc_listen).await?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    // MCP and the admin console share the HTTP port; a wildcard listen
+    // address becomes loopback so the printed URLs can be opened as is.
+    let http_url = connect::url_for(&http_addr.to_string(), scheme == "https");
+    let mcp_url = format!("{http_url}/mcp");
+    let admin_url = format!("{http_url}/admin");
+    let info = bamboo_gateway::admin::ServerInfo {
+        storage: bamboo_gateway::admin::redact_url(&cfg.storage.url),
+        http_url: http_url.clone(),
+        mcp_url: mcp_url.clone(),
+        admin_url: admin_url.clone(),
+        embedding: embedder.as_ref().map(|e| e.describe()),
+        allow_anonymous: cfg.gateway.allow_anonymous,
+        anonymous_admin: cfg.gateway.allow_anonymous && cfg.gateway.anonymous_admin,
+        settings: bamboo_gateway::admin::redact(&serde_json::to_value(cfg)?),
+        ..bamboo_gateway::admin::ServerInfo::new(role)
+    };
     let state = AppState {
         svc: svc.clone(),
         auth: auth.clone(),
@@ -649,9 +666,9 @@ async fn run_front_ends(
         embedder: embedder.clone(),
         oauth,
         oidc,
+        info: Arc::new(info),
     };
     let grpc = GrpcService::new(svc, GrpcAuth::Users(auth), metrics).with_embedder(embedder);
-    let scheme = if tls.is_some() { "https" } else { "http" };
     let http_task = match tls {
         Some(t) => tokio::spawn(bamboo_gateway::tls::serve_https(
             http_l,
@@ -662,18 +679,12 @@ async fn run_front_ends(
         None => tokio::spawn(serve_http(http_l, state, on_shutdown(rx.clone()))),
     };
     let grpc_task = tokio::spawn(serve_grpc(grpc_l, grpc, on_shutdown(rx.clone())));
-    // MCP shares the HTTP port; a wildcard listen address becomes loopback so
-    // the printed URL can be opened as is.
-    let mcp_url = format!(
-        "{}/mcp",
-        connect::url_for(&http_addr.to_string(), scheme == "https")
-    );
     // Machine-readable readiness line (used by tests and supervisors).
     println!(
-        "READY role={role} http={http_addr} grpc={grpc_addr} mcp={mcp_url} scheme={scheme} startup_ms={}",
+        "READY role={role} http={http_addr} grpc={grpc_addr} mcp={mcp_url} admin={admin_url} scheme={scheme} startup_ms={}",
         started.elapsed().as_millis()
     );
-    tracing::info!(%http_addr, %grpc_addr, %mcp_url, "{role} ready");
+    tracing::info!(%http_addr, %grpc_addr, %mcp_url, %admin_url, "{role} ready");
     let (h, g) = tokio::join!(http_task, grpc_task);
     if let Some(gc) = gc {
         gc.abort();

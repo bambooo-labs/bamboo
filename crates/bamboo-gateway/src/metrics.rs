@@ -34,6 +34,21 @@ impl Metrics {
         }
     }
 
+    /// The counters as JSON (for the admin console).
+    pub fn snapshot(&self) -> serde_json::Value {
+        let completed = self.completed.load(Ordering::Relaxed);
+        let latency_us = self.latency_us.load(Ordering::Relaxed);
+        let errors: BTreeMap<String, u64> =
+            self.errors.lock().map(|m| m.clone()).unwrap_or_default();
+        serde_json::json!({
+            "reads": self.reads.load(Ordering::Relaxed),
+            "writes": self.writes.load(Ordering::Relaxed),
+            "completed": completed,
+            "errors": errors,
+            "avg_latency_ms": if completed == 0 { 0.0 } else { latency_us as f64 / completed as f64 / 1000.0 },
+        })
+    }
+
     pub fn render(&self) -> String {
         let mut s = String::new();
         s.push_str("# TYPE bamboo_requests_total counter\n");

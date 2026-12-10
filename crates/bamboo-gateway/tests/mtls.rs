@@ -220,6 +220,7 @@ async fn client_certificates_act_as_principals_within_team_quotas() {
         embedder: None,
         oauth: None,
         oidc: None,
+        info: Default::default(),
     };
     let server = tls::server_config(
         s(&sc),

@@ -237,6 +237,7 @@ async fn http_api_end_to_end() {
         embedder: None,
         oauth: None,
         oidc: None,
+        info: Default::default(),
     });
     let create = json!({"query": "CREATE (f:Fact {text: $t, visibility: 'company'}) RETURN id(f) AS id", "params": {"t": "checkout-api ERR_504"}});
     let (s, j) = http(&app, "POST", "/v1/cypher", None, Some(create.clone()), &[]).await;
@@ -373,6 +374,7 @@ async fn prompt_ready_recall_over_http_and_grpc() {
         embedder: None,
         oauth: None,
         oidc: None,
+        info: Default::default(),
     });
     let (s, r) = http(
         &app,
@@ -570,6 +572,7 @@ async fn remember_text_and_recall_by_meaning() {
         embedder: Some(topics.clone()),
         oauth: None,
         oidc: None,
+        info: Default::default(),
     });
     let first = json!({
         "text": "Card charges were declined at the till",
@@ -812,6 +815,7 @@ async fn suggested_memories_over_http_and_mcp() {
         embedder: Some(topics.clone()),
         oauth: None,
         oidc: None,
+        info: Default::default(),
     });
     let alice = Some("alice-token");
     let bob = Some("bob-token");
@@ -1013,6 +1017,7 @@ async fn remember_without_embeddings_still_stores_text() {
         embedder: None,
         oauth: None,
         oidc: None,
+        info: Default::default(),
     });
     let (s, a) = http(
         &app,
@@ -1073,6 +1078,7 @@ async fn mcp_over_http() {
         embedder: None,
         oauth: None,
         oidc: None,
+        info: Default::default(),
     });
     let rpc = |id: i64, method: &str, params: J| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
     let tok = Some("agent-token");
@@ -1339,6 +1345,7 @@ async fn issued_tokens_authenticate_and_revoke() {
         embedder: None,
         oauth: None,
         oidc: None,
+        info: Default::default(),
     });
     let tokens = TokenStore::new(store.clone());
     let issued = tokens
@@ -1945,4 +1952,294 @@ async fn two_gateway_cross_partition_fan_out() {
     assert_eq!(texts(&r), vec!["checkout-api ERR_504 in eu".to_string()]);
     readers.close().await.unwrap();
     writers.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_console_and_api() {
+    use bamboo_gateway::admin::{redact, ServerInfo};
+    use bamboo_storage::tokens::{NewToken, TokenStore};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let c = cfg(&["part-01"]);
+    let engine = open_writer_engine(&store, &c, "", &c.engine.partitions).await;
+    let router = Arc::new(Router::new(
+        Some(engine.clone()),
+        Some(store.clone()),
+        c.engine.partitions.clone(),
+        vec![],
+        String::new(),
+    ));
+    let gw = GatewayConfig {
+        allow_anonymous: false,
+        ..GatewayConfig::default()
+    };
+    let info = ServerInfo {
+        storage: "s3://bucket/prefix".into(),
+        mcp_url: "http://127.0.0.1:8080/mcp".into(),
+        settings: redact(
+            &json!({"embedding": {"api_key": "sk-live-1"}, "storage": {"url": "s3://k:hunter2@b/p"}}),
+        ),
+        ..ServerInfo::new("serve")
+    };
+    // Issued tokens are cached for the usual 30 s: revocation from the console must still be immediate.
+    let app = app(AppState {
+        svc: router,
+        auth: Arc::new(Authenticator::from_config(&gw).with_issued_tokens(store.clone())),
+        metrics: Arc::new(Metrics::default()),
+        embedder: None,
+        oauth: None,
+        oidc: None,
+        info: Arc::new(info),
+    });
+    let tokens = TokenStore::new(store.clone());
+    let admin = tokens
+        .create(NewToken {
+            name: "ops".into(),
+            admin: true,
+            ..NewToken::default()
+        })
+        .await
+        .unwrap()
+        .token;
+    let member = tokens
+        .create(NewToken {
+            name: "agent".into(),
+            ..NewToken::default()
+        })
+        .await
+        .unwrap()
+        .token;
+
+    // The page and its files are public, locked down by headers; the data is not.
+    for (path, kind) in [
+        ("/admin", "text/html"),
+        ("/admin/app.js", "text/javascript"),
+        ("/admin/app.css", "text/css"),
+    ] {
+        let req = axum::http::Request::builder()
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+        let h = resp.headers();
+        assert!(
+            h["content-type"].to_str().unwrap().starts_with(kind),
+            "{path}"
+        );
+        let csp = h["content-security-policy"].to_str().unwrap();
+        assert!(
+            csp.contains("script-src 'self'") && !csp.contains("unsafe"),
+            "{csp}"
+        );
+        assert_eq!(h["x-frame-options"], "DENY");
+        assert_eq!(h["cache-control"], "no-store");
+    }
+
+    let (s, j) = http(&app, "GET", "/v1/admin/overview", None, None, &[]).await;
+    assert_eq!(
+        (s, j["error"]["code"].as_str()),
+        (401, Some("UNAUTHENTICATED"))
+    );
+    for path in ["/v1/admin/overview", "/v1/admin/config", "/v1/admin/tokens"] {
+        let (s, j) = http(&app, "GET", path, Some(&member), None, &[]).await;
+        assert_eq!(
+            (s, j["error"]["code"].as_str()),
+            (403, Some("FORBIDDEN")),
+            "{path}"
+        );
+    }
+    let (s, _) = http(
+        &app,
+        "POST",
+        "/v1/admin/tokens",
+        Some(&member),
+        Some(json!({"name": "sneaky", "admin": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 403, "a member cannot mint an admin token");
+
+    // Overview: counts over everything the admin can see.
+    let (s, _) = http(
+        &app,
+        "POST",
+        "/v1/remember",
+        Some(&member),
+        Some(json!({"text": "checkout-api timeout is 30 seconds", "about": ["checkout-api"], "source": "ticket://INC-1"})),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 200);
+    let (s, j) = http(&app, "GET", "/v1/admin/overview", Some(&admin), None, &[]).await;
+    assert_eq!(s, 200, "{j}");
+    assert_eq!(
+        j["counts"]["facts"], 1,
+        "admin sees the member's private memory: {j}"
+    );
+    assert_eq!(j["counts"]["current_facts"], 1);
+    assert_eq!(j["counts"]["entities"], 1);
+    assert_eq!(j["counts"]["sources"], 1);
+    assert_eq!(j["counts"]["tokens"], 2);
+    assert_eq!(j["caller"]["admin"], true);
+    assert_eq!(j["server"]["role"], "serve");
+    assert_eq!(j["server"]["mcp_url"], "http://127.0.0.1:8080/mcp");
+    assert_eq!(j["health"]["partitions"], json!(["part-01"]));
+    assert!(j["metrics"]["completed"].as_u64().unwrap() >= 1, "{j}");
+
+    // Settings never carry secrets.
+    let (s, j) = http(&app, "GET", "/v1/admin/config", Some(&admin), None, &[]).await;
+    assert_eq!(s, 200);
+    let text = j.to_string();
+    assert!(
+        !text.contains("sk-live-1") && !text.contains("hunter2"),
+        "{text}"
+    );
+    assert_eq!(j["settings"]["embedding"]["api_key"], "***");
+
+    // Tokens: create (secret shown once), use, list, revoke.
+    let (s, j) = http(
+        &app,
+        "POST",
+        "/v1/admin/tokens",
+        Some(&admin),
+        Some(json!({"name": "laptop", "principal": "alex", "teams": ["payments"]})),
+        &[],
+    )
+    .await;
+    assert_eq!(s, 200, "{j}");
+    let fresh = j["token"].as_str().unwrap().to_string();
+    assert!(fresh.starts_with("bmb_"));
+    assert_eq!(j["record"]["principal"], "alex");
+    assert!(
+        j["record"].get("hash").is_none(),
+        "the hash is not sent: {j}"
+    );
+    let who = json!({"query": "CREATE (f:Fact {text: 'from laptop'}) RETURN f.owner AS owner"});
+    let (s, j) = http(
+        &app,
+        "POST",
+        "/v1/cypher",
+        Some(&fresh),
+        Some(who.clone()),
+        &[],
+    )
+    .await;
+    assert_eq!((s, &j["rows"]), (200, &json!([["alex"]])), "{j}");
+
+    let (_, j) = http(&app, "GET", "/v1/admin/tokens", Some(&admin), None, &[]).await;
+    let names: Vec<&str> = j["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names.contains(&"laptop"));
+    assert!(!j.to_string().contains(&fresh), "secrets are never listed");
+
+    let (s, j) = http(
+        &app,
+        "DELETE",
+        "/v1/admin/tokens/laptop",
+        Some(&admin),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(s, 200, "{j}");
+    assert!(j["revoked_at"].is_string());
+    let (s, j) = http(&app, "POST", "/v1/cypher", Some(&fresh), Some(who), &[]).await;
+    assert_eq!(
+        (s, j["error"]["code"].as_str()),
+        (401, Some("UNAUTHENTICATED")),
+        "revoked from the console: refused at once, not after the cache time"
+    );
+    let (_, j) = http(&app, "GET", "/v1/admin/tokens", Some(&admin), None, &[]).await;
+    assert_eq!(
+        j["tokens"].as_array().unwrap().len(),
+        2,
+        "revoked tokens are hidden by default"
+    );
+    let (_, j) = http(
+        &app,
+        "GET",
+        "/v1/admin/tokens?all=true",
+        Some(&admin),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(j["tokens"].as_array().unwrap().len(), 3);
+
+    // Bad input is refused with a clear error.
+    let (s, j) = http(
+        &app,
+        "POST",
+        "/v1/admin/tokens",
+        Some(&admin),
+        Some(json!({"name": "  "})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        (s, j["error"]["code"].as_str()),
+        (400, Some("INVALID_ARGUMENT")),
+        "{j}"
+    );
+    let (s, _) = http(
+        &app,
+        "POST",
+        "/v1/admin/tokens",
+        Some(&admin),
+        Some(json!({"name": "x", "root": true})),
+        &[],
+    )
+    .await;
+    assert!(s == 400 || s == 422, "unknown fields are refused, got {s}");
+    let (s, _) = http(
+        &app,
+        "DELETE",
+        "/v1/admin/tokens/nope",
+        Some(&admin),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(s, 404);
+    engine.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_tokens_need_a_token_store() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let c = cfg(&["part-01"]);
+    let engine = open_writer_engine(&store, &c, "", &c.engine.partitions).await;
+    let router = Arc::new(Router::new(
+        Some(engine.clone()),
+        Some(store.clone()),
+        c.engine.partitions.clone(),
+        vec![],
+        String::new(),
+    ));
+    // Anonymous single-user mode, no issued tokens: the console works, token management says why not.
+    let app = app(AppState {
+        svc: router,
+        auth: Arc::new(Authenticator::from_config(&GatewayConfig::default())),
+        metrics: Arc::new(Metrics::default()),
+        embedder: None,
+        oauth: None,
+        oidc: None,
+        info: Default::default(),
+    });
+    let (s, j) = http(&app, "GET", "/v1/admin/overview", None, None, &[]).await;
+    assert_eq!(s, 200, "{j}");
+    assert_eq!(j["counts"]["facts"], 0);
+    assert!(j["counts"]["tokens"].is_null(), "{j}");
+    let (s, j) = http(&app, "GET", "/v1/admin/tokens", None, None, &[]).await;
+    assert_eq!(
+        (s, j["error"]["code"].as_str()),
+        (409, Some("PRECONDITION")),
+        "{j}"
+    );
+    engine.close().await.unwrap();
 }
