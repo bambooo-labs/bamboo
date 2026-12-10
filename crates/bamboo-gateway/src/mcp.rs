@@ -37,6 +37,53 @@ conversation with a few facts about the work instead; never suggest anything abo
 person's health, pay, performance, private life or character, or any secret. \
 Call `approve_suggestion` only after the person has said yes to that suggestion.";
 
+/// How an agent should use Bamboo, as a Claude skill file (`SKILL.md` with
+/// front matter). Served as the MCP prompt `bamboo`, printed by
+/// `bamboo guide` and installed for Claude Code by `bamboo connect`.
+pub const SKILL: &str = include_str!("skill.md");
+
+/// Name of the MCP prompt that serves [`SKILL`].
+pub const PROMPT_NAME: &str = "bamboo";
+
+/// [`SKILL`] without its front matter: plain instructions for an
+/// `AGENTS.md`, a system prompt or an app's custom instructions.
+pub fn guide() -> &'static str {
+    strip_front_matter(SKILL)
+}
+
+/// `text` after its `---` front matter (LF or CRLF line endings).
+fn strip_front_matter(text: &str) -> &str {
+    text.strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+        .and_then(|rest| {
+            rest.split_once("\n---\n")
+                .or_else(|| rest.split_once("\n---\r\n"))
+        })
+        .map_or(text, |(_, body)| body)
+        .trim_start()
+}
+
+fn prompts() -> J {
+    json!([{
+        "name": PROMPT_NAME,
+        "title": "Use Bamboo memory",
+        "description": "How to recall from and save to Bamboo memory: recall first, cite facts, save one self-contained fact at a time, never save secrets.",
+    }])
+}
+
+fn get_prompt(params: &J) -> Result<J, String> {
+    match params.get("name").and_then(J::as_str) {
+        Some(PROMPT_NAME) => Ok(json!({
+            "description": "How to use Bamboo memory",
+            "messages": [{"role": "user", "content": {"type": "text", "text": guide()}}],
+        })),
+        Some(other) => Err(format!(
+            "unknown prompt `{other}`; the only prompt is `{PROMPT_NAME}`"
+        )),
+        None => Err("`name` is required".into()),
+    }
+}
+
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -205,7 +252,7 @@ pub async fn handle(
                 id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}},
+                    "capabilities": {"tools": {"listChanged": false}, "prompts": {"listChanged": false}},
                     "serverInfo": {"name": "bamboo", "title": "Bamboo memory", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": INSTRUCTIONS,
                 }),
@@ -214,7 +261,11 @@ pub async fn handle(
         "ping" => rpc_result(id, json!({})),
         "tools/list" => rpc_result(id, json!({"tools": tools()})),
         "resources/list" => rpc_result(id, json!({"resources": []})),
-        "prompts/list" => rpc_result(id, json!({"prompts": []})),
+        "prompts/list" => rpc_result(id, json!({"prompts": prompts()})),
+        "prompts/get" => match get_prompt(&params) {
+            Ok(r) => rpc_result(id, r),
+            Err(m) => rpc_error(id, INVALID_PARAMS, m),
+        },
         "tools/call" => {
             let name = params.get("name").and_then(J::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -526,10 +577,45 @@ mod tests {
                 .is_none()
         );
         assert_eq!(parse_error("eof")["error"]["code"], PARSE_ERROR);
+    }
+
+    #[tokio::test]
+    async fn the_guide_is_served_as_a_prompt() {
+        let r = ask(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+            .await
+            .unwrap();
+        assert_eq!(r["result"]["capabilities"]["prompts"]["listChanged"], false);
         let r = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "prompts/list"}))
             .await
             .unwrap();
-        assert_eq!(r["result"]["prompts"], json!([]));
+        assert_eq!(r["result"]["prompts"][0]["name"], PROMPT_NAME);
+        let r = ask(json!({"jsonrpc": "2.0", "id": 3, "method": "prompts/get", "params": {"name": "bamboo"}}))
+            .await
+            .unwrap();
+        let text = r["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(text, guide());
+        assert!(text.starts_with("# Bamboo memory"));
+        for params in [json!({"name": "other"}), json!({})] {
+            let r =
+                ask(json!({"jsonrpc": "2.0", "id": 4, "method": "prompts/get", "params": params}))
+                    .await
+                    .unwrap();
+            assert_eq!(r["error"]["code"], INVALID_PARAMS, "{r}");
+        }
+    }
+
+    #[test]
+    fn the_skill_has_front_matter_and_the_guide_does_not() {
+        assert!(SKILL.starts_with("---\nname: bamboo\ndescription: "));
+        assert!(!guide().contains("description:"));
+        assert!(guide().contains("Never save"));
+        // A checkout with CRLF line endings strips the same front matter.
+        let crlf = SKILL.replace('\n', "\r\n");
+        let body = strip_front_matter(&crlf);
+        assert!(body.starts_with("# Bamboo memory"), "{}", &body[..40]);
+        assert_eq!(strip_front_matter("no front matter"), "no front matter");
     }
 
     #[tokio::test]

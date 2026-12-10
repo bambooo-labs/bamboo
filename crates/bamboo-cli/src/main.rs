@@ -21,6 +21,7 @@
 mod connect;
 mod inspect;
 mod mcp_bridge;
+mod memory;
 mod proxy;
 mod service;
 mod settings;
@@ -180,6 +181,62 @@ enum Cmd {
         #[arg(long, env = "BAMBOO_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },
+    /// Print how an agent should use Bamboo, as a Claude skill file. Add it
+    /// to an agent's instructions (AGENTS.md, CLAUDE.md, custom instructions).
+    Guide {
+        /// Leave out the skill front matter (name, description).
+        #[arg(long)]
+        plain: bool,
+    },
+    /// Recall memories for a question and print them as a prompt block.
+    Recall {
+        /// The question, in plain words.
+        #[arg(required_unless_present = "hook", num_args = 1..)]
+        query: Vec<String>,
+        /// Bamboo's HTTP address (default http://127.0.0.1:8080). Also BAMBOO_URL.
+        #[arg(long, env = "BAMBOO_URL")]
+        url: Option<String>,
+        /// Bearer token from `bamboo token create`. Also BAMBOO_TOKEN.
+        #[arg(long, env = "BAMBOO_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Most facts to return.
+        #[arg(short, long)]
+        k: Option<usize>,
+        /// Print the full JSON answer.
+        #[arg(long, conflicts_with = "hook")]
+        json: bool,
+        /// Run as a Claude Code UserPromptSubmit hook: read the prompt from
+        /// the hook's JSON on stdin, print nothing when no memory matches, and
+        /// never fail. Without --url/--token, uses Claude Code's Bamboo entry.
+        #[arg(long, conflicts_with = "query")]
+        hook: bool,
+    },
+    /// Save one self-contained fact to memory.
+    Remember {
+        /// The fact, in one or two full sentences.
+        text: String,
+        /// A person, service or topic it concerns (repeatable).
+        #[arg(long = "about", value_name = "NAME")]
+        about: Vec<String>,
+        /// Where it came from (a URL, ticket or pull request).
+        #[arg(long)]
+        source: Option<String>,
+        /// private (default), team:<id> or company.
+        #[arg(long)]
+        visibility: Option<String>,
+        /// Id of the older fact this one replaces.
+        #[arg(long)]
+        supersedes: Option<String>,
+        /// Bamboo's HTTP address (default http://127.0.0.1:8080). Also BAMBOO_URL.
+        #[arg(long, env = "BAMBOO_URL")]
+        url: Option<String>,
+        /// Bearer token from `bamboo token create`. Also BAMBOO_TOKEN.
+        #[arg(long, env = "BAMBOO_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Print the full JSON answer.
+        #[arg(long)]
+        json: bool,
+    },
     /// Give an existing OpenAI or Anthropic app memory: point its API base
     /// URL at this proxy (e.g. OPENAI_BASE_URL=http://127.0.0.1:8787/v1).
     Proxy {
@@ -213,7 +270,8 @@ enum Cmd {
         allow_remote: bool,
     },
     /// Connect the AI apps on this machine (Claude Desktop, Claude Code,
-    /// Cursor, Windsurf, VS Code): register `bamboo mcp` in each.
+    /// Cursor, Windsurf, VS Code): register `bamboo mcp` in each. Claude Code
+    /// also gets the Bamboo skill and a hook that recalls before every prompt.
     Connect {
         #[command(flatten)]
         src: Source,
@@ -238,6 +296,10 @@ enum Cmd {
         /// Show what would change without writing files or issuing tokens.
         #[arg(long)]
         dry_run: bool,
+        /// Claude Code: do not add the hook that recalls before every prompt
+        /// (recall then happens only when the model calls the tool).
+        #[arg(long)]
+        no_hook: bool,
         /// Remove Bamboo from the apps and revoke their tokens.
         #[arg(long, conflicts_with = "list")]
         remove: bool,
@@ -600,12 +662,18 @@ async fn run_front_ends(
         None => tokio::spawn(serve_http(http_l, state, on_shutdown(rx.clone()))),
     };
     let grpc_task = tokio::spawn(serve_grpc(grpc_l, grpc, on_shutdown(rx.clone())));
+    // MCP shares the HTTP port; a wildcard listen address becomes loopback so
+    // the printed URL can be opened as is.
+    let mcp_url = format!(
+        "{}/mcp",
+        connect::url_for(&http_addr.to_string(), scheme == "https")
+    );
     // Machine-readable readiness line (used by tests and supervisors).
     println!(
-        "READY role={role} http={http_addr} grpc={grpc_addr} scheme={scheme} startup_ms={}",
+        "READY role={role} http={http_addr} grpc={grpc_addr} mcp={mcp_url} scheme={scheme} startup_ms={}",
         started.elapsed().as_millis()
     );
-    tracing::info!(%http_addr, %grpc_addr, "{role} ready");
+    tracing::info!(%http_addr, %grpc_addr, %mcp_url, "{role} ready");
     let (h, g) = tokio::join!(http_task, grpc_task);
     if let Some(gc) = gc {
         gc.abort();
@@ -891,6 +959,7 @@ async fn run(cli: Cli) -> Result<()> {
             teams,
             company,
             dry_run,
+            no_hook,
             remove,
             list,
         } => {
@@ -903,10 +972,74 @@ async fn run(cli: Cli) -> Result<()> {
                 teams,
                 company,
                 dry_run,
+                no_hook,
                 remove,
                 list,
             })
             .await
+        }
+        Cmd::Guide { plain } => {
+            use bamboo_gateway::mcp::{guide, SKILL};
+            print!("{}", if plain { guide() } else { SKILL });
+            Ok(())
+        }
+        Cmd::Recall {
+            query,
+            url,
+            token,
+            k,
+            json,
+            hook,
+        } => {
+            if hook {
+                if let Some(text) = recall_hook(url, token, k).await {
+                    println!("{text}");
+                }
+                return Ok(());
+            }
+            let m = memory::Memory::new(
+                url.as_deref().unwrap_or(mcp_bridge::DEFAULT_URL),
+                token,
+                Duration::from_secs(120),
+            )?;
+            let answer = m.recall(&query.join(" "), k).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+            } else {
+                println!("{}", memory::render(&answer));
+            }
+            Ok(())
+        }
+        Cmd::Remember {
+            text,
+            about,
+            source,
+            visibility,
+            supersedes,
+            url,
+            token,
+            json,
+        } => {
+            let m = memory::Memory::new(
+                url.as_deref().unwrap_or(mcp_bridge::DEFAULT_URL),
+                token,
+                Duration::from_secs(120),
+            )?;
+            let answer = m
+                .remember(&memory::remember_body(&memory::Remember {
+                    text,
+                    about,
+                    source,
+                    visibility,
+                    supersedes,
+                }))
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&answer)?);
+            } else {
+                println!("{}", memory::remembered(&answer));
+            }
+            Ok(())
         }
         Cmd::Service { cmd } => service_cmd(cmd),
         Cmd::Mcp { url, token } => {
@@ -1091,6 +1224,55 @@ fn service_cmd(cmd: ServiceCmd) -> Result<()> {
     }
 }
 
+/// `bamboo recall --hook`: the memory block for the prompt on stdin, or
+/// `None` (no prompt, no match, or any error: a hook never blocks a prompt).
+/// The URL and token come from the flags or environment, else from Claude
+/// Code's Bamboo entry (written by `bamboo connect`).
+async fn recall_hook(
+    url: Option<String>,
+    token: Option<String>,
+    k: Option<usize>,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut input = String::new();
+    tokio::io::stdin().read_to_string(&mut input).await.ok()?;
+    let query = memory::hook_query(&input)?;
+    let entry = std::env::var_os("HOME").and_then(|home| {
+        let app = connect::App::by_id("claude-code")?;
+        connect::current(&app, std::path::Path::new(&home), cfg!(target_os = "macos"))
+    });
+    let from_entry = |key: &str| {
+        entry
+            .as_ref()
+            .and_then(|e| e.get("env")?.get(key)?.as_str().map(str::to_string))
+    };
+    let url = url
+        .or_else(|| from_entry("BAMBOO_URL"))
+        .unwrap_or_else(|| mcp_bridge::DEFAULT_URL.to_string());
+    let token = token.or_else(|| from_entry("BAMBOO_TOKEN"));
+    let m = memory::Memory::new(&url, token, memory::HOOK_TIMEOUT).ok()?;
+    match m.recall(&query, k).await {
+        Ok(answer) if !memory::facts(&answer).is_empty() => Some(memory::render(&answer)),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("bamboo recall --hook: {e:#}");
+            None
+        }
+    }
+}
+
+/// What `bamboo connect` does with Claude Code's recall hook.
+enum Hook {
+    Add(connect::Pending),
+    Remove(connect::Pending),
+    /// Settings missing (nothing to remove) or unreadable (warned about).
+    Leave,
+}
+
+fn warn(msg: String) {
+    eprintln!("warning: {msg}");
+}
+
 struct ConnectArgs {
     src: Source,
     apps: Vec<String>,
@@ -1100,6 +1282,7 @@ struct ConnectArgs {
     teams: Vec<String>,
     company: bool,
     dry_run: bool,
+    no_hook: bool,
     remove: bool,
     list: bool,
 }
@@ -1139,7 +1322,14 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
                 "{:<16}  {:<10}  {:<10}  {}",
                 app.id,
                 yes(app.installed(&home, macos)),
-                yes(connect::current(app, &home, macos).is_some()),
+                match (
+                    connect::current(app, &home, macos).is_some(),
+                    app.id == "claude-code" && connect::has_hook(&home),
+                ) {
+                    (true, true) => "yes+hook",
+                    (false, true) => "hook only",
+                    (mcp, false) => yes(mcp),
+                },
                 file.display()
             );
         }
@@ -1159,14 +1349,36 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
         for app in &chosen {
             if a.dry_run {
                 println!("would remove Bamboo from {} and revoke its token", app.name);
+                if app.id == "claude-code" {
+                    println!(
+                        "would remove the recall hook from {} and the skill {}",
+                        connect::settings_path(&home).display(),
+                        connect::skill_path(&home).display()
+                    );
+                }
                 continue;
             }
-            let removed = connect::remove(app, &home, macos)?;
+            let mut removed = connect::remove(app, &home, macos)?;
+            // Revoke before the best-effort cleanup below, so a broken
+            // settings file never leaves the token active.
             let revoked = match store()?.revoke(app.id).await {
                 Ok(_) => true,
                 Err(bamboo_core::error::BambooError::NotFound(_)) => false,
                 Err(e) => return Err(e.into()),
             };
+            if app.id == "claude-code" {
+                match connect::remove_hook(&home) {
+                    Ok(r) => removed |= r,
+                    Err(e) => warn(format!(
+                        "the recall hook was not removed from {}: {e:#}",
+                        connect::settings_path(&home).display()
+                    )),
+                }
+                match connect::remove_skill(&home) {
+                    Ok(r) => removed |= r,
+                    Err(e) => warn(format!("the Bamboo skill was not removed: {e:#}")),
+                }
+            }
             println!(
                 "{}: {}{}",
                 app.name,
@@ -1203,11 +1415,51 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
                 app.paths(&home, macos).1.display(),
                 serde_json::to_string_pretty(&entry)?
             );
+            if app.id == "claude-code" {
+                println!("skill → {}", connect::skill_path(&home).display());
+                if a.no_hook {
+                    println!("no recall hook (--no-hook)");
+                } else {
+                    println!(
+                        "UserPromptSubmit hook → {}\n{}",
+                        connect::settings_path(&home).display(),
+                        connect::hook_command(&exe)
+                    );
+                }
+            }
             continue;
         }
-        // Check the config (and open its temp file) before touching tokens, so
-        // a broken file never leaves the app with a revoked token.
+        // Check the configs (and open their temp files) before touching
+        // tokens, so a broken file never leaves the app with a revoked token.
         let pending = connect::prepare(app, &home, macos)?;
+        // Claude Code's settings are checked up front too, but a broken file
+        // only costs the hook: the app is still connected.
+        let hook = if app.id != "claude-code" {
+            Hook::Leave
+        } else {
+            let settings = connect::settings_path(&home);
+            let prepared = if !a.no_hook || settings.is_file() {
+                Some(connect::prepare_settings(&home))
+            } else {
+                None
+            };
+            match prepared {
+                None => Hook::Leave,
+                Some(Ok(p)) if a.no_hook => Hook::Remove(p),
+                Some(Ok(p)) => Hook::Add(p),
+                Some(Err(e)) => {
+                    warn(format!(
+                        "{}: the recall hook was {} ({e:#}). Fix {}, then run `bamboo connect --app {}{}` again.",
+                        app.name,
+                        if a.no_hook { "not removed" } else { "not added" },
+                        settings.display(),
+                        app.id,
+                        if a.no_hook { " --no-hook" } else { "" }
+                    ));
+                    Hook::Leave
+                }
+            }
+        };
         let token = if want_token {
             let ts = store()?;
             // Reconnecting replaces the app's previous token.
@@ -1250,8 +1502,43 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
         } else {
             String::new()
         };
+        let mut extras = String::new();
+        if app.id == "claude-code" {
+            // The app is connected (with a live token, if any) from here on:
+            // what follows warns instead of failing.
+            let mut parts = Vec::new();
+            match connect::write_skill(&home, bamboo_gateway::mcp::SKILL) {
+                Ok(_) => parts.push("the Bamboo skill"),
+                Err(e) => warn(format!(
+                    "{} is connected, but the Bamboo skill was not installed: {e:#}",
+                    app.name
+                )),
+            }
+            match hook {
+                Hook::Add(p) => match p.set_hook(&connect::hook_command(&exe)) {
+                    Ok(_) => parts.push("a hook that recalls before every prompt"),
+                    Err(e) => warn(format!(
+                        "{} is connected, but the recall hook was not added: {e:#}",
+                        app.name
+                    )),
+                },
+                Hook::Remove(p) => {
+                    if let Err(e) = p.remove_hook() {
+                        warn(format!("the recall hook was not removed: {e:#}"));
+                    }
+                }
+                Hook::Leave => {}
+            }
+            if !parts.is_empty() {
+                extras = format!(
+                    "{}{}",
+                    if with.is_empty() { " with " } else { ", plus " },
+                    parts.join(" and ")
+                );
+            }
+        }
         println!(
-            "{}: connected{with}. Restart it to load Bamboo. ({})",
+            "{}: connected{with}{extras}. Restart it to load Bamboo. ({})",
             app.name,
             file.display()
         );

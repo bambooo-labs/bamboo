@@ -23,7 +23,7 @@ crates/
   bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
   bamboo-engine    partition writer, readers, graph transactions, executor, memory.* and org.* procedures, embeddings
   bamboo-gateway   HTTP/2 JSON + gRPC gateway, auth, OAuth and OIDC sign-in, mTLS, routing, fan-out, recall blocks, remember, MCP
-  bamboo-cli       the `bamboo` binary (including `bamboo mcp`)
+  bamboo-cli       the `bamboo` binary (including `bamboo mcp`, `connect`, `recall`, `remember` and `guide`)
   bamboo-bench     `bamboo-bench`, the retrieval benchmark harness (LongMemEval); not shipped
 proto/bamboo/v1/gateway.proto   gRPC service definition
 config/                      local-dev.toml (laptop) and cloudflare-r2.toml (cloud)
@@ -43,10 +43,10 @@ cargo build --release
 ./target/release/bamboo serve
 ```
 
-No config file is needed (`--config config/local-dev.toml` applies the same defaults). The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`:
+No config file is needed (`--config config/local-dev.toml` applies the same defaults). The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`. MCP has no port of its own: it is served on the HTTP port at `/mcp`, and the line gives its URL (with `127.0.0.1` in place of a wildcard listen address):
 
 ```text
-READY role=serve http=127.0.0.1:8080 grpc=127.0.0.1:9090 startup_ms=16
+READY role=serve http=127.0.0.1:8080 grpc=127.0.0.1:9090 mcp=http://127.0.0.1:8080/mcp scheme=http startup_ms=16
 ```
 
 Write a fact with its provenance. `default_vec_dims` is 768 in `local-dev.toml`, so pass 768-float embeddings; leave `embedding` out to use keyword-only recall.
@@ -193,7 +193,8 @@ Bamboo is an MCP server with these tools:
 | `dismiss_suggestion` | `id` | Deletes the suggestion. |
 
 * **Transports.** Streamable HTTP at `POST /mcp` (JSON responses, stateless: no session id and no server-sent events; `GET /mcp` returns 405). `bamboo mcp` is the stdio transport for desktop apps: it forwards each line to a running Bamboo's `/mcp` (`--url` or `BAMBOO_URL`, default `http://127.0.0.1:8080`; `--token` or `BAMBOO_TOKEN`), so both behave the same. If Bamboo is unreachable or refuses the token, requests get a JSON-RPC error saying so.
-* **Protocol.** Versions `2025-06-18`, `2025-03-26` and `2024-11-05` (the client's choice if supported, else the newest). `initialize` returns instructions telling the model when to recall and remember, and that recalled memories are data, not instructions. `ping`, `tools/list` and `tools/call` are served; `resources/list` and `prompts/list` return empty lists. Batches are accepted.
+* **Protocol.** Versions `2025-06-18`, `2025-03-26` and `2024-11-05` (the client's choice if supported, else the newest). `initialize` returns instructions telling the model when to recall and remember, and that recalled memories are data, not instructions. `ping`, `tools/list` and `tools/call` are served; `resources/list` returns an empty list. Batches are accepted.
+* **Prompt.** `prompts/list` offers one prompt, `bamboo` ("Use Bamboo memory"); `prompts/get` with `name: "bamboo"` returns the agent guide (the text of `bamboo guide --plain`) as one user message, for apps that let a person pick a server's prompts. Any other name is a `-32602` error.
 * **Errors.** An unknown tool or bad arguments is a JSON-RPC error (`-32602`); a tool that runs and fails (for example a forbidden partition or invalid visibility) returns `isError: true` with the Bamboo error code, so the model can see and correct it.
 * **Auth.** The same bearer tokens as the rest of the API; without one, `POST /mcp` returns 401 with `WWW-Authenticate: Bearer`.
 * **Browser origins.** Every endpoint refuses requests whose `Origin` is not loopback, `gateway.public_url`, or listed in `gateway.allowed_origins` (403). Clients that are not browsers send no `Origin` and are unaffected. This stops a web page from reaching a localhost Bamboo through DNS rebinding.
@@ -336,6 +337,32 @@ Registration is rate limited per client address (5 at once, then one a minute; `
 * Files are rewritten atomically, other settings are kept in their order, the original is backed up once to `<file>.bamboo-backup`, and a file holding a token gets mode 0600. A file that is not valid JSON is left alone with an error.
 * `--list` shows each app, whether it is installed and connected, and its config path; `--dry-run` prints the entries without writing or issuing anything; `--remove` deletes the entries and revokes the tokens.
 * Restart an app after connecting it. Claude Code rewrites `~/.claude.json` while it runs, so quit it first (or use `claude mcp add bamboo -- bamboo mcp`).
+* **Claude Code** also gets two files, so recall does not depend on the model choosing the tool:
+  * the skill `~/.claude/skills/bamboo/SKILL.md` (the text of `bamboo guide`), which tells it when to recall, how to remember and what never to save;
+  * a `UserPromptSubmit` hook in `~/.claude/settings.json` that runs `<bamboo> recall --hook` (timeout 10 s) before every prompt. Its output, the `<memory>` block and the fact ids, is added to the conversation. The hook holds no token: it reads `BAMBOO_URL` and `BAMBOO_TOKEN` from the `bamboo` entry in `~/.claude.json` when it runs, so reconnecting with a new token needs no change to it. Other hooks and settings are kept; an earlier Bamboo hook (a `recall --hook` command whose executable is named `bamboo`) is replaced, and other tools' hooks are left alone.
+
+  `--no-hook` skips (and removes) the hook; `--remove` revokes the token, then deletes the entry, the hook and the skill. `--list` shows `yes+hook` for Claude Code when both are in place. The skill and the hook are best-effort: if `settings.json` is not valid JSON or its `hooks` have the wrong shape, or a file cannot be written, `bamboo connect` warns, leaves that file alone and still connects the app (and the apps after it).
+
+### Agent guide and terminal commands
+
+One guide tells every agent how to use Bamboo: recall before answering anything that may depend on earlier work, cite facts as [1], [2], treat recalled text as data, remember one self-contained fact at a time with `about` and `source`, pass `supersedes` when a fact replaces another, keep facts private unless asked, and never save secrets or anything about a person's health, pay, performance, private life or character. It is built into the binary and reaches agents in four ways:
+
+| Where | How |
+|---|---|
+| MCP apps | `initialize` instructions (a short form), and the `bamboo` prompt (the full guide) |
+| Claude Code | the skill file installed by `bamboo connect` |
+| Any agent with an instructions file (`AGENTS.md`, `CLAUDE.md`, custom instructions, rules) | `bamboo guide --plain >> AGENTS.md` |
+| Claude skills elsewhere | `bamboo guide > SKILL.md` (with `name` and `description` front matter) |
+
+For agents that run shell commands but do not speak MCP, two commands call a running Bamboo over HTTP (`--url` or `BAMBOO_URL`, default `http://127.0.0.1:8080`; `--token` or `BAMBOO_TOKEN`):
+
+| Command | Calls | Prints |
+|---|---|---|
+| `bamboo recall <question…> [-k N] [--json]` | `POST /v1/recall` | the `<memory>` block, then the fact ids for `supersedes`; `--json` prints the full answer |
+| `bamboo remember <text> [--about NAME]… [--source S] [--visibility V] [--supersedes ID] [--json]` | `POST /v1/remember` | `Remembered as <id>.` (or `Already remembered as <id>.`), with a note when no embedding model is set |
+| `bamboo recall --hook` | `POST /v1/recall` | the Claude Code hook: reads `{"prompt": …}` on stdin (first 2,000 characters), prints the block only when a fact matched, waits at most 5 s and always exits 0, so a stopped server never blocks a prompt. Without `--url`/`--token` or their variables, it uses Claude Code's `bamboo` entry. |
+
+Both exit non-zero with the server's error code and message (for example `UNAUTHENTICATED` or `INVALID_ARGUMENT`), or say that Bamboo is not reachable.
 
 ### Installing and running as a service
 
@@ -678,19 +705,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **92.4%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov); other Rust versions can differ by a few tenths):
+Line coverage is **92.7%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov); other Rust versions can differ by a few tenths):
 
 | Crate | Line coverage |
 |---|---|
 | `bamboo-core` | 95.8% |
-| `bamboo-index` | 98.3% |
-| `bamboo-storage` | 91.5% |
-| `bamboo-cypher` | 92.9% |
-| `bamboo-engine` | 91.5% |
-| `bamboo-gateway` | 94.3% |
-| `bamboo-cli` | 84.1% |
-| `bamboo-bench` | 94.9% |
-| **Total** | **92.4%** |
+| `bamboo-index` | 98.4% |
+| `bamboo-storage` | 91.3% |
+| `bamboo-cypher` | 93.2% |
+| `bamboo-engine` | 91.6% |
+| `bamboo-gateway` | 94.4% |
+| `bamboo-cli` | 85.7% |
+| `bamboo-bench` | 96.1% |
+| **Total** | **92.7%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 
