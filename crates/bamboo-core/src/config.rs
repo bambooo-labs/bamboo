@@ -1125,6 +1125,9 @@ pub struct GatewayConfig {
     pub allow_anonymous_remote: bool,
     #[serde(default)]
     pub tokens: Vec<TokenConfig>,
+    /// How long a console session from a password sign-in lasts, in hours.
+    #[serde(default = "default_session_hours")]
+    pub session_hours: u64,
     /// gRPC endpoints of stateless readers (disaggregated mode).
     #[serde(default)]
     pub reader_endpoints: Vec<String>,
@@ -1247,6 +1250,10 @@ fn default_http() -> String {
 fn default_grpc() -> String {
     "127.0.0.1:9090".into()
 }
+fn default_session_hours() -> u64 {
+    12
+}
+
 fn default_anon() -> String {
     "local".into()
 }
@@ -1261,6 +1268,7 @@ impl Default for GatewayConfig {
             anonymous_admin: true,
             allow_anonymous_remote: false,
             tokens: Vec::new(),
+            session_hours: default_session_hours(),
             reader_endpoints: Vec::new(),
             advertise_endpoint: String::new(),
             engine_token: String::new(),

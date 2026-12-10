@@ -6,6 +6,7 @@
 //! * [`cache`]       — foyer L1 RAM / L2 NVMe `DbCache`
 //! * [`db`]          — SlateDB writer, reader, compactor, GC wrappers
 //! * [`tokens`]      — issued access tokens in `_catalog/tokens/`
+//! * [`users`]       — people (password hashes, roles) and console sessions
 //! * [`oauth`]       — OAuth clients and one-time codes in `_catalog/oauth/`
 //! * [`lease`]       — `_catalog/leases/<partition>.json` epoch fencing
 //! * [`conformance`] — 8-check backend conformance runner
@@ -24,6 +25,7 @@ pub mod db;
 pub mod lease;
 pub mod oauth;
 pub mod tokens;
+pub mod users;
 
 pub use slatedb;
 pub use slatedb::object_store;

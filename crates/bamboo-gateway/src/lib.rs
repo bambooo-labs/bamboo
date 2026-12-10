@@ -12,6 +12,7 @@
 //! * [`mcp`]    — Model Context Protocol tools `recall` and `remember`
 //! * [`tls`]    — built-in HTTPS
 //! * [`oauth`]  — OAuth 2.1 sign-in for remote MCP clients
+//! * [`users`]  — people, password sign-in and console sessions
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -35,6 +36,7 @@ pub mod router;
 pub mod service;
 pub mod suggest;
 pub mod tls;
+pub mod users;
 
 /// Generated protobuf/gRPC types for `bamboo.v1`.
 #[allow(clippy::all, clippy::pedantic, missing_docs, unreachable_pub)]

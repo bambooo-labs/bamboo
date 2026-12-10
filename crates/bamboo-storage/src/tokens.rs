@@ -42,6 +42,16 @@ pub struct TokenRecord {
     /// Partitions the token may use (empty = all).
     #[serde(default)]
     pub partitions: Vec<String>,
+    /// Writes are refused (a read-only person's token, or one made read-only).
+    #[serde(default)]
+    pub read_only: bool,
+    /// The audit trail only.
+    #[serde(default)]
+    pub auditor: bool,
+    /// The person (username) this agent token belongs to: it works only
+    /// while they are enabled, and never with wider scopes than theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     /// Hex SHA-256 of the secret part.
     pub secret_sha256: String,
     pub created_at: String,
@@ -65,6 +75,9 @@ pub struct NewToken {
     pub company: bool,
     pub admin: bool,
     pub partitions: Vec<String>,
+    pub read_only: bool,
+    pub auditor: bool,
+    pub owner: Option<String>,
 }
 
 /// A freshly issued token: `token` is shown once and never again.
@@ -74,7 +87,7 @@ pub struct IssuedToken {
     pub record: TokenRecord,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -109,7 +122,7 @@ pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
             == 0
 }
 
-fn validate_label(kind: &str, s: &str) -> Result<()> {
+pub(crate) fn validate_label(kind: &str, s: &str) -> Result<()> {
     let ok = !s.is_empty()
         && s.len() <= 64
         && s.chars()
@@ -167,6 +180,9 @@ impl TokenStore {
             company: nt.company,
             admin: nt.admin,
             partitions: nt.partitions,
+            read_only: nt.read_only,
+            auditor: nt.auditor,
+            owner: nt.owner,
             secret_sha256: hash_secret(&secret),
             created_at: format_micros(now_micros()),
             revoked_at: None,
@@ -258,6 +274,17 @@ impl TokenStore {
         Err(BambooError::Unavailable(format!(
             "token `{id}` is being changed concurrently"
         )))
+    }
+
+    /// Revoke every active token that belongs to `owner` (a person).
+    pub async fn revoke_owned(&self, owner: &str) -> Result<Vec<TokenRecord>> {
+        let mut out = Vec::new();
+        for r in self.list().await? {
+            if r.is_active() && r.owner.as_deref() == Some(owner) {
+                out.push(self.revoke(&r.id).await?);
+            }
+        }
+        Ok(out)
     }
 
     /// The active record for `token`, or `None` if it is unknown, wrong or
@@ -354,6 +381,38 @@ mod tests {
             s.revoke("nope").await,
             Err(BambooError::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_persons_tokens_are_revoked_together() {
+        let s = store();
+        for (name, owner) in [
+            ("a1", Some("ana")),
+            ("a2", Some("ana")),
+            ("b1", Some("ben")),
+            ("x", None),
+        ] {
+            s.create(NewToken {
+                name: name.into(),
+                owner: owner.map(str::to_string),
+                read_only: owner == Some("ben"),
+                ..NewToken::default()
+            })
+            .await
+            .unwrap();
+        }
+        let gone = s.revoke_owned("ana").await.unwrap();
+        assert_eq!(gone.len(), 2);
+        let active: Vec<_> = s
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.is_active())
+            .collect();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().any(|r| r.name == "b1" && r.read_only));
+        assert!(s.revoke_owned("ana").await.unwrap().is_empty());
     }
 
     #[tokio::test]

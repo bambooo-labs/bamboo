@@ -288,6 +288,10 @@ pub struct NewTokenBody {
     pub admin: bool,
     #[serde(default)]
     pub partitions: Vec<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub auditor: bool,
 }
 
 fn store(st: &AppState) -> Result<&bamboo_storage::tokens::TokenStore> {
@@ -333,6 +337,9 @@ pub async fn create_token(st: &AppState, caller: &Caller, body: NewTokenBody) ->
             company: body.company,
             admin: body.admin,
             partitions: body.partitions,
+            read_only: body.read_only,
+            auditor: body.auditor,
+            owner: None,
         })
         .await?;
     let r = issued.record;

@@ -88,6 +88,8 @@ impl GrpcService {
                         company: p.company,
                         admin: p.admin,
                         inherited: Default::default(),
+                        read_only: p.read_only,
+                        auditor: p.auditor,
                     },
                     partitions: None,
                 })
@@ -417,6 +419,7 @@ mod tests {
             teams: vec!["sre".into()],
             company: true,
             admin: false,
+            ..pb::Principal::default()
         })
     }
 

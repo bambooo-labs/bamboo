@@ -253,11 +253,11 @@ impl Default for AuditFilter {
     }
 }
 
-/// Whether `scope` may see `rec`: administrators see every entry, anyone
+/// Whether `scope` may see `rec`: administrators and auditors see every entry, anyone
 /// else only writes made for them (never the server's maintenance, whatever
 /// the principal is called).
 pub fn can_read(scope: &ScopeSet, rec: &AuditRecord) -> bool {
-    scope.admin || (!rec.maintenance && rec.actor == scope.principal)
+    scope.admin || scope.auditor || (!rec.maintenance && rec.actor == scope.principal)
 }
 
 /// Keys read per page while listing: the first page holds `limit` keys, at
@@ -272,7 +272,7 @@ const PAGE: usize = 256;
 /// than `f.since`, so the cost depends on how far back the answer lies, not
 /// on the size of the trail. Scans are charged to `kv`'s budget, if any.
 pub async fn list(kv: &dyn KvRead, scope: &ScopeSet, f: &AuditFilter) -> Result<Vec<AuditRecord>> {
-    let by_actor = match (&f.actor, scope.admin) {
+    let by_actor = match (&f.actor, scope.admin || scope.auditor) {
         (Some(a), false) if *a != scope.principal => return Ok(Vec::new()),
         (_, false) => Some(scope.principal.as_str()),
         // `system` also names maintenance entries, which have no index.

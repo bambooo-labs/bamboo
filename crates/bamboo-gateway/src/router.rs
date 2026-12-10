@@ -165,6 +165,8 @@ impl Router {
                 teams: caller.scope.teams.iter().cloned().collect(),
                 company: caller.scope.company,
                 admin: caller.scope.admin,
+                read_only: caller.scope.read_only,
+                auditor: caller.scope.auditor,
             }),
         };
         let mut request = tonic::Request::new(req);

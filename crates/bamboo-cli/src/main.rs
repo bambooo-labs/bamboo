@@ -318,6 +318,78 @@ enum Cmd {
         #[command(subcommand)]
         cmd: TokenCmd,
     },
+    /// Add, list, disable and reset people who sign in with a password.
+    User {
+        #[command(subcommand)]
+        cmd: UserCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum UserCmd {
+    /// Add a person. Prompts for the password (or reads one line from
+    /// stdin with `--password-stdin`).
+    Add {
+        #[command(flatten)]
+        src: Source,
+        /// Username: the sign-in name and the principal their memory is owned by.
+        name: String,
+        /// admin, member, read-only or auditor.
+        #[arg(long, default_value = "member", value_parser = parse_role)]
+        role: bamboo_core::Role,
+        /// Team the person belongs to (repeatable).
+        #[arg(long = "team", value_name = "TEAM")]
+        teams: Vec<String>,
+        /// May read and publish `company` memory.
+        #[arg(long)]
+        company: bool,
+        /// Name shown in the console (default: the username).
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Read the password from the first line of stdin instead of prompting.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// List people.
+    List {
+        #[command(flatten)]
+        src: Source,
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a person signing in, end their sessions and stop their tokens.
+    Disable {
+        #[command(flatten)]
+        src: Source,
+        name: String,
+    },
+    /// Let a disabled person sign in again.
+    Enable {
+        #[command(flatten)]
+        src: Source,
+        name: String,
+    },
+    /// Set a new password (clears a lockout and ends their sessions).
+    ResetPassword {
+        #[command(flatten)]
+        src: Source,
+        name: String,
+        /// Read the password from the first line of stdin instead of prompting.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Revoke every token of a person at once.
+    RevokeTokens {
+        #[command(flatten)]
+        src: Source,
+        name: String,
+    },
+}
+
+fn parse_role(s: &str) -> std::result::Result<bamboo_core::Role, String> {
+    bamboo_core::Role::parse(s)
+        .ok_or_else(|| format!("unknown role `{s}`: use admin, member, read-only or auditor"))
 }
 
 #[derive(Subcommand, Debug)]
@@ -343,6 +415,9 @@ enum TokenCmd {
         /// Limit the token to these partitions (repeatable; default all).
         #[arg(long = "partition", value_name = "PARTITION")]
         partitions: Vec<String>,
+        /// Reads only: every write is refused.
+        #[arg(long)]
+        read_only: bool,
     },
     /// List tokens (active ones; `--all` includes revoked).
     List {
@@ -915,6 +990,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Token { cmd } => token(cmd).await,
+        Cmd::User { cmd } => user(cmd).await,
         Cmd::Reembed {
             src,
             partition,
@@ -1486,6 +1562,9 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
                     company: a.company,
                     admin: false,
                     partitions: Vec::new(),
+                    read_only: false,
+                    auditor: false,
+                    owner: None,
                 })
                 .await?;
             Some(issued.token)
@@ -1575,6 +1654,7 @@ async fn token(cmd: TokenCmd) -> Result<()> {
             company,
             admin,
             partitions,
+            read_only,
             ..
         } => {
             for p in &partitions {
@@ -1590,6 +1670,9 @@ async fn token(cmd: TokenCmd) -> Result<()> {
                     company,
                     admin,
                     partitions,
+                    read_only,
+                    auditor: false,
+                    owner: None,
                 })
                 .await?;
             let r = &issued.record;
@@ -1623,6 +1706,12 @@ async fn token(cmd: TokenCmd) -> Result<()> {
                 if r.admin {
                     scopes.push("admin".into());
                 }
+                if r.read_only {
+                    scopes.push("read-only".into());
+                }
+                if r.auditor {
+                    scopes.push("auditor".into());
+                }
                 if !r.partitions.is_empty() {
                     scopes.push(format!("partitions={}", r.partitions.join(",")));
                 }
@@ -1654,6 +1743,157 @@ async fn token(cmd: TokenCmd) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// A new password: one line of stdin, or typed twice at a prompt.
+fn read_password(from_stdin: bool) -> Result<String> {
+    use std::io::{BufRead, IsTerminal};
+    if from_stdin {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("no terminal to ask for the password; pass it on stdin with --password-stdin");
+    }
+    let first = rpassword::prompt_password("Password: ")?;
+    let again = rpassword::prompt_password("Repeat password: ")?;
+    if first != again {
+        bail!("the passwords do not match");
+    }
+    Ok(first)
+}
+
+async fn user(cmd: UserCmd) -> Result<()> {
+    use bamboo_storage::tokens::TokenStore;
+    use bamboo_storage::users::{NewUser, SessionStore, UserChange, UserStore};
+    let src = match &cmd {
+        UserCmd::Add { src, .. }
+        | UserCmd::List { src, .. }
+        | UserCmd::Disable { src, .. }
+        | UserCmd::Enable { src, .. }
+        | UserCmd::ResetPassword { src, .. }
+        | UserCmd::RevokeTokens { src, .. } => src,
+    };
+    let cfg = load(src, &Listen::default())?;
+    let os = build_object_store(&cfg.storage)?.store;
+    let users = UserStore::new(os.clone());
+    let sessions = SessionStore::new(os.clone());
+    let tokens = TokenStore::new(os);
+    let switch = |disabled: bool| UserChange {
+        disabled: Some(disabled),
+        ..UserChange::default()
+    };
+    match cmd {
+        UserCmd::Add {
+            name,
+            role,
+            teams,
+            company,
+            display_name,
+            password_stdin,
+            ..
+        } => {
+            bamboo_storage::users::validate_username(&name)?;
+            if users.get(&name).await?.is_some() {
+                bail!("user `{name}` already exists");
+            }
+            let password = read_password(password_stdin)?;
+            let u = users
+                .create(NewUser {
+                    username: name,
+                    display_name,
+                    role,
+                    teams,
+                    company,
+                    password,
+                })
+                .await?;
+            eprintln!(
+                "Added `{}` ({}). They can sign in to the admin console with their username and password.",
+                u.username, u.role
+            );
+        }
+        UserCmd::List { json, .. } => {
+            let list = users.list().await?;
+            if json {
+                let rows: Vec<_> = list.iter().map(|u| u.summary()).collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            println!(
+                "{:<20}  {:<24}  {:<10}  {:<24}  STATUS",
+                "USERNAME", "NAME", "ROLE", "TEAMS"
+            );
+            for u in &list {
+                let s = u.summary();
+                let mut teams = u.teams.join(",");
+                if u.company {
+                    teams = if teams.is_empty() {
+                        "company".into()
+                    } else {
+                        format!("{teams},company")
+                    };
+                }
+                let status = if u.disabled {
+                    "disabled"
+                } else if s.locked {
+                    "locked"
+                } else {
+                    "active"
+                };
+                println!(
+                    "{:<20}  {:<24}  {:<10}  {:<24}  {status}",
+                    u.username,
+                    u.display_name,
+                    u.role.as_str(),
+                    teams
+                );
+            }
+            if list.is_empty() {
+                eprintln!("no people yet; add one with `bamboo user add <name>`");
+            }
+        }
+        UserCmd::Disable { name, .. } => {
+            users.change(&name, &switch(true)).await?;
+            let ended = sessions.end_all(&name).await?.len();
+            eprintln!(
+                "Disabled `{name}` and ended {ended} session(s). Their tokens stop working within 30 seconds."
+            );
+        }
+        UserCmd::Enable { name, .. } => {
+            users.change(&name, &switch(false)).await?;
+            eprintln!("Enabled `{name}`.");
+        }
+        UserCmd::ResetPassword {
+            name,
+            password_stdin,
+            ..
+        } => {
+            if users.get(&name).await?.is_none() {
+                bail!("no user `{name}`");
+            }
+            let password = read_password(password_stdin)?;
+            users.set_password(&name, &password).await?;
+            let ended = sessions.end_all(&name).await?.len();
+            eprintln!("Set a new password for `{name}` and ended {ended} session(s).");
+        }
+        UserCmd::RevokeTokens { name, .. } => {
+            let mut n = 0;
+            for t in tokens.list().await? {
+                if t.is_active()
+                    && (t.owner.as_deref() == Some(name.as_str()) || t.principal == name)
+                {
+                    tokens.revoke(&t.id).await?;
+                    n += 1;
+                }
+            }
+            eprintln!(
+                "Revoked {n} token(s) of `{name}`; gateways stop accepting them within 30 seconds."
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn serve_engine(

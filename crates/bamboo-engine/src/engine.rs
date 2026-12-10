@@ -93,6 +93,38 @@ pub fn classify(query: &str) -> Result<bool> {
     })
 }
 
+/// Roles the engine enforces itself, whoever routed the statement here:
+/// read-only callers never write, and auditors may only read the audit
+/// trail (`CALL memory.audit ... RETURN ...`).
+pub fn check_role(scope: &ScopeSet, stmt: &Statement, writes: bool) -> Result<()> {
+    let writes = writes || matches!(stmt, Statement::Admin(a) if a.is_write());
+    if scope.read_only && writes {
+        return Err(BambooError::Forbidden(
+            "this account is read-only: writes are refused".into(),
+        ));
+    }
+    if scope.auditor && !audit_only(stmt) {
+        return Err(BambooError::Forbidden(
+            "auditors may only read the audit trail (CALL memory.audit ... RETURN ...)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Is `stmt` nothing but `CALL memory.audit(...) [YIELD ...] [RETURN ...]`?
+fn audit_only(stmt: &Statement) -> bool {
+    use bamboo_cypher::ast::Clause;
+    let Statement::Query(q) = stmt else {
+        return false;
+    };
+    let is_audit = |c: &Clause| matches!(c, Clause::Call { name, .. } if Procedure::lookup(name) == Some(Procedure::Audit));
+    match q.clauses.as_slice() {
+        [c] => is_audit(c),
+        [c, Clause::Return(_)] => is_audit(c),
+        _ => false,
+    }
+}
+
 impl Engine {
     pub fn new(cfg: EngineConfig) -> Self {
         Engine {
@@ -415,6 +447,7 @@ impl Engine {
         let schema = self.schema(h).await?;
         let stmt = bamboo_cypher::parse(&req.query)?;
         let plan = plan(&stmt, &self.plan_context(scope, &req, &schema))?;
+        check_role(scope, &stmt, plan.writes)?;
         let mut env = ExecEnv {
             params: req.params.clone(),
             limits: self.cfg.limits.clone(),

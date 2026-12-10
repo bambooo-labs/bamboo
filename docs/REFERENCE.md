@@ -421,11 +421,42 @@ Successful responses look like `{columns, rows, partitions: [{partition, seq}], 
 
 The gRPC service `bamboo.v1.Bamboo` (`ExecuteCypher`, which streams results, `Recall`, `Remember` and `Health`) offers the same operations. See [`proto/bamboo/v1/gateway.proto`](../proto/bamboo/v1/gateway.proto).
 
+### People and password sign-in
+
+People are stored next to tokens, at `_catalog/users/<username>.json`: display name, role, teams, company flag, disabled flag and an Argon2id password hash (PHC string, 16-byte random salt per person). Passwords are never stored or logged; they need at least 12 characters.
+
+```bash
+bamboo user add ana --role member --team sre      # prompts twice; --password-stdin reads one line
+bamboo user list                                  # --json for scripts (never includes hashes)
+bamboo user disable ana                           # also ends her sessions; `enable` undoes it
+bamboo user reset-password ana                    # clears a lockout and ends her sessions
+bamboo user revoke-tokens ana                     # every token she owns or that acts as her
+```
+
+| Role | Scopes |
+|---|---|
+| `admin` | `admin` (everything, `/v1/admin/*`) |
+| `member` | read and write within their teams (and company, if set) |
+| `read-only` | reads within their scopes; the engine refuses every write |
+| `auditor` | `CALL memory.audit ... [RETURN ...]` over the whole trail, nothing else |
+
+Roles travel inside the scope set (`read_only`, `auditor`, also on the internal gRPC principal), so the engine enforces them whichever gateway routed the statement.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /v1/auth/login` `{username, password}` | Starts a console session (`bms_…`) in an `HttpOnly`, `SameSite=Strict` cookie, `Secure` over HTTPS. Unknown person, wrong password, disabled or locked account all get the same `401`. Five failures in a row lock the account for 15 minutes; each address may try 10 times at once, then once every 2 s (`429`) |
+| `POST /v1/auth/logout` | Ends the session and clears the cookie |
+| `GET /v1/auth/me` | Who the request acts as (principal, teams, role, session expiry) |
+| `GET/POST /v1/me/tokens`, `DELETE /v1/me/tokens/{id}` | A signed-in person's own agent tokens: principal = their username, named `<username>.<name>`, teams, company and admin no wider than theirs |
+| `GET/POST /v1/admin/users`, `PATCH /v1/admin/users/{name}`, `POST /v1/admin/users/{name}/password`, `DELETE /v1/admin/users/{name}/tokens` | Administrators: list, add, change role / teams / display name / disabled, reset a password, revoke all of a person's tokens. An administrator cannot disable or demote themselves |
+
+Sessions are stored hashed at `_catalog/sessions/<id>.json` and last `gateway.session_hours` (default 12). A token whose `owner` (or principal) is a person stops working while that person is disabled, and is narrowed on every lookup to the person's current role and teams; gateways cache people and sessions for 30 s. Tokens issued by OAuth sign-in keep the signer's read-only and auditor limits.
+
 ### Admin console
 
 Open `http://127.0.0.1:8080/admin` (the `admin=` URL that `bamboo serve` prints). It is part of the binary: plain HTML, CSS and JavaScript with no build step, no web fonts and nothing loaded from other sites, served with a strict Content-Security-Policy (`script-src 'self'`, no inline code, `frame-ancestors 'none'`) and `Cache-Control: no-store`. Stored text is always shown as text, never as HTML.
 
-* **Signing in.** In single-user mode the console opens straight away. With `--require-token`, paste an administrator token (`bamboo token create ops --admin`); it is kept in the browser tab's session storage and sent only to this server. Tokens that are not admin tokens are refused with `403`.
+* **Signing in.** In single-user mode the console opens straight away. With `--require-token`, sign in with a username and password (see [People and password sign-in](#people-and-password-sign-in); the console page for this is not finished yet), or paste an administrator token (`bamboo token create ops --admin`); it is kept in the browser tab's session storage and sent only to this server. Tokens that are not admin tokens are refused with `403`.
 * **Overview.** Health, version, uptime, storage (credentials hidden), embeddings, the MCP URL, request and error counters with a live chart (refreshed every 5 s while the page is open), counts of current and replaced memories, subjects, sources, open conflicts and active tokens, the most remembered subjects and the latest writes.
 * **Memories.** Browse 50 at a time (newest first, then *Load more*), filter by words, subject, owner and visibility, include replaced versions, and look at memory as of a past time. *Recall test* runs `POST /v1/recall` and shows each fact's score, how it was found (`bm25`, `vector`, `graph`) and the exact block an agent receives. A memory's panel shows its subjects, sources, history (`SUPERSEDES`, up to 3 hops), conflicts and audit entries; it can be replaced with a new version (history kept) or deleted (`DETACH DELETE`, after typing `delete`).
 * **Graph.** Memories (blue), subjects (green), sources (amber) and their links (`ABOUT`, `FROM`, `SUPERSEDES` dashed, `CONFLICTS_WITH` red), drawn with a force layout. It loads the 50 newest memories by default (10, 25, 100 or 200 on request) with everything linked to them; *Focus on a subject* loads the memories about matching subjects instead, and *Include replaced* adds old versions. Hover to highlight a node's neighbours, click for its links, double-click a subject or source to load more memories about it, drag to move, scroll to zoom. The settings stay in the URL (`#/graph?subject=vault&limit=10`).
