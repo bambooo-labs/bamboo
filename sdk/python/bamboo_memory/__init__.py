@@ -31,7 +31,7 @@ __all__ = [
     "DEFAULT_URL",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 DEFAULT_URL = "http://127.0.0.1:8080"
 
