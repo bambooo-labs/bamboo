@@ -964,6 +964,204 @@ fn connect_registers_apps_that_work() {
 }
 
 #[test]
+fn claude_code_gets_the_skill_and_a_recall_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(
+        home.join(".claude/settings.json"),
+        r#"{"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]}}"#,
+    )
+    .unwrap();
+    let storage = format!("file://{}", dir.path().join("d").display());
+    let mut cmd = clean_cmd(&[
+        "serve",
+        "--require-token",
+        "--http",
+        "127.0.0.1:0",
+        "--grpc",
+        "127.0.0.1:0",
+    ]);
+    cmd.args(["--storage", &storage]);
+    let serve = start_ready(cmd);
+    let url = format!("http://{}", serve.http);
+    let run = |args: &[&str], env: &[(&str, &str)], stdin: &str| {
+        let mut c = clean_cmd(args);
+        c.env("HOME", &home)
+            .env_remove("BAMBOO_URL")
+            .env_remove("BAMBOO_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let mut child = c.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let ok = |out: std::process::Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let guide = ok(run(&["guide"], &[], ""));
+    assert!(guide.starts_with("---\nname: bamboo\n"), "{guide}");
+    let plain = ok(run(&["guide", "--plain"], &[], ""));
+    assert!(plain.starts_with("# Bamboo memory"), "{plain}");
+
+    let out = ok(run(
+        &[
+            "connect",
+            "--app",
+            "claude-code",
+            "--tokens",
+            "always",
+            "--url",
+            &url,
+            "--storage",
+            &storage,
+        ],
+        &[],
+        "",
+    ));
+    assert!(
+        out.contains("Claude Code: connected")
+            && out.contains("a hook that recalls before every prompt"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join(".claude/skills/bamboo/SKILL.md")).unwrap(),
+        guide
+    );
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(settings["model"], "opus");
+    assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["command"], "true");
+    let hook = settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(hook.ends_with("bamboo recall --hook"), "{hook}");
+    assert!(!hook.contains("bmb_"), "the hook holds no token");
+    let entry: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    let token = entry["mcpServers"]["bamboo"]["env"]["BAMBOO_TOKEN"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let listed = ok(run(&["connect", "--list", "--app", "claude-code"], &[], ""));
+    assert!(listed.contains("yes+hook"), "{listed}");
+
+    // Terminal commands: the server wants a token.
+    let refused = run(&["remember", "nope"], &[("BAMBOO_URL", &url)], "");
+    assert!(!refused.status.success());
+    let auth = [
+        ("BAMBOO_URL", url.as_str()),
+        ("BAMBOO_TOKEN", token.as_str()),
+    ];
+    let saved = ok(run(
+        &[
+            "remember",
+            "The checkout-api timeout is 30 seconds since INC-1234.",
+            "--about",
+            "checkout-api",
+            "--source",
+            "ticket://INC-1234",
+        ],
+        &auth,
+        "",
+    ));
+    assert!(saved.starts_with("Remembered as "), "{saved}");
+    let recalled = ok(run(&["recall", "checkout-api", "timeout"], &auth, ""));
+    assert!(
+        recalled.contains("[1] The checkout-api timeout is 30 seconds")
+            && recalled.contains("Fact ids (for `supersedes`): [1] "),
+        "{recalled}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&ok(run(&["recall", "checkout-api", "--json"], &auth, ""))).unwrap();
+    assert_eq!(json["facts"][0]["sources"][0], "ticket://INC-1234");
+
+    // The hook, run the way Claude Code runs it: by the shell, with the
+    // prompt on stdin and no Bamboo variables; URL and token come from the
+    // Claude Code entry.
+    let shell = |stdin: &str| {
+        let mut child = Command::new("sh")
+            .args(["-c", &hook])
+            .env("HOME", &home)
+            .env_remove("BAMBOO_URL")
+            .env_remove("BAMBOO_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        ok(child.wait_with_output().unwrap())
+    };
+    let block = shell(r#"{"session_id": "s", "prompt": "what is the checkout-api timeout?"}"#);
+    assert!(
+        block.contains("30 seconds") && block.contains("<memory"),
+        "{block}"
+    );
+    assert_eq!(shell(r#"{"prompt": "zzqx"}"#), "", "no match, no output");
+    assert_eq!(shell("not json"), "");
+
+    // --no-hook takes the hook out and keeps the skill; --remove takes both.
+    ok(run(
+        &[
+            "connect",
+            "--app",
+            "claude-code",
+            "--tokens",
+            "never",
+            "--no-hook",
+            "--url",
+            &url,
+            "--storage",
+            &storage,
+        ],
+        &[],
+        "",
+    ));
+    assert!(!std::fs::read_to_string(home.join(".claude/settings.json"))
+        .unwrap()
+        .contains("recall --hook"));
+    assert!(home.join(".claude/skills/bamboo/SKILL.md").is_file());
+    let out = ok(run(
+        &[
+            "connect",
+            "--app",
+            "claude-code",
+            "--remove",
+            "--storage",
+            &storage,
+        ],
+        &[],
+        "",
+    ));
+    assert!(out.contains("Claude Code: removed"), "{out}");
+    assert!(!home.join(".claude/skills/bamboo").exists());
+    drop(serve);
+}
+
+#[test]
 fn service_install_writes_a_unit_that_runs() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");

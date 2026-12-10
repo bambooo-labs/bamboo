@@ -7,6 +7,13 @@
 //! shell's PATH). The original file is backed up once to
 //! `<file>.bamboo-backup`, other settings are kept in order, and files that
 //! hold a token are written with mode 0600.
+//!
+//! Claude Code also gets two things MCP alone cannot give it: the skill file
+//! `~/.claude/skills/bamboo/SKILL.md` (how to use the memory), and a
+//! `UserPromptSubmit` hook in `~/.claude/settings.json` that runs
+//! `bamboo recall --hook` before every prompt, so recall happens whether or
+//! not the model thinks to call the tool. The hook holds no token: it reads
+//! the URL and token from Claude Code's MCP entry when it runs.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Map, Value as J};
@@ -219,6 +226,39 @@ impl Pending {
         Ok(removed)
     }
 
+    /// Add Bamboo's `UserPromptSubmit` hook running `command`, replacing an
+    /// earlier one, and write the file (Claude Code settings only).
+    pub fn set_hook(mut self, command: &str) -> Result<PathBuf> {
+        let hooks = self.servers()?;
+        strip_hooks(hooks);
+        let groups = hooks
+            .entry("UserPromptSubmit")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .context("`hooks.UserPromptSubmit` is not a list")?;
+        groups.push(json!({"hooks": [{
+            "type": "command",
+            "command": command,
+            "timeout": HOOK_TIMEOUT_SECS,
+        }]}));
+        self.finish(false)
+    }
+
+    /// Remove Bamboo's hook (if present) and write the file.
+    pub fn remove_hook(mut self) -> Result<bool> {
+        let hooks = self.servers()?;
+        let removed = strip_hooks(hooks);
+        if hooks.is_empty() {
+            if let Some(o) = self.cfg.as_object_mut() {
+                o.remove(self.key);
+            }
+        }
+        if removed {
+            self.finish(false)?;
+        }
+        Ok(removed)
+    }
+
     fn finish(&mut self, private: bool) -> Result<PathBuf> {
         use std::io::Write;
         let backup = PathBuf::from(format!("{}.bamboo-backup", self.file.display()));
@@ -291,6 +331,132 @@ pub fn current(app: &App, home: &Path, macos: bool) -> Option<J> {
         .get(app.key)?
         .get(SERVER_NAME)
         .cloned()
+}
+
+/// Arguments of the Claude Code hook command (after the executable).
+pub const HOOK_ARGS: &str = "recall --hook";
+
+/// Seconds Claude Code lets the hook run.
+pub const HOOK_TIMEOUT_SECS: u64 = 10;
+
+/// Claude Code's user skill file for Bamboo.
+pub fn skill_path(home: &Path) -> PathBuf {
+    home.join(".claude/skills")
+        .join(SERVER_NAME)
+        .join("SKILL.md")
+}
+
+/// Claude Code's user settings, which hold hooks.
+pub fn settings_path(home: &Path) -> PathBuf {
+    home.join(".claude/settings.json")
+}
+
+/// The hook command: `<exe> recall --hook`, quoted for the shell when the
+/// path needs it.
+pub fn hook_command(exe: &str) -> String {
+    let plain = !exe.is_empty()
+        && exe
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@".contains(c));
+    let exe = if plain {
+        exe.to_string()
+    } else {
+        format!("'{}'", exe.replace('\'', "'\\''"))
+    };
+    format!("{exe} {HOOK_ARGS}")
+}
+
+fn is_bamboo_hook(h: &J) -> bool {
+    h.get("command")
+        .and_then(J::as_str)
+        .is_some_and(|c| c.trim_end().ends_with(&format!(" {HOOK_ARGS}")))
+}
+
+/// Check Claude Code's settings and open their temporary file.
+pub fn prepare_settings(home: &Path) -> Result<Pending> {
+    let p = prepare_file(settings_path(home), "hooks")?;
+    if p.cfg
+        .pointer("/hooks/UserPromptSubmit")
+        .is_some_and(|v| !v.is_array())
+    {
+        bail!(
+            "`hooks.UserPromptSubmit` in {} is not a list; fix it, then run again",
+            p.file.display()
+        );
+    }
+    Ok(p)
+}
+
+/// Remove Bamboo's hooks from a `hooks` object; drops groups and the event
+/// list when they end up empty. Returns whether anything was removed.
+fn strip_hooks(hooks: &mut Map<String, J>) -> bool {
+    let Some(J::Array(groups)) = hooks.get_mut("UserPromptSubmit") else {
+        return false;
+    };
+    let mut removed = false;
+    groups.retain_mut(|g| {
+        let Some(J::Array(list)) = g.get_mut("hooks") else {
+            return true;
+        };
+        let before = list.len();
+        list.retain(|h| !is_bamboo_hook(h));
+        removed |= list.len() != before;
+        !(list.is_empty() && before > 0)
+    });
+    if groups.is_empty() {
+        hooks.remove("UserPromptSubmit");
+    }
+    removed
+}
+
+/// Install the skill file. Returns its path.
+pub fn write_skill(home: &Path, text: &str) -> Result<PathBuf> {
+    let path = skill_path(home);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
+/// Remove the skill file (and its folder when empty). Returns whether it
+/// was there.
+pub fn remove_skill(home: &Path) -> Result<bool> {
+    let path = skill_path(home);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+/// Remove Bamboo's hook from Claude Code's settings. Returns whether there
+/// was one.
+pub fn remove_hook(home: &Path) -> Result<bool> {
+    if !settings_path(home).is_file() {
+        return Ok(false);
+    }
+    prepare_settings(home)?.remove_hook()
+}
+
+/// Whether Claude Code's settings hold Bamboo's hook.
+pub fn has_hook(home: &Path) -> bool {
+    read_config(&settings_path(home))
+        .ok()
+        .and_then(|c| c.pointer("/hooks/UserPromptSubmit").cloned())
+        .and_then(|g| g.as_array().cloned())
+        .is_some_and(|groups| {
+            groups.iter().any(|g| {
+                g.get("hooks")
+                    .and_then(J::as_array)
+                    .is_some_and(|l| l.iter().any(is_bamboo_hook))
+            })
+        })
 }
 
 /// The URL apps should use for a server listening on `listen`.
@@ -450,6 +616,99 @@ mod tests {
             assert!(prepare(&cursor, home.path(), false).is_err(), "{bad}");
             assert!(!PathBuf::from(format!("{}.bamboo-tmp", file.display())).exists());
         }
+    }
+
+    #[test]
+    fn claude_code_hook_is_added_replaced_and_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        assert!(!has_hook(h));
+        assert!(!remove_hook(h).unwrap(), "no settings file yet");
+        let file = settings_path(h);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            r#"{"model": "opus", "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}],
+                "UserPromptSubmit": [
+                    {"hooks": [{"type": "command", "command": "date"}, {"type": "command", "command": "/old/bamboo recall --hook"}]},
+                    {"hooks": [{"type": "command", "command": "/older/bamboo recall --hook"}]}
+                ]}}"#,
+        )
+        .unwrap();
+        assert!(has_hook(h));
+
+        let cmd = hook_command("/opt/homebrew/bin/bamboo");
+        assert_eq!(cmd, "/opt/homebrew/bin/bamboo recall --hook");
+        prepare_settings(h).unwrap().set_hook(&cmd).unwrap();
+        let v: J = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v["model"], "opus");
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
+        assert_eq!(
+            v["hooks"]["UserPromptSubmit"],
+            json!([
+                {"hooks": [{"type": "command", "command": "date"}]},
+                {"hooks": [{"type": "command", "command": cmd, "timeout": HOOK_TIMEOUT_SECS}]}
+            ]),
+            "earlier Bamboo hooks are replaced, other hooks kept"
+        );
+        // Running it again changes nothing.
+        prepare_settings(h).unwrap().set_hook(&cmd).unwrap();
+        let again: J = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(again, v);
+
+        assert!(remove_hook(h).unwrap());
+        assert!(!remove_hook(h).unwrap());
+        assert!(!has_hook(h));
+        let v: J = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            v["hooks"]["UserPromptSubmit"],
+            json!([{"hooks": [{"type": "command", "command": "date"}]}])
+        );
+
+        // A settings file with only our hook ends up without `hooks`.
+        std::fs::write(&file, "{}").unwrap();
+        prepare_settings(h).unwrap().set_hook(&cmd).unwrap();
+        assert!(remove_hook(h).unwrap());
+        let v: J = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v, json!({}));
+
+        for bad in [r#"{"hooks": []}"#, r#"{"hooks": {"UserPromptSubmit": {}}}"#] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(prepare_settings(h).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hook_commands_are_quoted_for_the_shell() {
+        assert_eq!(
+            hook_command("/Users/a b/bin/bamboo"),
+            "'/Users/a b/bin/bamboo' recall --hook"
+        );
+        assert_eq!(
+            hook_command("/it's/bamboo"),
+            r"'/it'\''s/bamboo' recall --hook"
+        );
+        assert_eq!(hook_command(""), "'' recall --hook");
+    }
+
+    #[test]
+    fn skill_file_is_written_and_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        assert!(!remove_skill(h).unwrap());
+        let p = write_skill(h, "---\nname: bamboo\n---\n").unwrap();
+        assert!(p.ends_with(".claude/skills/bamboo/SKILL.md"));
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "---\nname: bamboo\n---\n"
+        );
+        assert!(remove_skill(h).unwrap());
+        assert!(!p.parent().unwrap().exists(), "the empty folder goes too");
+        assert!(
+            h.join(".claude/skills").is_dir(),
+            "other skills are untouched"
+        );
     }
 
     #[test]
