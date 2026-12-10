@@ -72,6 +72,10 @@ fn start_serve(cfg: &std::path::Path) -> (Serve, Duration) {
         .find_map(|kv| kv.strip_prefix("http="))
         .unwrap()
         .to_string();
+    assert!(
+        ready.contains(&format!(" mcp=http://{http}/mcp ")),
+        "the READY line names the MCP URL: {ready}"
+    );
     (Serve { child, http }, started.elapsed())
 }
 
@@ -193,6 +197,14 @@ fn serve_starts_and_recalls_in_under_two_seconds() {
     );
     assert_eq!(again["deduplicated"], serde_json::json!(true));
     assert_eq!(again["rows"], created["rows"]);
+    // MCP answers at the URL the READY line printed.
+    let (s, tools) = post(
+        &serve.http,
+        "/mcp",
+        &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    );
+    assert_eq!(s, 200, "{tools}");
+    assert_eq!(tools["result"]["tools"][0]["name"], "recall");
     drop(serve);
 
     // `inspect` decodes keys read-only.

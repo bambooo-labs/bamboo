@@ -57,7 +57,7 @@ bamboo doctor
 bamboo serve
 ```
 
-No config file is needed: memory is saved in a folder on your computer and Bamboo listens only on this computer, at `http://127.0.0.1:8080`. To keep it running in the background and start it at login, use `brew services start bamboo` on macOS or `bamboo service install` on Linux instead.
+No config file is needed: memory is saved in a folder on your computer and Bamboo listens only on this computer, at `http://127.0.0.1:8080`; apps that take an MCP URL use `http://127.0.0.1:8080/mcp`, which `bamboo serve` prints when it starts. To keep it running in the background and start it at login, use `brew services start bamboo` on macOS or `bamboo service install` on Linux instead.
 
 **3. Connect your AI apps:**
 

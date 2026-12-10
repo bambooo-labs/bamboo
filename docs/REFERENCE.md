@@ -43,10 +43,10 @@ cargo build --release
 ./target/release/bamboo serve
 ```
 
-No config file is needed (`--config config/local-dev.toml` applies the same defaults). The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`:
+No config file is needed (`--config config/local-dev.toml` applies the same defaults). The server prints a readiness line, then listens for HTTP on `127.0.0.1:8080` and gRPC on `127.0.0.1:9090`. MCP has no port of its own: it is served on the HTTP port at `/mcp`, and the line gives its URL (with `127.0.0.1` in place of a wildcard listen address):
 
 ```text
-READY role=serve http=127.0.0.1:8080 grpc=127.0.0.1:9090 startup_ms=16
+READY role=serve http=127.0.0.1:8080 grpc=127.0.0.1:9090 mcp=http://127.0.0.1:8080/mcp scheme=http startup_ms=16
 ```
 
 Write a fact with its provenance. `default_vec_dims` is 768 in `local-dev.toml`, so pass 768-float embeddings; leave `embedding` out to use keyword-only recall.

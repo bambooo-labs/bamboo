@@ -662,12 +662,18 @@ async fn run_front_ends(
         None => tokio::spawn(serve_http(http_l, state, on_shutdown(rx.clone()))),
     };
     let grpc_task = tokio::spawn(serve_grpc(grpc_l, grpc, on_shutdown(rx.clone())));
+    // MCP shares the HTTP port; a wildcard listen address becomes loopback so
+    // the printed URL can be opened as is.
+    let mcp_url = format!(
+        "{}/mcp",
+        connect::url_for(&http_addr.to_string(), scheme == "https")
+    );
     // Machine-readable readiness line (used by tests and supervisors).
     println!(
-        "READY role={role} http={http_addr} grpc={grpc_addr} scheme={scheme} startup_ms={}",
+        "READY role={role} http={http_addr} grpc={grpc_addr} mcp={mcp_url} scheme={scheme} startup_ms={}",
         started.elapsed().as_millis()
     );
-    tracing::info!(%http_addr, %grpc_addr, "{role} ready");
+    tracing::info!(%http_addr, %grpc_addr, %mcp_url, "{role} ready");
     let (h, g) = tokio::join!(http_task, grpc_task);
     if let Some(gc) = gc {
         gc.abort();
