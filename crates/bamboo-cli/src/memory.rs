@@ -29,7 +29,7 @@ impl Memory {
     pub fn new(url: &str, token: Option<String>, timeout: Duration) -> Result<Self> {
         let base = url.trim().trim_end_matches('/');
         if !(base.starts_with("http://") || base.starts_with("https://")) {
-            bail!("--url must start with http:// or https://, got `{url}`");
+            bail!("the Bamboo URL must start with http:// or https://, got `{url}`");
         }
         Ok(Memory {
             client: reqwest::Client::builder().timeout(timeout).build()?,
@@ -51,17 +51,27 @@ impl Memory {
         })?;
         let status = resp.status();
         let text = resp.text().await?;
-        let v: J = serde_json::from_str(&text).unwrap_or(J::Null);
+        let parsed: Option<J> = serde_json::from_str(&text).ok();
         if !status.is_success() {
-            match v.pointer("/error/message").and_then(J::as_str) {
+            let error = parsed.as_ref().and_then(|v| v.get("error"));
+            match error.and_then(|e| e.get("message")).and_then(J::as_str) {
                 Some(m) => {
-                    let code = v.pointer("/error/code").and_then(J::as_str).unwrap_or("");
+                    let code = error
+                        .and_then(|e| e.get("code"))
+                        .and_then(J::as_str)
+                        .unwrap_or("");
                     bail!("{code}: {m}")
                 }
-                None => bail!("Bamboo answered {status}: {}", text.trim()),
+                None => bail!("Bamboo answered {status}: {}", snippet(&text)),
             }
         }
-        Ok(v)
+        parsed.with_context(|| {
+            format!(
+                "{} answered {status} with a body that is not JSON (is this Bamboo?): {}",
+                self.base,
+                snippet(&text)
+            )
+        })
     }
 
     /// `POST /v1/recall`; returns the JSON answer (`context`, `facts`, …).
@@ -77,6 +87,16 @@ impl Memory {
     pub async fn remember(&self, body: &J) -> Result<J> {
         self.post("/v1/remember", body).await
     }
+}
+
+/// The first 200 characters of a response body, on one line.
+fn snippet(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect()
 }
 
 /// The memory block of a recall answer, followed by the fact ids (to pass
@@ -172,10 +192,64 @@ mod tests {
 
     #[test]
     fn urls_are_checked() {
-        assert!(Memory::new("localhost:8080", None, HOOK_TIMEOUT).is_err());
+        let e = Memory::new("localhost:8080", None, HOOK_TIMEOUT)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.starts_with("the Bamboo URL must start with"), "{e}");
         let m = Memory::new(" http://127.0.0.1:8080/ ", Some(" ".into()), HOOK_TIMEOUT).unwrap();
         assert_eq!(m.base, "http://127.0.0.1:8080");
         assert!(m.token.is_none(), "a blank token is no token");
+    }
+
+    /// Answer one HTTP request with `status` and `body`; returns the URL.
+    fn answer_once(status: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = c.read(&mut buf);
+            let _ = write!(
+                c,
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn answers_that_are_not_bamboo_are_errors() {
+        let url = answer_once("200 OK", "<html>sign in to the wifi</html>");
+        let m = Memory::new(&url, None, HOOK_TIMEOUT).unwrap();
+        let e = m.recall("q", None).await.unwrap_err().to_string();
+        assert!(
+            e.contains("not JSON") && e.contains("sign in to the wifi"),
+            "{e}"
+        );
+
+        let url = answer_once(
+            "401 Unauthorized",
+            r#"{"error": {"code": "UNAUTHENTICATED", "message": "a token is required"}}"#,
+        );
+        let m = Memory::new(&url, None, HOOK_TIMEOUT).unwrap();
+        let e = m
+            .remember(&json!({"text": "t"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "UNAUTHENTICATED: a token is required");
+
+        let url = answer_once("502 Bad Gateway", "upstream\n  down");
+        let m = Memory::new(&url, None, HOOK_TIMEOUT).unwrap();
+        let e = m.recall("q", Some(3)).await.unwrap_err().to_string();
+        assert!(e.ends_with("502 Bad Gateway: upstream down"), "{e}");
+
+        let url = answer_once("200 OK", r#"{"context": "c", "facts": []}"#);
+        let m = Memory::new(&url, Some("bmb_x".into()), HOOK_TIMEOUT).unwrap();
+        assert_eq!(m.recall("q", None).await.unwrap()["context"], "c");
     }
 
     #[test]

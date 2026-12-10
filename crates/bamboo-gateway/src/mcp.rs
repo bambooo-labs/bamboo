@@ -48,10 +48,18 @@ pub const PROMPT_NAME: &str = "bamboo";
 /// [`SKILL`] without its front matter: plain instructions for an
 /// `AGENTS.md`, a system prompt or an app's custom instructions.
 pub fn guide() -> &'static str {
-    SKILL
-        .strip_prefix("---\n")
-        .and_then(|rest| rest.split_once("\n---\n"))
-        .map_or(SKILL, |(_, body)| body)
+    strip_front_matter(SKILL)
+}
+
+/// `text` after its `---` front matter (LF or CRLF line endings).
+fn strip_front_matter(text: &str) -> &str {
+    text.strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+        .and_then(|rest| {
+            rest.split_once("\n---\n")
+                .or_else(|| rest.split_once("\n---\r\n"))
+        })
+        .map_or(text, |(_, body)| body)
         .trim_start()
 }
 
@@ -603,6 +611,11 @@ mod tests {
         assert!(SKILL.starts_with("---\nname: bamboo\ndescription: "));
         assert!(!guide().contains("description:"));
         assert!(guide().contains("Never save"));
+        // A checkout with CRLF line endings strips the same front matter.
+        let crlf = SKILL.replace('\n', "\r\n");
+        let body = strip_front_matter(&crlf);
+        assert!(body.starts_with("# Bamboo memory"), "{}", &body[..40]);
+        assert_eq!(strip_front_matter("no front matter"), "no front matter");
     }
 
     #[tokio::test]

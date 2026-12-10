@@ -1174,6 +1174,115 @@ fn claude_code_gets_the_skill_and_a_recall_hook() {
 }
 
 #[test]
+fn a_broken_claude_code_settings_file_costs_only_the_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    let settings = home.join(".claude/settings.json");
+    let broken = r#"{"hooks": []}"#;
+    std::fs::write(&settings, broken).unwrap();
+    let storage = format!("file://{}", dir.path().join("d").display());
+    let run = |args: &[&str]| {
+        let out = clean_cmd(args)
+            .args(["--storage", &storage])
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let url = "http://127.0.0.1:1";
+
+    // Claude Code and Cursor are both connected; only the hook is skipped.
+    let (out, err) = run(&["connect", "--tokens", "always", "--url", url]);
+    assert!(
+        out.contains("Claude Code: connected") && out.contains("Cursor: connected"),
+        "{out}"
+    );
+    assert!(out.contains("plus the Bamboo skill."), "{out}");
+    assert!(
+        err.contains("the recall hook was not added") && err.contains("settings.json"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), broken);
+    assert!(home.join(".claude/skills/bamboo/SKILL.md").is_file());
+
+    // --no-hook with the same file warns too, and still connects.
+    let (out, err) = run(&[
+        "connect",
+        "--app",
+        "claude-code",
+        "--no-hook",
+        "--tokens",
+        "always",
+        "--url",
+        url,
+    ]);
+    assert!(out.contains("Claude Code: connected"), "{out}");
+    assert!(err.contains("the recall hook was not removed"), "{err}");
+
+    // Another tool's `recall --hook` is not Bamboo's: it survives.
+    std::fs::write(
+        &settings,
+        r#"{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/usr/local/bin/mem recall --hook"}]}]}}"#,
+    )
+    .unwrap();
+    run(&[
+        "connect",
+        "--app",
+        "claude-code",
+        "--tokens",
+        "never",
+        "--url",
+        url,
+    ]);
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    let commands: Vec<&str> = v["hooks"]["UserPromptSubmit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["hooks"][0]["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(commands.len(), 2, "{v}");
+    assert_eq!(commands[0], "/usr/local/bin/mem recall --hook");
+    assert!(commands[1].ends_with("bamboo recall --hook"), "{v}");
+
+    // The dry run of --remove names the hook and the skill.
+    let (out, _) = run(&["connect", "--app", "claude-code", "--remove", "--dry-run"]);
+    assert!(
+        out.contains("would remove the recall hook from") && out.contains("SKILL.md"),
+        "{out}"
+    );
+
+    // --remove with a broken settings file still revokes the token.
+    run(&[
+        "connect",
+        "--app",
+        "claude-code",
+        "--tokens",
+        "always",
+        "--url",
+        url,
+    ]);
+    assert!(run(&["token", "list"]).0.contains("claude-code"));
+    std::fs::write(&settings, broken).unwrap();
+    let (out, err) = run(&["connect", "--app", "claude-code", "--remove"]);
+    assert!(out.contains("Claude Code: removed, token revoked"), "{out}");
+    assert!(err.contains("the recall hook was not removed"), "{err}");
+    assert!(!run(&["token", "list"]).0.contains("claude-code"));
+    assert!(!home.join(".claude/skills/bamboo").exists());
+}
+
+#[test]
 fn service_install_writes_a_unit_that_runs() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");

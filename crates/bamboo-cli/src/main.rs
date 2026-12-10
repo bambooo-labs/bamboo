@@ -1261,6 +1261,18 @@ async fn recall_hook(
     }
 }
 
+/// What `bamboo connect` does with Claude Code's recall hook.
+enum Hook {
+    Add(connect::Pending),
+    Remove(connect::Pending),
+    /// Settings missing (nothing to remove) or unreadable (warned about).
+    Leave,
+}
+
+fn warn(msg: String) {
+    eprintln!("warning: {msg}");
+}
+
 struct ConnectArgs {
     src: Source,
     apps: Vec<String>,
@@ -1337,18 +1349,36 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
         for app in &chosen {
             if a.dry_run {
                 println!("would remove Bamboo from {} and revoke its token", app.name);
+                if app.id == "claude-code" {
+                    println!(
+                        "would remove the recall hook from {} and the skill {}",
+                        connect::settings_path(&home).display(),
+                        connect::skill_path(&home).display()
+                    );
+                }
                 continue;
             }
             let mut removed = connect::remove(app, &home, macos)?;
-            if app.id == "claude-code" {
-                removed |= connect::remove_hook(&home)?;
-                removed |= connect::remove_skill(&home)?;
-            }
+            // Revoke before the best-effort cleanup below, so a broken
+            // settings file never leaves the token active.
             let revoked = match store()?.revoke(app.id).await {
                 Ok(_) => true,
                 Err(bamboo_core::error::BambooError::NotFound(_)) => false,
                 Err(e) => return Err(e.into()),
             };
+            if app.id == "claude-code" {
+                match connect::remove_hook(&home) {
+                    Ok(r) => removed |= r,
+                    Err(e) => warn(format!(
+                        "the recall hook was not removed from {}: {e:#}",
+                        connect::settings_path(&home).display()
+                    )),
+                }
+                match connect::remove_skill(&home) {
+                    Ok(r) => removed |= r,
+                    Err(e) => warn(format!("the Bamboo skill was not removed: {e:#}")),
+                }
+            }
             println!(
                 "{}: {}{}",
                 app.name,
@@ -1402,10 +1432,33 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
         // Check the configs (and open their temp files) before touching
         // tokens, so a broken file never leaves the app with a revoked token.
         let pending = connect::prepare(app, &home, macos)?;
-        let settings = if app.id == "claude-code" && !a.no_hook {
-            Some(connect::prepare_settings(&home)?)
+        // Claude Code's settings are checked up front too, but a broken file
+        // only costs the hook: the app is still connected.
+        let hook = if app.id != "claude-code" {
+            Hook::Leave
         } else {
-            None
+            let settings = connect::settings_path(&home);
+            let prepared = if !a.no_hook || settings.is_file() {
+                Some(connect::prepare_settings(&home))
+            } else {
+                None
+            };
+            match prepared {
+                None => Hook::Leave,
+                Some(Ok(p)) if a.no_hook => Hook::Remove(p),
+                Some(Ok(p)) => Hook::Add(p),
+                Some(Err(e)) => {
+                    warn(format!(
+                        "{}: the recall hook was {} ({e:#}). Fix {}, then run `bamboo connect --app {}{}` again.",
+                        app.name,
+                        if a.no_hook { "not removed" } else { "not added" },
+                        settings.display(),
+                        app.id,
+                        if a.no_hook { " --no-hook" } else { "" }
+                    ));
+                    Hook::Leave
+                }
+            }
         };
         let token = if want_token {
             let ts = store()?;
@@ -1451,18 +1504,37 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
         };
         let mut extras = String::new();
         if app.id == "claude-code" {
-            connect::write_skill(&home, bamboo_gateway::mcp::SKILL)?;
-            extras.push_str(if with.is_empty() { " with" } else { ", plus" });
-            match settings {
-                Some(p) => {
-                    p.set_hook(&connect::hook_command(&exe))?;
-                    extras
-                        .push_str(" the Bamboo skill and a hook that recalls before every prompt");
+            // The app is connected (with a live token, if any) from here on:
+            // what follows warns instead of failing.
+            let mut parts = Vec::new();
+            match connect::write_skill(&home, bamboo_gateway::mcp::SKILL) {
+                Ok(_) => parts.push("the Bamboo skill"),
+                Err(e) => warn(format!(
+                    "{} is connected, but the Bamboo skill was not installed: {e:#}",
+                    app.name
+                )),
+            }
+            match hook {
+                Hook::Add(p) => match p.set_hook(&connect::hook_command(&exe)) {
+                    Ok(_) => parts.push("a hook that recalls before every prompt"),
+                    Err(e) => warn(format!(
+                        "{} is connected, but the recall hook was not added: {e:#}",
+                        app.name
+                    )),
+                },
+                Hook::Remove(p) => {
+                    if let Err(e) = p.remove_hook() {
+                        warn(format!("the recall hook was not removed: {e:#}"));
+                    }
                 }
-                None => {
-                    connect::remove_hook(&home)?;
-                    extras.push_str(" the Bamboo skill");
-                }
+                Hook::Leave => {}
+            }
+            if !parts.is_empty() {
+                extras = format!(
+                    "{}{}",
+                    if with.is_empty() { " with " } else { ", plus " },
+                    parts.join(" and ")
+                );
             }
         }
         println!(

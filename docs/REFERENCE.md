@@ -339,9 +339,9 @@ Registration is rate limited per client address (5 at once, then one a minute; `
 * Restart an app after connecting it. Claude Code rewrites `~/.claude.json` while it runs, so quit it first (or use `claude mcp add bamboo -- bamboo mcp`).
 * **Claude Code** also gets two files, so recall does not depend on the model choosing the tool:
   * the skill `~/.claude/skills/bamboo/SKILL.md` (the text of `bamboo guide`), which tells it when to recall, how to remember and what never to save;
-  * a `UserPromptSubmit` hook in `~/.claude/settings.json` that runs `<bamboo> recall --hook` (timeout 10 s) before every prompt. Its output, the `<memory>` block and the fact ids, is added to the conversation. The hook holds no token: it reads `BAMBOO_URL` and `BAMBOO_TOKEN` from the `bamboo` entry in `~/.claude.json` when it runs, so reconnecting with a new token needs no change to it. Other hooks and settings are kept; an earlier Bamboo hook is replaced.
+  * a `UserPromptSubmit` hook in `~/.claude/settings.json` that runs `<bamboo> recall --hook` (timeout 10 s) before every prompt. Its output, the `<memory>` block and the fact ids, is added to the conversation. The hook holds no token: it reads `BAMBOO_URL` and `BAMBOO_TOKEN` from the `bamboo` entry in `~/.claude.json` when it runs, so reconnecting with a new token needs no change to it. Other hooks and settings are kept; an earlier Bamboo hook (a `recall --hook` command whose executable is named `bamboo`) is replaced, and other tools' hooks are left alone.
 
-  `--no-hook` skips (and removes) the hook; `--remove` deletes the entry, the hook and the skill. `--list` shows `yes+hook` for Claude Code when both are in place.
+  `--no-hook` skips (and removes) the hook; `--remove` revokes the token, then deletes the entry, the hook and the skill. `--list` shows `yes+hook` for Claude Code when both are in place. The skill and the hook are best-effort: if `settings.json` is not valid JSON or its `hooks` have the wrong shape, or a file cannot be written, `bamboo connect` warns, leaves that file alone and still connects the app (and the apps after it).
 
 ### Agent guide and terminal commands
 

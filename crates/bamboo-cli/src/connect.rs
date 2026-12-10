@@ -366,10 +366,50 @@ pub fn hook_command(exe: &str) -> String {
     format!("{exe} {HOOK_ARGS}")
 }
 
+/// One shell word without its quotes (`'…'`, `"…"`, `\x`); `None` when
+/// `s` is several words or its quotes do not close.
+fn shell_word(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    ch => out.push(ch),
+                }
+            },
+            '"' => loop {
+                match chars.next()? {
+                    '"' => break,
+                    '\\' => out.push(chars.next()?),
+                    ch => out.push(ch),
+                }
+            },
+            '\\' => out.push(chars.next()?),
+            c if c.is_whitespace() => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// Whether a hook entry is Bamboo's: `<…/bamboo> recall --hook`. Another
+/// tool's `recall --hook` is left alone.
 fn is_bamboo_hook(h: &J) -> bool {
-    h.get("command")
+    let Some(exe) = h
+        .get("command")
         .and_then(J::as_str)
-        .is_some_and(|c| c.trim_end().ends_with(&format!(" {HOOK_ARGS}")))
+        .and_then(|c| c.trim().strip_suffix(HOOK_ARGS))
+        .filter(|rest| rest.ends_with(char::is_whitespace))
+        .and_then(|rest| shell_word(rest.trim()))
+    else {
+        return false;
+    };
+    Path::new(&exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "bamboo" || n == "bamboo.exe")
 }
 
 /// Check Claude Code's settings and open their temporary file.
@@ -677,6 +717,38 @@ mod tests {
             std::fs::write(&file, bad).unwrap();
             assert!(prepare_settings(h).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn only_bamboo_hooks_are_recognised() {
+        let hook = |c: &str| json!({"type": "command", "command": c});
+        for ours in [
+            "bamboo recall --hook",
+            "/opt/homebrew/bin/bamboo recall --hook",
+            "  /usr/local/bin/bamboo   recall --hook ",
+            "\"/Users/a b/bamboo\" recall --hook",
+        ] {
+            assert!(is_bamboo_hook(&hook(ours)), "{ours}");
+        }
+        for exe in [
+            "/usr/local/bin/bamboo",
+            "/Users/a b/bin/bamboo",
+            "/it's/bamboo",
+        ] {
+            assert!(is_bamboo_hook(&hook(&hook_command(exe))), "{exe}");
+        }
+        for other in [
+            "/usr/local/bin/mem recall --hook",
+            "bamboo-old recall --hook",
+            "bamboo recall",
+            "bamboo xrecall --hook",
+            "env X=1 bamboo recall --hook",
+            "'/unclosed/bamboo recall --hook",
+            "recall --hook",
+        ] {
+            assert!(!is_bamboo_hook(&hook(other)), "{other}");
+        }
+        assert!(!is_bamboo_hook(&json!({"type": "command"})));
     }
 
     #[test]
