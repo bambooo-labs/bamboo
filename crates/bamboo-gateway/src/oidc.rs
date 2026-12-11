@@ -573,6 +573,9 @@ pub async fn callback(
             teams: who.teams,
             company: oidc.config().company,
             partitions: Vec::new(),
+            read_only: false,
+            auditor: false,
+            owner: None,
         },
     )
     .await

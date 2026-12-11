@@ -21,6 +21,8 @@
 //! * `GET /v1/metrics` — Prometheus text format
 //! * `GET /admin` and `/v1/admin/*` — the admin console and its API (see
 //!   [`crate::admin`])
+//! * `/v1/auth/*`, `/v1/me/tokens` and `/v1/admin/users` — people, password
+//!   sign-in and console sessions (see [`crate::users`])
 
 use crate::auth::Authenticator;
 use crate::metrics::Metrics;
@@ -180,7 +182,7 @@ pub fn status_of(e: &BambooError) -> StatusCode {
     }
 }
 
-fn error_response(e: &BambooError) -> Response {
+pub(crate) fn error_response(e: &BambooError) -> Response {
     let body = json!({
         "error": {
             "code": e.code(),
@@ -249,7 +251,7 @@ async fn cypher(
     }
 }
 
-fn body_error(e: axum::extract::rejection::JsonRejection) -> Response {
+pub(crate) fn body_error(e: axum::extract::rejection::JsonRejection) -> Response {
     // An oversized body is not malformed: say so, with a 413.
     if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
         let mut r = error_response(&BambooError::ResourceLimit(e.body_text()));
@@ -392,7 +394,7 @@ pub struct SuggestBody {
 
 /// Resolve the caller, run `f`, record metrics and turn the result into a
 /// JSON response.
-async fn as_caller<T, F, Fut>(
+pub(crate) async fn as_caller<T, F, Fut>(
     st: &AppState,
     headers: &HeaderMap,
     peer: &Option<ConnectInfo<SocketAddr>>,
@@ -738,9 +740,40 @@ pub fn app(state: AppState) -> axum::Router {
             "/v1/admin/tokens/:id",
             axum::routing::delete(admin_token_revoke),
         )
+        .route("/v1/auth/login", post(crate::users::login))
+        .route("/v1/auth/logout", post(crate::users::logout))
+        .route("/v1/auth/me", get(crate::users::me))
+        .route(
+            "/v1/me/tokens",
+            get(crate::users::my_tokens).post(crate::users::my_token_create),
+        )
+        .route(
+            "/v1/me/tokens/:id",
+            axum::routing::delete(crate::users::my_token_revoke),
+        )
+        .route(
+            "/v1/admin/users",
+            get(crate::users::list).post(crate::users::create),
+        )
+        .route(
+            "/v1/admin/users/:name",
+            axum::routing::patch(crate::users::change),
+        )
+        .route(
+            "/v1/admin/users/:name/password",
+            post(crate::users::reset_password),
+        )
+        .route(
+            "/v1/admin/users/:name/tokens",
+            axum::routing::delete(crate::users::revoke_tokens),
+        )
         .route("/v1/health", get(health))
         .route("/v1/metrics", get(metrics))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::users::cookie_to_bearer,
+        ))
         .layer(axum::middleware::map_request(client_cert_header))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

@@ -44,6 +44,10 @@ message Principal {
   repeated string teams = 2;
   bool company = 3;
   bool admin = 4;
+  // Read-only callers: the engine refuses every write.
+  bool read_only = 5;
+  // Auditors: the audit trail only.
+  bool auditor = 6;
 }
 
 message PartitionSeq {

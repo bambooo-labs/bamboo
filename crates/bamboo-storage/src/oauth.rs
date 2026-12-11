@@ -82,6 +82,14 @@ pub struct AuthCode {
     pub company: bool,
     #[serde(default)]
     pub partitions: Vec<String>,
+    /// The signer's role limits carry over to the issued token.
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub auditor: bool,
+    /// The person the signer's token belongs to, if any.
+    #[serde(default)]
+    pub owner: Option<String>,
     pub expires_at: Micros,
     #[serde(default)]
     pub used: bool,
@@ -393,6 +401,9 @@ mod tests {
             teams: vec!["ops".into()],
             company: true,
             partitions: vec![],
+            read_only: false,
+            auditor: false,
+            owner: None,
             expires_at: AuthCode::expires_from_now(),
             used: false,
         }

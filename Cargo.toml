@@ -54,6 +54,8 @@ protox = "0.7"
 tokio-stream = { version = "0.1", features = ["net"] }
 percent-encoding = "2.3"
 ring = "0.17"
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
+rpassword = "7"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio", "http1", "http2"] }
@@ -69,6 +71,13 @@ http-body-util = "0.1"
 
 [profile.dev.package."*"]
 opt-level = 1
+
+# Password hashing is deliberately slow; keep debug builds and tests usable.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.test]
 opt-level = 1

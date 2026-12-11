@@ -9,6 +9,16 @@
 //!   shares the bucket accepts them; lookups are cached for
 //!   [`ISSUED_TOKEN_TTL`], so a revocation takes effect within that time.
 //!
+//! * console sessions (`bms_…`) made by a password sign-in
+//!   (`POST /v1/auth/login`, see [`crate::users`]): they act as the person,
+//!   with the scopes of their current role, until they expire or sign out.
+//!
+//! A person's agent tokens (`owner`, or a principal that is a person's
+//! username) stop working while that person is disabled, and never carry
+//! wider scopes than the person has now: their role's limits and teams are
+//! applied on every lookup. The same holds for `[[gateway.tokens]]` and
+//! `[[gateway.cert_principals]]` entries whose principal is a person.
+//!
 //! When `allow_anonymous` is set (local development), requests without a
 //! token act as `anonymous_principal`.
 //!
@@ -20,6 +30,7 @@ use bamboo_core::config::{GatewayConfig, TokenConfig};
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::ScopeSet;
 use bamboo_storage::tokens::{parse_token, TokenRecord, TokenStore};
+use bamboo_storage::users::{parse_session, SessionRecord, SessionStore, UserRecord, UserStore};
 use slatedb::object_store::ObjectStore;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -49,7 +60,16 @@ pub struct Authenticator {
     quotas: Option<Arc<crate::limit::TeamQuotas>>,
     /// `[[gateway.cert_principals]]` by certificate common name (mTLS).
     certs: HashMap<String, Caller>,
+    /// How long a console session lasts (`gateway.session_hours`).
+    session_ttl: Duration,
+    /// Password sign-ins per address (each costs an Argon2 verification).
+    logins: Arc<crate::limit::Limiter>,
 }
+
+/// Password sign-ins allowed per address at once…
+const LOGIN_BURST: u32 = 10;
+/// …and how fast that budget refills.
+const LOGIN_REFILL: Duration = Duration::from_secs(2);
 
 /// `scheme://host[:port]` of a URL, lowercased, without a trailing slash or path.
 pub fn origin_of(url: &str) -> Option<String> {
@@ -77,13 +97,83 @@ fn loopback_origin(origin: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Issued tokens, read from the bucket with a short cache.
+/// Records read from the bucket, kept for `ttl` ("no such record" for at
+/// most [`NEGATIVE_TTL`], so a person added later is found quickly).
+struct Cached<T> {
+    ttl: Duration,
+    map: tokio::sync::Mutex<HashMap<String, (Option<T>, Instant)>>,
+    /// Bumped by every `forget`: a load that started before it does not
+    /// put its (possibly stale) result in the cache.
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl<T: Clone> Cached<T> {
+    fn new(ttl: Duration) -> Self {
+        Cached {
+            ttl,
+            map: tokio::sync::Mutex::new(HashMap::new()),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn fresh(&self, v: &Option<T>, at: Instant) -> bool {
+        let ttl = if v.is_some() {
+            self.ttl
+        } else {
+            self.ttl.min(NEGATIVE_TTL)
+        };
+        at.elapsed() < ttl
+    }
+
+    /// The cached value, if it is still fresh (`Some(None)`: cached as missing).
+    async fn peek(&self, key: &str) -> Option<Option<T>> {
+        let m = self.map.lock().await;
+        m.get(key)
+            .and_then(|(v, at)| self.fresh(v, *at).then(|| v.clone()))
+    }
+
+    /// The value for `key`, from the cache or else from `load`. The flag
+    /// says whether `load` ran (the bucket was read).
+    async fn get<F, Fut>(&self, key: &str, load: F) -> Result<(Option<T>, bool)>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<T>>>,
+    {
+        if let Some(v) = self.peek(key).await {
+            return Ok((v, false));
+        }
+        let gen = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let v = load().await?;
+        let mut m = self.map.lock().await;
+        if self.generation.load(std::sync::atomic::Ordering::SeqCst) == gen {
+            if m.len() >= CACHE_CAP {
+                m.clear();
+            }
+            m.insert(key.to_string(), (v.clone(), Instant::now()));
+        }
+        Ok((v, true))
+    }
+
+    async fn forget(&self, key: &str) {
+        let mut m = self.map.lock().await;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        m.remove(key);
+    }
+}
+
+/// Issued tokens, people and console sessions, read from the bucket with
+/// a short cache.
 pub struct IssuedTokens {
     store: TokenStore,
     ttl: Duration,
     cache: tokio::sync::Mutex<HashMap<String, (Option<TokenRecord>, Instant)>>,
     /// Unknown or wrong tokens per address: each costs a bucket read.
     failures: crate::limit::Limiter,
+    users: UserStore,
+    sessions: SessionStore,
+    user_cache: Cached<UserRecord>,
+    session_cache: Cached<SessionRecord>,
 }
 
 impl std::fmt::Debug for IssuedTokens {
@@ -97,10 +187,102 @@ impl std::fmt::Debug for IssuedTokens {
 impl IssuedTokens {
     pub fn new(store: Arc<dyn ObjectStore>, ttl: Duration) -> Self {
         IssuedTokens {
-            store: TokenStore::new(store),
+            store: TokenStore::new(store.clone()),
             ttl,
             cache: tokio::sync::Mutex::new(HashMap::new()),
             failures: crate::limit::Limiter::new(FAILURE_BURST, FAILURE_REFILL),
+            users: UserStore::new(store.clone()),
+            sessions: SessionStore::new(store),
+            user_cache: Cached::new(ttl),
+            session_cache: Cached::new(ttl),
+        }
+    }
+
+    /// The person called `name` (cached).
+    async fn user(&self, name: &str) -> Result<Option<UserRecord>> {
+        self.user_cache
+            .get(name, || async {
+                self.users
+                    .get(name)
+                    .await
+                    .map_err(|e| BambooError::Unavailable(format!("cannot read user records: {e}")))
+            })
+            .await
+            .map(|(u, _)| u)
+    }
+
+    /// The session and person behind a session token, if it is active and
+    /// the person is enabled. Only lookups that read the bucket and find
+    /// nothing count against the address, and the limit is checked only
+    /// before such a read: a session already in the cache is always
+    /// answered, so one stale cookie behind a shared address does not
+    /// lock out everyone else there.
+    async fn session(
+        &self,
+        token: &str,
+        peer: Option<IpAddr>,
+    ) -> Result<Option<(SessionRecord, UserRecord)>> {
+        let Some((id, _)) = parse_session(token) else {
+            return Ok(None);
+        };
+        let (rec, read) = match self.session_cache.peek(id).await {
+            Some(r) => (r, false),
+            None => {
+                if let Some(ip) = peer {
+                    if !self.failures.allows(ip) {
+                        return Err(BambooError::RateLimited(
+                            "too many unknown sessions from this address; try again shortly".into(),
+                        ));
+                    }
+                }
+                self.session_cache
+                    .get(id, || async {
+                        self.sessions.get(id).await.map_err(|e| {
+                            BambooError::Unavailable(format!("cannot read sessions: {e}"))
+                        })
+                    })
+                    .await?
+            }
+        };
+        let rec = rec.filter(|r| SessionStore::matches(r, token, bamboo_core::model::now_micros()));
+        let found = match rec {
+            Some(r) => self
+                .user(&r.username)
+                .await?
+                .filter(|u| !u.disabled)
+                .map(|u| (r, u)),
+            None => None,
+        };
+        if let (None, true, Some(ip)) = (&found, read, peer) {
+            self.failures.charge(ip);
+        }
+        Ok(found)
+    }
+
+    /// The caller for an issued token, limited by the person it belongs to.
+    async fn token_caller(&self, r: &TokenRecord) -> Result<Caller> {
+        let person = r.owner.as_deref().unwrap_or(&r.principal);
+        self.limited_by_person(caller_of_record(r), person, r.owner.is_some())
+            .await
+    }
+
+    /// Narrow `c` to what `person` may do now, if there is such a person:
+    /// refused while they are disabled, never wider than their role and
+    /// teams. `owned`: the credential was made by that person, so it stops
+    /// working if they are deleted.
+    async fn limited_by_person(&self, mut c: Caller, person: &str, owned: bool) -> Result<Caller> {
+        match self.user(person).await? {
+            Some(u) if u.disabled => Err(BambooError::Unauthenticated(format!(
+                "`{person}` is disabled, and so are their tokens"
+            ))),
+            Some(u) => {
+                limit_to(&mut c.scope, &u.scope());
+                Ok(c)
+            }
+            None if owned => Err(BambooError::Unauthenticated(format!(
+                "this token belonged to `{person}`, who no longer exists"
+            ))),
+            None => Ok(c),
         }
     }
 
@@ -156,6 +338,16 @@ impl IssuedTokens {
     }
 }
 
+/// Narrow `scope` to what `person` may do now: their role's limits, their
+/// teams and company scope, and admin only if they are one.
+pub fn limit_to(scope: &mut ScopeSet, person: &ScopeSet) {
+    scope.admin &= person.admin;
+    scope.company &= person.company;
+    scope.teams.retain(|t| person.teams.contains(t));
+    scope.read_only |= person.read_only;
+    scope.auditor |= person.auditor;
+}
+
 /// Constant-time byte comparison (length leaks, contents do not).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -199,6 +391,8 @@ fn caller_of_record(r: &TokenRecord) -> Caller {
     }
     scope.company = r.company;
     scope.admin = r.admin;
+    scope.read_only = r.read_only;
+    scope.auditor = r.auditor;
     Caller {
         scope,
         partitions: (!r.partitions.is_empty()).then(|| r.partitions.clone()),
@@ -214,6 +408,8 @@ impl Authenticator {
                 company: true,
                 admin: cfg.anonymous_admin,
                 inherited: Default::default(),
+                read_only: false,
+                auditor: false,
             },
             partitions: None,
         });
@@ -247,6 +443,8 @@ impl Authenticator {
             origins,
             quotas: crate::limit::TeamQuotas::new(&cfg.team_quotas).map(Arc::new),
             certs,
+            session_ttl: Duration::from_secs(cfg.session_hours.clamp(1, 24 * 30) * 3600),
+            logins: Arc::new(crate::limit::Limiter::new(LOGIN_BURST, LOGIN_REFILL)),
         }
     }
 
@@ -276,6 +474,55 @@ impl Authenticator {
     /// The bucket's issued tokens, when this authenticator accepts them.
     pub fn token_store(&self) -> Option<&TokenStore> {
         self.issued.as_ref().map(|i| &i.store)
+    }
+
+    /// The bucket's people, when this authenticator reads the bucket.
+    pub fn user_store(&self) -> Option<&UserStore> {
+        self.issued.as_ref().map(|i| &i.users)
+    }
+
+    /// The bucket's console sessions, when this authenticator reads the bucket.
+    pub fn session_store(&self) -> Option<&SessionStore> {
+        self.issued.as_ref().map(|i| &i.sessions)
+    }
+
+    /// Take one password sign-in attempt from `peer`'s budget (10 at
+    /// once, then one every 2 s); `false` when it is spent.
+    pub fn take_login(&self, peer: Option<IpAddr>) -> bool {
+        peer.is_none_or(|ip| self.logins.take(ip))
+    }
+
+    /// How long a new console session lasts.
+    pub fn session_ttl(&self) -> Duration {
+        self.session_ttl
+    }
+
+    /// The active session and enabled person behind `Authorization: Bearer
+    /// bms_…`, if that is what the request carries.
+    pub async fn person(
+        &self,
+        authorization: Option<&str>,
+        peer: Option<IpAddr>,
+    ) -> Result<Option<(SessionRecord, UserRecord)>> {
+        match (&self.issued, authorization.and_then(bearer)) {
+            (Some(i), Some(tok)) if parse_session(tok).is_some() => i.session(tok, peer).await,
+            _ => Ok(None),
+        }
+    }
+
+    /// Drop a session from the cache so signing out applies at once here.
+    pub async fn forget_session(&self, id: &str) {
+        if let Some(i) = &self.issued {
+            i.session_cache.forget(id).await;
+        }
+    }
+
+    /// Drop a person from the cache so a change (disabled, new role)
+    /// applies at once here.
+    pub async fn forget_user(&self, name: &str) {
+        if let Some(i) = &self.issued {
+            i.user_cache.forget(name).await;
+        }
     }
 
     /// Drop a token from the cache so a revocation applies at once here.
@@ -315,7 +562,7 @@ impl Authenticator {
         cert: Option<&str>,
     ) -> Result<Caller> {
         let caller = match (authorization, cert.and_then(|cn| self.certs.get(cn))) {
-            (None, Some(c)) => c.clone(),
+            (None, Some(c)) => self.as_person(c.clone()).await?,
             _ => self.identify(authorization, peer).await?,
         };
         if let Some(q) = &self.quotas {
@@ -332,20 +579,46 @@ impl Authenticator {
 
     async fn identify(&self, authorization: Option<&str>, peer: Option<IpAddr>) -> Result<Caller> {
         let err = match self.authenticate(authorization) {
+            Ok(c) if authorization.is_some() => return self.as_person(c).await,
             Ok(c) => return Ok(c),
             Err(e) => e,
         };
         let (Some(issued), Some(tok)) = (&self.issued, authorization.and_then(bearer)) else {
             return Err(err);
         };
+        if parse_session(tok).is_some() {
+            return match issued.session(tok, peer).await? {
+                Some((_, u)) => Ok(Caller {
+                    scope: u.scope(),
+                    partitions: None,
+                }),
+                None => Err(BambooError::Unauthenticated(
+                    "the session has expired or ended; sign in again".into(),
+                )),
+            };
+        }
         if parse_token(tok).is_none() {
             return Err(err);
         }
         match issued.lookup(tok, peer).await? {
-            Some(r) => Ok(caller_of_record(&r)),
+            Some(r) => issued.token_caller(&r).await,
             None => Err(BambooError::Unauthenticated(
                 "unknown or revoked bearer token".into(),
             )),
+        }
+    }
+
+    /// A `[[gateway.tokens]]` or `[[gateway.cert_principals]]` caller whose
+    /// principal is a person (`bamboo user`) is held to that person, like
+    /// their issued tokens: refused while they are disabled, never wider
+    /// than their current role and teams.
+    async fn as_person(&self, c: Caller) -> Result<Caller> {
+        match &self.issued {
+            Some(i) => {
+                let person = c.scope.principal.clone();
+                i.limited_by_person(c, &person, false).await
+            }
+            None => Ok(c),
         }
     }
 
@@ -523,6 +796,35 @@ mod tests {
             .await
             .is_ok());
         assert!(BambooError::RateLimited("x".into()).is_retryable());
+    }
+
+    #[tokio::test]
+    async fn the_cache_forgets_missing_records_quickly_and_ignores_stale_loads() {
+        let c: Cached<u32> = Cached::new(Duration::from_secs(60));
+        // A record is kept for the ttl, "missing" only for NEGATIVE_TTL.
+        assert_eq!(
+            c.get("a", || async { Ok(Some(1)) }).await.unwrap(),
+            (Some(1), true)
+        );
+        assert_eq!(
+            c.get("a", || async { Ok(Some(2)) }).await.unwrap(),
+            (Some(1), false)
+        );
+        c.get("b", || async { Ok(None) }).await.unwrap();
+        assert!(c.fresh(&Some(1), Instant::now() - Duration::from_secs(30)));
+        assert!(!c.fresh(&None, Instant::now() - NEGATIVE_TTL));
+        // A load that was running when the key was forgotten is not cached.
+        let (v, read) = c
+            .get("c", || async {
+                c.forget("c").await;
+                Ok(Some(3))
+            })
+            .await
+            .unwrap();
+        assert_eq!((v, read), (Some(3), true));
+        assert_eq!(c.peek("c").await, None);
+        c.forget("a").await;
+        assert_eq!(c.peek("a").await, None);
     }
 
     #[test]

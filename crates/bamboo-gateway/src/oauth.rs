@@ -536,6 +536,11 @@ pub struct Grantee {
     pub teams: Vec<String>,
     pub company: bool,
     pub partitions: Vec<String>,
+    /// Role limits that carry over to the issued token.
+    pub read_only: bool,
+    pub auditor: bool,
+    /// The person the new token belongs to, if any.
+    pub owner: Option<String>,
 }
 
 /// Issue the one-time code for `who` and send the browser back to the app.
@@ -555,6 +560,9 @@ pub async fn grant(
         teams: who.teams,
         company: who.company,
         partitions: who.partitions,
+        read_only: who.read_only,
+        auditor: who.auditor,
+        owner: who.owner,
         expires_at: AuthCode::expires_from_now(),
         used: false,
     };
@@ -706,6 +714,15 @@ pub async fn authorize_post(
             &[redirect, provider.as_deref().unwrap_or("")],
         );
     };
+    // A person (signed in, or with one of their own tokens) keeps the new
+    // token under their account, so they can see and revoke it.
+    let owner = match st.auth.user_store() {
+        Some(users) => match users.get(&caller.scope.principal).await {
+            Ok(u) => u.map(|u| u.username),
+            Err(e) => return error_page(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+        },
+        None => None,
+    };
     grant(
         o,
         &client,
@@ -715,6 +732,9 @@ pub async fn authorize_post(
             teams: caller.scope.teams.iter().cloned().collect(),
             company: caller.scope.company,
             partitions: caller.partitions.clone().unwrap_or_default(),
+            read_only: caller.scope.read_only,
+            auditor: caller.scope.auditor,
+            owner,
         },
     )
     .await
@@ -832,6 +852,9 @@ pub async fn token(State(st): State<AppState>, Form(p): Form<HashMap<String, Str
             company: grant.company,
             admin: false,
             partitions: grant.partitions,
+            read_only: grant.read_only,
+            auditor: grant.auditor,
+            owner: grant.owner,
         })
         .await;
     match issued {

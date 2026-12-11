@@ -8,6 +8,7 @@
 
 const S = {
   token: null,
+  session: null,
   overview: null,
   partitions: [],
   timer: null,
@@ -235,31 +236,67 @@ const LOGO = () => h('span', { class: 'logo' }, s('svg', { viewBox: '0 0 24 24',
 
 function signIn(message) {
   stopTimer();
-  const input = h('input', { type: 'password', autocomplete: 'off', placeholder: 'bmb_…', 'aria-label': 'Admin token' });
+  const user = h('input', { autocomplete: 'username', required: true, 'aria-label': 'Username' });
+  const pass = h('input', { type: 'password', autocomplete: 'current-password', required: true, 'aria-label': 'Password' });
+  const go = h('button', { class: 'primary', type: 'submit' }, 'Sign in');
+  const note = h('div', null, message ? h('div', { class: 'notice warn' }, message) : null);
   const form = h('form', {
+    class: 'form',
+    onsubmit: async (e) => {
+      e.preventDefault();
+      go.disabled = true;
+      try {
+        await api('/v1/auth/login', { method: 'POST', body: { username: user.value.trim(), password: pass.value } });
+        forgetToken();
+        boot();
+      } catch (err) {
+        pass.value = '';
+        go.disabled = false;
+        const text = err.status === 401 ? 'That username and password were not accepted.'
+          : err.status === 429 ? 'Too many tries from this address. Wait a moment and try again.' : (err.message || String(err));
+        fill(note, h('div', { class: 'notice warn' }, text));
+        pass.focus();
+      }
+    },
+  },
+  h('label', { class: 'field' }, 'Username', user),
+  h('label', { class: 'field' }, 'Password', pass),
+  go);
+  const token = h('input', { type: 'password', autocomplete: 'off', placeholder: 'bmb_…', 'aria-label': 'Admin token' });
+  const tokenForm = h('form', {
     class: 'form',
     onsubmit: (e) => {
       e.preventDefault();
-      S.token = input.value.trim() || null;
+      S.token = token.value.trim() || null;
       try { if (S.token) sessionStorage.setItem('bamboo_admin_token', S.token); } catch (_) { /* ignore */ }
       boot();
     },
   },
-  h('label', { class: 'field' }, 'Admin token', input),
-  h('button', { class: 'primary', type: 'submit' }, 'Sign in'));
+  h('p', { class: 'muted' }, 'Paste an administrator token, made on the server with:'),
+  copyLine('bamboo token create ops --admin'),
+  h('p', { class: 'muted small' }, 'The token is kept only in this browser tab and sent only to this server.'),
+  h('label', { class: 'field' }, 'Admin token', token),
+  h('button', { type: 'submit' }, 'Sign in with the token'));
   fill($('#app'), h('div', { class: 'signin' }, h('div', { class: 'card' },
     h('div', { class: 'brand' }, LOGO(), h('div', null, 'Bamboo', h('small', null, 'Admin console'))),
-    message ? h('div', { class: 'notice warn' }, message) : null,
-    h('p', { class: 'muted' }, 'This server asks for a token. Use an administrator token, made on the server with:'),
-    copyLine('bamboo token create ops --admin'),
-    h('p', { class: 'muted small' }, 'The token is kept only in this browser tab and sent only to this server.'),
-    form)));
-  input.focus();
+    note,
+    h('p', { class: 'muted' }, 'Sign in with your username and password.'),
+    form,
+    h('details', { class: 'section' }, h('summary', null, 'Use an administrator token instead'), tokenForm))));
+  user.focus();
 }
 
-function signOut() {
+function forgetToken() {
   S.token = null;
   try { sessionStorage.removeItem('bamboo_admin_token'); } catch (_) { /* ignore */ }
+}
+
+async function signOut() {
+  if (S.session) {
+    try { await api('/v1/auth/logout', { method: 'POST' }); } catch (e) { console.error(e); }
+  }
+  S.session = null;
+  forgetToken();
   boot();
 }
 
@@ -271,6 +308,7 @@ const PAGES = [
   ['graph', 'Graph', 'Memory'],
   ['review', 'Review', 'Memory'],
   ['access', 'Access', 'Administration'],
+  ['people', 'People', 'Administration'],
   ['audit', 'Audit', 'Administration'],
   ['maintenance', 'Maintenance', 'Administration'],
   ['query', 'Query', 'Administration'],
@@ -283,6 +321,7 @@ const ICONS = {
   graph: [['circle', { cx: 6, cy: 7, r: 2.5 }], ['circle', { cx: 18, cy: 6, r: 2.5 }], ['circle', { cx: 12, cy: 18, r: 2.5 }], ['path', { d: 'M7.2 9.2l3.6 6.6M16.8 8.2l-3.6 7.6M8.5 6.8h7' }]],
   review: [['path', { d: 'M12 3v18M7 21h10M5 7h14M5 7l-3 6a3 3 0 0 0 6 0zM19 7l-3 6a3 3 0 0 0 6 0z' }]],
   access: [['circle', { cx: 8, cy: 15, r: 4 }], ['path', { d: 'M10.8 12.2 20 3M16 7l3 3M14 9l2 2' }]],
+  people: [['circle', { cx: 9, cy: 8, r: 3.5 }], ['path', { d: 'M3 20a6 6 0 0 1 12 0M15.5 4.6a3.5 3.5 0 0 1 0 6.8M17.5 14.3A6 6 0 0 1 21 20' }]],
   audit: [['path', { d: 'M9 3h6v3H9zM7 4.5H5V21h14V4.5h-2M8 11h8M8 15h6' }]],
   maintenance: [['path', { d: 'M14.7 6.3a4 4 0 0 0-5.4 5.2L3 17.8V21h3.2l6.3-6.3a4 4 0 0 0 5.2-5.4l-2.6 2.6-2.4-.6-.6-2.4z' }]],
   query: [['rect', { x: 3, y: 4, width: 18, height: 16, rx: 2 }], ['path', { d: 'M7 9l3 3-3 3M13 15h4' }]],
@@ -319,12 +358,20 @@ async function boot() {
     S.overview = await api('/v1/admin/overview');
   } catch (e) {
     if (e.status === 401) return signIn(S.token ? 'That token was not accepted.' : null);
-    if (e.status === 403) return signIn('That token is not an administrator token.');
+    if (e.status === 403) {
+      if (S.token) return signIn('That token is not an administrator token.');
+      try { await api('/v1/auth/logout', { method: 'POST' }); } catch (_) { /* already gone */ }
+      return signIn('This console is for administrators. Ask an administrator if you need access.');
+    }
     fill($('#app'), h('div', { class: 'signin' }, h('div', { class: 'card' },
       h('h2', null, 'Bamboo is not answering'), errorBox(e), h('button', { onclick: boot }, 'Try again'))));
     return;
   }
   S.partitions = S.overview.health.partitions || [];
+  S.session = null;
+  if (!S.token) {
+    try { S.session = (await api('/v1/auth/me')).session || null; } catch (_) { S.session = null; }
+  }
   renderShell();
   route();
 }
@@ -358,7 +405,7 @@ function renderShell() {
         h('div', { class: 'who' }, h('span', { class: 'avatar' }, String(o.caller.principal || '?').slice(0, 1)),
           h('div', null, o.caller.principal, h('div', { class: 'small muted' }, o.caller.admin ? 'Administrator' : 'Member'))),
         h('div', { class: 'row section' }, h('span', { class: 'small' }, `v${o.server.version} · ${o.server.role}`), h('span', { class: 'spacer' }), themeSwitch()),
-        S.token ? h('button', { class: 'link small section', onclick: signOut }, 'Sign out') : null)),
+        S.token || S.session ? h('button', { class: 'link small section', onclick: signOut }, 'Sign out') : null)),
     h('main', { class: 'main', id: 'main' })));
 }
 document.addEventListener('keydown', (e) => {
@@ -1002,6 +1049,190 @@ async function viewAccess(main) {
 function uniq(list, key) {
   const seen = new Set();
   return list.filter(x => { const k = key(x); if (seen.has(k)) return false; seen.add(k); return true; });
+}
+
+/* ---------- People ---------- */
+
+const MIN_PASSWORD = 12;
+const splitList = (v) => v.split(',').map(x => x.trim()).filter(Boolean);
+
+/** Password and repeat fields; `check()` returns the password or throws. */
+function passwordFields() {
+  const first = h('input', { type: 'password', autocomplete: 'new-password', required: true, minlength: MIN_PASSWORD });
+  const again = h('input', { type: 'password', autocomplete: 'new-password', required: true });
+  return {
+    fields: [h('label', { class: 'field' }, `Password (at least ${MIN_PASSWORD} characters)`, first), h('label', { class: 'field' }, 'Repeat the password', again)],
+    check() {
+      if ([...first.value].length < MIN_PASSWORD) throw new Error(`Passwords need at least ${MIN_PASSWORD} characters.`);
+      if (first.value !== again.value) throw new Error('The two passwords do not match.');
+      return first.value;
+    },
+  };
+}
+
+function personStatus(u) {
+  if (u.disabled) return badge('disabled', 'bad');
+  if (u.locked) return badge('locked', 'warn');
+  return badge('active', 'green');
+}
+
+async function viewPeople(main) {
+  const out = h('div', null, loading());
+  let roles = ['admin', 'member', 'read-only', 'auditor'];
+  const me = S.overview && S.overview.caller ? S.overview.caller.principal : null;
+
+  async function load() {
+    try {
+      const r = await api('/v1/admin/users');
+      if (r.roles && r.roles.length) roles = r.roles;
+      const list = (r.users || []).sort((a, b) => String(a.username).localeCompare(String(b.username)));
+      fill(out, table([
+        { label: 'Person', cell: u => h('span', null, h('b', null, u.username), u.display_name && u.display_name !== u.username ? h('span', { class: 'muted' }, ' ' + u.display_name) : null) },
+        { label: 'Role', cell: u => badge(u.role, u.role === 'admin' ? 'bad' : null) },
+        { label: 'Teams', cell: u => h('span', { class: 'chips' }, (u.teams || []).map(t => badge(t, 'green')), u.company ? badge('company', 'info') : null) },
+        { label: 'Status', cell: personStatus },
+        { label: 'Tokens', num: true, cell: u => num(u.tokens) },
+        { label: 'Added', cell: u => timeCell(u.created_at) },
+      ], list, { onRow: open, empty: 'No people yet. Add one, or run bamboo user add <name> on the server.' }));
+    } catch (e) { fill(out, errorBox(e)); }
+  }
+
+  function roleSelect(current) {
+    return h('select', null, roles.map(r => h('option', { value: r, selected: r === current }, r)));
+  }
+
+  function add() {
+    modal((close) => {
+      const name = h('input', { required: true, maxlength: 32, autocomplete: 'off', placeholder: 'ana' });
+      const display = h('input', { placeholder: 'defaults to the username' });
+      const role = roleSelect('member');
+      const teams = h('input', { placeholder: 'payments, sre' });
+      const company = h('input', { type: 'checkbox' });
+      const pw = passwordFields();
+      const go = h('button', { class: 'primary', type: 'submit' }, 'Add person');
+      return h('form', {
+        class: 'form',
+        onsubmit: async (e) => {
+          e.preventDefault();
+          go.disabled = true;
+          try {
+            const password = pw.check();
+            await api('/v1/admin/users', { method: 'POST', body: { username: name.value.trim(), display_name: display.value.trim() || null, role: role.value, teams: splitList(teams.value), company: company.checked, password } });
+            close();
+            toast('Added ' + name.value.trim());
+            load();
+          } catch (err) { fail(err); go.disabled = false; }
+        },
+      }, h('h2', null, 'Add a person'),
+      h('label', { class: 'field' }, 'Username (1-32 letters, digits, - _ . or @)', name),
+      h('label', { class: 'field' }, 'Name shown in the console', display),
+      h('label', { class: 'field' }, 'Role', role),
+      h('label', { class: 'field' }, 'Teams (comma-separated)', teams),
+      h('label', { class: 'check' }, company, 'Can read and publish company memory'),
+      pw.fields,
+      h('p', { class: 'muted small' }, 'Tell them the password yourself; Bamboo does not send it anywhere.'),
+      h('div', { class: 'row end' }, h('button', { type: 'button', onclick: close }, 'Cancel'), go));
+    });
+  }
+
+  function open(u) {
+    const self = u.username === me;
+    const display = h('input', { value: u.display_name || '' });
+    const role = roleSelect(u.role);
+    role.disabled = self;
+    const teams = h('input', { value: (u.teams || []).join(', ') });
+    const company = h('input', { type: 'checkbox', checked: !!u.company });
+    const save = h('button', { class: 'primary', type: 'submit' }, 'Save changes');
+    const d = drawer(h('div', null, h('div', { class: 'muted small' }, 'Person'), h('b', null, u.username)), [
+      h('dl', { class: 'kv' },
+        h('dt', null, 'Status'), h('dd', null, personStatus(u)),
+        h('dt', null, 'Active tokens'), h('dd', null, num(u.tokens)),
+        h('dt', null, 'Added'), h('dd', null, when(u.created_at)),
+        h('dt', null, 'Changed'), h('dd', null, when(u.updated_at))),
+      h('form', {
+        class: 'form section',
+        onsubmit: async (e) => {
+          e.preventDefault();
+          save.disabled = true;
+          const body = { display_name: display.value.trim() || u.username, teams: splitList(teams.value), company: company.checked };
+          if (!self) body.role = role.value;
+          try {
+            await api('/v1/admin/users/' + encodeURIComponent(u.username), { method: 'PATCH', body });
+            toast('Saved');
+            d.close();
+            load();
+          } catch (err) { fail(err); save.disabled = false; }
+        },
+      },
+      h('label', { class: 'field' }, 'Name shown in the console', display),
+      h('label', { class: 'field' }, 'Role', role),
+      self ? h('p', { class: 'muted small' }, 'You cannot change your own role; ask another administrator.') : null,
+      h('label', { class: 'field' }, 'Teams (comma-separated)', teams),
+      h('label', { class: 'check' }, company, 'Can read and publish company memory'),
+      h('div', { class: 'row end' }, save)),
+    ], h('div', { class: 'row' },
+      h('button', { onclick: () => resetPassword(u, d) }, 'Reset password'),
+      h('button', { class: 'danger', onclick: () => revokeTokens(u, d) }, 'Revoke tokens'),
+      h('span', { class: 'spacer' }),
+      self ? null : u.disabled
+        ? h('button', { onclick: () => setDisabled(u, false, d) }, 'Enable')
+        : h('button', { class: 'danger', onclick: () => setDisabled(u, true, d) }, 'Disable')));
+  }
+
+  async function setDisabled(u, disabled, d) {
+    if (disabled) {
+      const ok = await confirmAction({ title: `Disable ${u.username}?`, body: h('p', { class: 'muted' }, 'They are signed out at once and cannot sign in. Their tokens stop working here at once and on other gateways within 30 seconds. Their memories are kept, and you can enable them again later.'), word: u.username, label: 'Disable', danger: true });
+      if (!ok) return;
+    }
+    try {
+      await api('/v1/admin/users/' + encodeURIComponent(u.username), { method: 'PATCH', body: { disabled } });
+      toast(disabled ? 'Disabled' : 'Enabled');
+      d.close();
+      load();
+    } catch (e) { fail(e); }
+  }
+
+  function resetPassword(u, d) {
+    modal((close) => {
+      const pw = passwordFields();
+      const go = h('button', { class: 'primary', type: 'submit' }, 'Set password');
+      return h('form', {
+        class: 'form',
+        onsubmit: async (e) => {
+          e.preventDefault();
+          go.disabled = true;
+          try {
+            const password = pw.check();
+            await api('/v1/admin/users/' + encodeURIComponent(u.username) + '/password', { method: 'POST', body: { password } });
+            close();
+            toast('Password set');
+            d.close();
+            load();
+          } catch (err) { fail(err); go.disabled = false; }
+        },
+      }, h('h2', null, `New password for ${u.username}`),
+      h('p', { class: 'muted' }, 'This clears a lockout and signs them out everywhere.'),
+      pw.fields,
+      h('div', { class: 'row end' }, h('button', { type: 'button', onclick: close }, 'Cancel'), go));
+    });
+  }
+
+  async function revokeTokens(u, d) {
+    const ok = await confirmAction({ title: `Revoke every token of ${u.username}?`, body: h('p', { class: 'muted' }, 'Every token they made, and every token that acts as them, stops working: here at once, on other gateways within 30 seconds. Their memories are kept.'), word: u.username, label: 'Revoke tokens', danger: true });
+    if (!ok) return;
+    try {
+      const r = await api('/v1/admin/users/' + encodeURIComponent(u.username) + '/tokens', { method: 'DELETE' });
+      toast(`Revoked ${(r.revoked || []).length} token(s)`);
+      d.close();
+      load();
+    } catch (e) { fail(e); }
+  }
+
+  fill(main,
+    header('People', 'Who can sign in to this server with a username and password, and their roles.', h('button', { class: 'primary', onclick: add }, '+ Add person')),
+    h('div', { class: 'card pad0' }, out),
+    h('p', { class: 'muted small section' }, 'Roles: admin manages everything; member reads and writes within their teams; read-only only reads; auditor only reads the audit trail. Five wrong passwords in a row lock an account for 15 minutes.'));
+  load();
 }
 
 /* ---------- Audit ---------- */
@@ -1671,6 +1902,7 @@ const VIEWS = {
   graph: viewGraph,
   review: viewReview,
   access: viewAccess,
+  people: viewPeople,
   audit: viewAudit,
   maintenance: viewMaintenance,
   query: viewQuery,

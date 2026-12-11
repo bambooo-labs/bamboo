@@ -1,6 +1,6 @@
 # Bamboo — shared memory for your AI agents and your team
 
-[![Coverage](https://img.shields.io/badge/coverage-92.8%25-97ca00)](docs/REFERENCE.md#coverage)
+[![Coverage](https://img.shields.io/badge/coverage-92.9%25-97ca00)](docs/REFERENCE.md#coverage)
 [![License](https://img.shields.io/badge/license-Elastic--2.0-007ec6)](LICENSE)
 
 AI assistants forget everything when a conversation ends, and each tool remembers on its own. **Bamboo gives all your AI agents, and your whole team, one shared memory.** Claude, Cursor, ChatGPT and your own agents save the facts worth keeping, and when a question comes up, Bamboo hands back the facts that matter, with their dates and sources.
@@ -272,7 +272,7 @@ Start with `bamboo serve --require-token --http 0.0.0.0:8080 --tls-cert cert.pem
 <details>
 <summary><b>How do I see everything that is stored, or delete something?</b></summary>
 
-Open the admin console at `http://127.0.0.1:8080/admin`. **Memories** lists, searches and corrects facts, with each one's history and audit trail; **Graph** shows how memories, subjects and sources connect, 50 memories at a time. On a server started with `--require-token`, sign in with a token from `bamboo token create <name> --admin`.
+Open the admin console at `http://127.0.0.1:8080/admin`. **Memories** lists, searches and corrects facts, with each one's history and audit trail; **Graph** shows how memories, subjects and sources connect, 50 memories at a time. On a server started with `--require-token`, sign in with a username and password from `bamboo user add <name> --role admin`, or with a token from `bamboo token create <name> --admin`; **People** adds and manages everyone else ([people and roles](docs/REFERENCE.md#people-and-password-sign-in)).
 
 Or with openCypher at `POST /v1/cypher`:
 

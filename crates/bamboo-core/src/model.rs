@@ -174,6 +174,12 @@ pub struct ScopeSet {
     /// memories are readable, but publishing to them needs membership.
     #[serde(default)]
     pub inherited: BTreeSet<String>,
+    /// Read-only callers may read, but the engine refuses every write.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Auditors may read the audit trail (every entry) and nothing else.
+    #[serde(default)]
+    pub auditor: bool,
 }
 
 impl ScopeSet {
@@ -184,6 +190,8 @@ impl ScopeSet {
             company: false,
             admin: false,
             inherited: BTreeSet::new(),
+            read_only: false,
+            auditor: false,
         }
     }
 
@@ -204,6 +212,8 @@ impl ScopeSet {
             company: true,
             admin: true,
             inherited: BTreeSet::new(),
+            read_only: false,
+            auditor: false,
         }
     }
 
@@ -243,6 +253,60 @@ impl ScopeSet {
     pub fn can_supersede(&self, visibility: &Visibility, owner: &str) -> bool {
         self.can_modify(visibility, owner)
             || (self.can_read(visibility, owner) && self.can_publish(visibility))
+    }
+}
+
+/// A person's role, mapped onto a [`ScopeSet`] by [`Role::apply`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Role {
+    /// Everything, including other people's memory and `/v1/admin`.
+    Admin,
+    /// Reads and writes within their own scopes.
+    #[default]
+    Member,
+    /// Reads within their own scopes; the engine refuses every write.
+    ReadOnly,
+    /// Reads the audit trail and nothing else.
+    Auditor,
+}
+
+impl Role {
+    /// Every role, in the order the console lists them.
+    pub const ALL: [Role; 4] = [Role::Admin, Role::Member, Role::ReadOnly, Role::Auditor];
+
+    /// `admin`, `member`, `read-only` or `auditor`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::Member => "member",
+            Role::ReadOnly => "read-only",
+            Role::Auditor => "auditor",
+        }
+    }
+
+    /// Parse a role name (case-insensitive; `readonly` and `read_only` too).
+    pub fn parse(s: &str) -> Option<Role> {
+        match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "admin" => Some(Role::Admin),
+            "member" => Some(Role::Member),
+            "read-only" | "readonly" => Some(Role::ReadOnly),
+            "auditor" => Some(Role::Auditor),
+            _ => None,
+        }
+    }
+
+    /// Set the scope flags this role grants or withholds.
+    pub fn apply(self, scope: &mut ScopeSet) {
+        scope.admin = self == Role::Admin;
+        scope.read_only = self == Role::ReadOnly;
+        scope.auditor = self == Role::Auditor;
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

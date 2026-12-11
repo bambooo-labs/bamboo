@@ -25,4 +25,4 @@ pub mod storage_url;
 pub use error::{BambooError, Result};
 pub use id::{IdempotencyKey, ObjectId};
 pub use keys::Key;
-pub use model::{ScopeSet, TemporalFilter, Value, Visibility};
+pub use model::{Role, ScopeSet, TemporalFilter, Value, Visibility};
