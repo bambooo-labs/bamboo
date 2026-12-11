@@ -2114,7 +2114,7 @@ async fn admin_console_and_api() {
         j["record"].get("hash").is_none(),
         "the hash is not sent: {j}"
     );
-    let who = json!({"query": "CREATE (f:Fact {text: 'from laptop'}) RETURN f.owner AS owner"});
+    let who = json!({"query": "CREATE (f:Fact {text: 'from laptop'}) RETURN f.owner AS owner, f.updated_by AS by"});
     let (s, j) = http(
         &app,
         "POST",
@@ -2124,9 +2124,21 @@ async fn admin_console_and_api() {
         &[],
     )
     .await;
-    assert_eq!((s, &j["rows"]), (200, &json!([["alex"]])), "{j}");
+    assert_eq!(
+        (s, &j["rows"]),
+        (200, &json!([["alex", "alex"]])),
+        "the token's principal is the memory's owner and its last editor: {j}"
+    );
 
     let (_, j) = http(&app, "GET", "/v1/admin/tokens", Some(&admin), None, &[]).await;
+    assert!(
+        j["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.get("owner").is_some()),
+        "each token says who made it: {j}"
+    );
     let names: Vec<&str> = j["tokens"]
         .as_array()
         .unwrap()

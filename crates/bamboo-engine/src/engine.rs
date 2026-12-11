@@ -483,6 +483,7 @@ impl Engine {
                 Begin::Fresh(t) => t,
             };
             txn.audit = crate::audit::AuditContext::statement(scope, &req.query);
+            txn.tx.actor.clone_from(&txn.audit.actor);
             // `begin` loaded the index; writes keep it current even while
             // searches are told not to use it.
             env.ivf.clone_from(&txn.tx.ivf);
@@ -644,6 +645,7 @@ impl Engine {
                     Begin::Fresh(t) => t,
                 };
                 txn.audit = crate::audit::AuditContext::admin(scope, &req.query);
+                txn.tx.actor.clone_from(&txn.audit.actor);
                 let now = txn.tx.now;
                 let (name, changed) = match cmd {
                     AdminCommand::CreateIndex {

@@ -315,7 +315,7 @@ pub async fn tokens(st: &AppState, caller: &Caller, all: bool) -> Result<J> {
             json!({
                 "id": t.id, "name": t.name, "principal": t.principal, "teams": t.teams,
                 "company": t.company, "admin": t.admin, "partitions": t.partitions,
-                "created_at": t.created_at, "revoked_at": t.revoked_at,
+                "created_at": t.created_at, "revoked_at": t.revoked_at, "owner": t.owner,
             })
         })
         .collect();
