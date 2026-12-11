@@ -51,6 +51,41 @@ pub const MAX_USERNAME_CHARS: usize = 32;
 pub const MIN_PASSWORD_CHARS: usize = 12;
 /// Longest password accepted (hashing cost grows with length).
 pub const MAX_PASSWORD_BYTES: usize = 1024;
+
+/// The result of a password sign-in.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoginOutcome {
+    SignedIn(UserRecord),
+    Refused {
+        reason: LoginRefusal,
+        /// This failed attempt locked the account.
+        locked_now: bool,
+    },
+}
+
+/// Why a password sign-in was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginRefusal {
+    UnknownUser,
+    Disabled,
+    Locked,
+    WrongPassword,
+    /// Another attempt on the same account changed it first.
+    Busy,
+}
+
+impl LoginRefusal {
+    /// A short description for the audit trail.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LoginRefusal::UnknownUser => "no such account",
+            LoginRefusal::Disabled => "account disabled",
+            LoginRefusal::Locked => "account locked",
+            LoginRefusal::WrongPassword => "wrong password",
+            LoginRefusal::Busy => "another attempt at the same time",
+        }
+    }
+}
 const ID_BYTES: usize = 8;
 const SECRET_BYTES: usize = 24;
 const SALT_BYTES: usize = 16;
@@ -473,25 +508,67 @@ impl UserStore {
         password: &str,
         now: Micros,
     ) -> Result<Option<UserRecord>> {
+        Ok(match self.login_checked_at(username, password, now).await? {
+            LoginOutcome::SignedIn(u) => Some(u),
+            LoginOutcome::Refused { .. } => None,
+        })
+    }
+
+    /// [`UserStore::login`], saying why a sign-in was refused and whether
+    /// this attempt locked the account (for the audit trail; the person is
+    /// told the same thing whatever the reason).
+    pub async fn login_checked(&self, username: &str, password: &str) -> Result<LoginOutcome> {
+        self.login_checked_at(username, password, now_micros())
+            .await
+    }
+
+    /// [`UserStore::login_checked`] at a given time (tests).
+    pub async fn login_checked_at(
+        &self,
+        username: &str,
+        password: &str,
+        now: Micros,
+    ) -> Result<LoginOutcome> {
         let current = if name_shape_ok(username) {
             get_json::<UserRecord>(self.store.as_ref(), &user_path(username)).await?
         } else {
             None
         };
-        let taken = match current {
+        let refused = |reason| LoginOutcome::Refused {
+            reason,
+            locked_now: false,
+        };
+        let (taken, early) = match current {
             Some((rec, etag)) if !rec.disabled && !rec.locked_at(now) => {
-                self.take_try(rec, etag, now).await?
+                let t = self.take_try(rec, etag, now).await?;
+                let busy = t.is_none().then_some(LoginRefusal::Busy);
+                (t, busy)
             }
-            _ => {
+            other => {
                 self.touch_decoy(now).await?;
-                None
+                let why = match other {
+                    None => LoginRefusal::UnknownUser,
+                    Some((r, _)) if r.disabled => LoginRefusal::Disabled,
+                    Some(_) => LoginRefusal::Locked,
+                };
+                (None, Some(why))
             }
         };
         let phc = taken
             .as_ref()
             .map_or(decoy_hash(), |r| r.password_hash.as_str());
-        if !verify_password(password, phc) || taken.is_none() {
-            return Ok(None);
+        let right = verify_password(password, phc);
+        if let Some(why) = early {
+            return Ok(refused(why));
+        }
+        let Some(taken) = taken else {
+            return Ok(refused(LoginRefusal::Busy));
+        };
+        if !right {
+            return Ok(LoginOutcome::Refused {
+                reason: LoginRefusal::WrongPassword,
+                locked_now: taken.locked_at(now),
+            });
         }
         // Right password: start the count again. Re-read inside the
         // conditional update, so a person disabled meanwhile is refused.
@@ -506,8 +583,9 @@ impl UserStore {
             })
             .await
         {
-            Ok(r) => Ok(Some(r)),
-            Err(BambooError::Unauthenticated(_) | BambooError::NotFound(_)) => Ok(None),
+            Ok(r) => Ok(LoginOutcome::SignedIn(r)),
+            Err(BambooError::Unauthenticated(_)) => Ok(refused(LoginRefusal::Disabled)),
+            Err(BambooError::NotFound(_)) => Ok(refused(LoginRefusal::UnknownUser)),
             Err(e) => Err(e),
         }
     }
@@ -1014,5 +1092,69 @@ mod tests {
         assert!(s.verify(&t2).await.unwrap().is_some());
         assert_eq!(s.sweep(now_micros()).await.unwrap(), 3);
         assert_eq!(s.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refusals_say_why_and_when_an_account_locks() {
+        let (users, _) = stores();
+        users.create(ana()).await.unwrap();
+        let now = now_micros();
+        let why = |o: LoginOutcome| match o {
+            LoginOutcome::Refused { reason, locked_now } => (reason, locked_now),
+            LoginOutcome::SignedIn(_) => panic!("signed in"),
+        };
+        assert_eq!(
+            why(users.login_checked_at("nobody", PW, now).await.unwrap()),
+            (LoginRefusal::UnknownUser, false)
+        );
+        for i in 1..MAX_FAILED_LOGINS {
+            assert_eq!(
+                why(users.login_checked_at("ana", "wrong", now).await.unwrap()),
+                (LoginRefusal::WrongPassword, false),
+                "attempt {i}"
+            );
+        }
+        // The fifth failure locks the account; later attempts are refused
+        // as locked, even with the right password.
+        assert_eq!(
+            why(users.login_checked_at("ana", "wrong", now).await.unwrap()),
+            (LoginRefusal::WrongPassword, true)
+        );
+        assert_eq!(
+            why(users.login_checked_at("ana", PW, now).await.unwrap()),
+            (LoginRefusal::Locked, false)
+        );
+        let later = now + i64::try_from(LOCKOUT.as_micros()).unwrap() + 1;
+        assert!(matches!(
+            users.login_checked("ana", PW).await.unwrap(),
+            LoginOutcome::Refused { .. }
+        ));
+        assert!(matches!(
+            users.login_checked_at("ana", PW, later).await.unwrap(),
+            LoginOutcome::SignedIn(u) if u.username == "ana"
+        ));
+        users
+            .change(
+                "ana",
+                &UserChange {
+                    disabled: Some(true),
+                    ..UserChange::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            why(users.login_checked_at("ana", PW, later).await.unwrap()),
+            (LoginRefusal::Disabled, false)
+        );
+        for r in [
+            LoginRefusal::UnknownUser,
+            LoginRefusal::Disabled,
+            LoginRefusal::Locked,
+            LoginRefusal::WrongPassword,
+            LoginRefusal::Busy,
+        ] {
+            assert!(!r.as_str().is_empty());
+        }
     }
 }
