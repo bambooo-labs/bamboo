@@ -535,6 +535,39 @@ fn people_from_the_cli() {
         !list.contains("alice") && list.contains("agent-b"),
         "{list}"
     );
+
+    // Every change went to the audit inbox, by `cli`, without a password.
+    let inbox = dir.path().join("d").join("_catalog").join("audit-inbox");
+    let mut names: Vec<_> = std::fs::read_dir(&inbox)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    names.sort();
+    let events: Vec<serde_json::Value> = names
+        .iter()
+        .map(|p| serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap())
+        .collect();
+    let actions: Vec<&str> = events
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "user_added",
+            "user_disabled",
+            "user_enabled",
+            "password_reset",
+            "token_created",
+            "token_created",
+            "token_revoked",
+        ]
+    );
+    assert!(events.iter().all(|e| e["actor"] == "cli"));
+    assert_eq!(events[0]["subject"], "alice");
+    assert_eq!(events[0]["detail"], "role admin, teams support, company");
+    let all = events.iter().map(|e| e.to_string()).collect::<String>();
+    assert!(!all.contains("horse") && !all.contains("passphrase"), "{all}");
 }
 
 #[test]
@@ -585,6 +618,55 @@ fn issued_tokens_from_the_cli() {
         .map(|_| post(&serve.http, "/oauth/register", &reg).0)
         .collect();
     assert_eq!(statuses, [201, 201, 201, 201, 201, 429]);
+
+    // `bamboo audit export` downloads the trail, with the CLI's events
+    // folded in by the server.
+    let root = run(&["token", "create", "root", "--admin"]);
+    let root = root.trim().to_string();
+    let url = format!("http://{}", serve.http);
+    let out_file = dir.path().join("audit.ndjson");
+    let export = |extra: &[&str]| {
+        let out = clean_cmd(&["audit", "export", "--url", &url, "--token", &root])
+            .args(extra)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let lines: Vec<serde_json::Value> = loop {
+        let (ok, out, err) = export(&["--action", "token_created"]);
+        assert!(ok, "{err}");
+        let lines: Vec<serde_json::Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        if lines.len() == 2 || Instant::now() > deadline {
+            break lines;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|l| l["actor"] == "cli"));
+    assert!(lines[0]["detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("name agent-a, principal agent-a, teams support"));
+    let (ok, _, err) = export(&["--out", out_file.to_str().unwrap(), "--actor", "agent-a"]);
+    assert!(ok, "{err}");
+    assert!(err.contains("Wrote 1 audit entries"), "{err}");
+    let saved = std::fs::read_to_string(&out_file).unwrap();
+    assert!(saved.contains("\"actor\":\"agent-a\""), "{saved}");
+    let (ok, _, err) = export(&["--since", "yesterday"]);
+    assert!(!ok && err.contains("RFC 3339"), "{err}");
+    let out = clean_cmd(&["audit", "export", "--url", &url, "--token", &token])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("403"));
     drop(serve);
 
     run(&["token", "revoke", "agent-a"]);
@@ -592,8 +674,14 @@ fn issued_tokens_from_the_cli() {
     assert!(run(&["token", "list", "--all"]).contains("revoked"));
     let json: serde_json::Value =
         serde_json::from_str(&run(&["token", "list", "--all", "--json"])).unwrap();
-    assert_eq!(json[0]["name"], "agent-a");
-    assert!(json[0]["secret_sha256"].is_string());
+    let a = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "agent-a")
+        .unwrap();
+    assert!(a["revoked_at"].is_string());
+    assert!(a["secret_sha256"].is_string());
 }
 
 /// A one-thread OpenAI-compatible embeddings server: texts mentioning

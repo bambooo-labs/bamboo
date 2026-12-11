@@ -18,6 +18,7 @@
 //! A config file is optional: see [`settings`] for how flags, `BAMBOO_*`
 //! environment variables, the file and defaults combine.
 
+mod audit;
 mod connect;
 mod inspect;
 mod mcp_bridge;
@@ -36,6 +37,7 @@ use bamboo_gateway::grpc::{bind, serve_grpc, GrpcAuth, GrpcService};
 use bamboo_gateway::http::{serve_http, AppState};
 use bamboo_gateway::metrics::Metrics;
 use bamboo_gateway::router::Router;
+use bamboo_gateway::security::action;
 use bamboo_gateway::service::EngineService;
 use bamboo_storage::backend::{build_object_store, StorageBackend};
 use bamboo_storage::cache::{build_db_cache, BuiltCache};
@@ -322,6 +324,40 @@ enum Cmd {
     User {
         #[command(subcommand)]
         cmd: UserCmd,
+    },
+    /// Read the audit trail of a running Bamboo.
+    Audit {
+        #[command(subcommand)]
+        cmd: AuditCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AuditCmd {
+    /// Download every entry the token may read (administrators and
+    /// auditors), oldest first, as newline-delimited JSON.
+    Export {
+        /// Bamboo's HTTP address. Also BAMBOO_URL.
+        #[arg(long, env = "BAMBOO_URL", default_value = mcp_bridge::DEFAULT_URL)]
+        url: String,
+        /// Bearer token of an administrator or auditor. Also BAMBOO_TOKEN.
+        #[arg(long, env = "BAMBOO_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        /// Entries at or after this RFC 3339 time.
+        #[arg(long)]
+        since: Option<String>,
+        /// Entries at or before this RFC 3339 time.
+        #[arg(long)]
+        until: Option<String>,
+        /// Only this actor's entries.
+        #[arg(long)]
+        actor: Option<String>,
+        /// Only entries with this action (e.g. sign_in_failed).
+        #[arg(long)]
+        action: Option<String>,
+        /// Write to this file instead of stdout.
+        #[arg(long, short)]
+        out: Option<std::path::PathBuf>,
     },
 }
 
@@ -997,6 +1033,30 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Token { cmd } => token(cmd).await,
         Cmd::User { cmd } => user(cmd).await,
+        Cmd::Audit {
+            cmd:
+                AuditCmd::Export {
+                    url,
+                    token,
+                    since,
+                    until,
+                    actor,
+                    action,
+                    out,
+                },
+        } => {
+            let f = audit::Filters {
+                since,
+                until,
+                actor,
+                action,
+            };
+            let n = audit::export(&url, token.as_deref(), &f, out.as_deref()).await?;
+            if let Some(p) = &out {
+                eprintln!("Wrote {n} audit entries to {}.", p.display());
+            }
+            Ok(())
+        }
         Cmd::Reembed {
             src,
             partition,
@@ -1643,6 +1703,19 @@ async fn connect_apps(a: ConnectArgs) -> Result<()> {
     Ok(())
 }
 
+/// The actor of changes made with `bamboo user` and `bamboo token`.
+const CLI_ACTOR: &str = "cli";
+
+/// Security events of the command line go to the bucket's audit inbox.
+fn cli_trail(
+    store: Arc<dyn bamboo_storage::object_store::ObjectStore>,
+) -> bamboo_gateway::security::Security {
+    bamboo_gateway::security::Security::new(
+        bamboo_core::config::AlertsConfig::default(),
+        Some(bamboo_storage::audit_inbox::AuditInbox::new(store)),
+    )
+}
+
 async fn token(cmd: TokenCmd) -> Result<()> {
     use bamboo_storage::tokens::{NewToken, TokenStore};
     let src = match &cmd {
@@ -1651,7 +1724,9 @@ async fn token(cmd: TokenCmd) -> Result<()> {
         | TokenCmd::Revoke { src, .. } => src,
     };
     let cfg = load(src, &Listen::default())?;
-    let store = TokenStore::new(build_object_store(&cfg.storage)?.store);
+    let os = build_object_store(&cfg.storage)?.store;
+    let trail = cli_trail(os.clone());
+    let store = TokenStore::new(os);
     match cmd {
         TokenCmd::Create {
             name,
@@ -1682,6 +1757,14 @@ async fn token(cmd: TokenCmd) -> Result<()> {
                 })
                 .await?;
             let r = &issued.record;
+            trail
+                .event(
+                    CLI_ACTOR,
+                    action::TOKEN_CREATED,
+                    &r.id,
+                    Some(bamboo_gateway::users::token_detail(r)),
+                )
+                .await;
             eprintln!(
                 "Created token `{}` (id {}) for principal `{}`. It is shown only once; send it as `Authorization: Bearer <token>`.",
                 r.name, r.id, r.principal
@@ -1742,6 +1825,14 @@ async fn token(cmd: TokenCmd) -> Result<()> {
         }
         TokenCmd::Revoke { id_or_name, .. } => {
             let r = store.revoke(&id_or_name).await?;
+            trail
+                .event(
+                    CLI_ACTOR,
+                    action::TOKEN_REVOKED,
+                    &r.id,
+                    Some(format!("name {}", r.name)),
+                )
+                .await;
             eprintln!(
                 "Revoked token `{}` (id {}); gateways stop accepting it within 30 seconds.",
                 r.name, r.id
@@ -1783,6 +1874,7 @@ async fn user(cmd: UserCmd) -> Result<()> {
     };
     let cfg = load(src, &Listen::default())?;
     let os = build_object_store(&cfg.storage)?.store;
+    let trail = cli_trail(os.clone());
     let users = UserStore::new(os.clone());
     let sessions = SessionStore::new(os.clone());
     let tokens = TokenStore::new(os);
@@ -1815,6 +1907,14 @@ async fn user(cmd: UserCmd) -> Result<()> {
                     password,
                 })
                 .await?;
+            trail
+                .event(
+                    CLI_ACTOR,
+                    action::USER_ADDED,
+                    &u.username,
+                    Some(bamboo_gateway::users::user_detail(&u)),
+                )
+                .await;
             eprintln!(
                 "Added `{}` ({}). They can sign in to the admin console with their username and password.",
                 u.username, u.role
@@ -1863,12 +1963,23 @@ async fn user(cmd: UserCmd) -> Result<()> {
         UserCmd::Disable { name, .. } => {
             users.change(&name, &switch(true)).await?;
             let ended = sessions.end_all(&name).await?.len();
+            trail
+                .event(
+                    CLI_ACTOR,
+                    action::USER_DISABLED,
+                    &name,
+                    Some(format!("{ended} sessions ended")),
+                )
+                .await;
             eprintln!(
                 "Disabled `{name}` and ended {ended} session(s). Their tokens stop working within 30 seconds."
             );
         }
         UserCmd::Enable { name, .. } => {
             users.change(&name, &switch(false)).await?;
+            trail
+                .event(CLI_ACTOR, action::USER_ENABLED, &name, None)
+                .await;
             eprintln!("Enabled `{name}`.");
         }
         UserCmd::ResetPassword {
@@ -1882,6 +1993,14 @@ async fn user(cmd: UserCmd) -> Result<()> {
             let password = read_password(password_stdin)?;
             users.set_password(&name, &password).await?;
             let ended = sessions.end_all(&name).await?.len();
+            trail
+                .event(
+                    CLI_ACTOR,
+                    action::PASSWORD_RESET,
+                    &name,
+                    Some(format!("lockout cleared, {ended} sessions ended")),
+                )
+                .await;
             eprintln!("Set a new password for `{name}` and ended {ended} session(s).");
         }
         UserCmd::RevokeTokens { name, .. } => {
@@ -1890,7 +2009,15 @@ async fn user(cmd: UserCmd) -> Result<()> {
                 if t.is_active()
                     && (t.owner.as_deref() == Some(name.as_str()) || t.principal == name)
                 {
-                    tokens.revoke(&t.id).await?;
+                    let r = tokens.revoke(&t.id).await?;
+                    trail
+                        .event(
+                            CLI_ACTOR,
+                            action::TOKEN_REVOKED,
+                            &r.id,
+                            Some(format!("name {}; every token of {name}", r.name)),
+                        )
+                        .await;
                     n += 1;
                 }
             }

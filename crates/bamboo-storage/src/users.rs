@@ -508,10 +508,12 @@ impl UserStore {
         password: &str,
         now: Micros,
     ) -> Result<Option<UserRecord>> {
-        Ok(match self.login_checked_at(username, password, now).await? {
-            LoginOutcome::SignedIn(u) => Some(u),
-            LoginOutcome::Refused { .. } => None,
-        })
+        Ok(
+            match self.login_checked_at(username, password, now).await? {
+                LoginOutcome::SignedIn(u) => Some(u),
+                LoginOutcome::Refused { .. } => None,
+            },
+        )
     }
 
     /// [`UserStore::login`], saying why a sign-in was refused and whether

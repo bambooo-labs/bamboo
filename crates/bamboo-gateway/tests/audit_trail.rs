@@ -173,7 +173,14 @@ async fn login(app: &axum::Router, user: &str, pw: &str) -> Reply {
 
 /// Export as `who` with `query`: the lines, parsed.
 async fn export(app: &axum::Router, who: As<'_>, query: &str) -> Vec<J> {
-    let r = call(app, "GET", &format!("/v1/admin/audit/export{query}"), who, None).await;
+    let r = call(
+        app,
+        "GET",
+        &format!("/v1/admin/audit/export{query}"),
+        who,
+        None,
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.text);
     assert_eq!(r.content_type, "application/x-ndjson");
     r.text
@@ -253,14 +260,28 @@ async fn sign_ins_and_changes_to_people_and_tokens_reach_the_trail() {
     assert_eq!(r.status, 200, "{}", r.text);
     let ci = r.json["record"]["id"].as_str().unwrap().to_string();
     let ci_secret = r.json["token"].as_str().unwrap().to_string();
-    let r = call(app, "DELETE", &format!("/v1/admin/tokens/{ci}"), As::Token(ROOT), None).await;
+    let r = call(
+        app,
+        "DELETE",
+        &format!("/v1/admin/tokens/{ci}"),
+        As::Token(ROOT),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.text);
     for change in [
         json!({"role": "read-only"}),
         json!({"disabled": true}),
         json!({"disabled": false, "display_name": "Ana Lima"}),
     ] {
-        let r = call(app, "PATCH", "/v1/admin/users/ana", As::Token(ROOT), Some(change)).await;
+        let r = call(
+            app,
+            "PATCH",
+            "/v1/admin/users/ana",
+            As::Token(ROOT),
+            Some(change),
+        )
+        .await;
         assert_eq!(r.status, 200, "{}", r.text);
     }
     let r = call(
@@ -314,29 +335,51 @@ async fn sign_ins_and_changes_to_people_and_tokens_reach_the_trail() {
     );
     // Who did what to whom.
     let added = find(&lines, "user_added")[0];
-    assert_eq!((&added["actor"], &added["subject"]), (&json!("root"), &json!("ana")));
+    assert_eq!(
+        (&added["actor"], &added["subject"]),
+        (&json!("root"), &json!("ana"))
+    );
     assert_eq!(added["detail"], "role member, teams sre");
     assert_eq!(added["partition"], "home");
     let failed = find(&lines, "sign_in_failed");
     assert_eq!(failed[0]["actor"], "anonymous");
     assert_eq!(failed[0]["subject"], "ana");
-    assert_eq!(failed[0]["detail"], "console from 192.0.2.10: wrong password");
+    assert_eq!(
+        failed[0]["detail"],
+        "console from 192.0.2.10: wrong password"
+    );
     assert_eq!(failed[1]["subject"], "nobody");
-    assert_eq!(failed[1]["detail"], "console from 192.0.2.10: no such account");
+    assert_eq!(
+        failed[1]["detail"],
+        "console from 192.0.2.10: no such account"
+    );
     let signed = find(&lines, "sign_in")[0];
-    assert_eq!((&signed["actor"], &signed["subject"]), (&json!("ana"), &json!("ana")));
+    assert_eq!(
+        (&signed["actor"], &signed["subject"]),
+        (&json!("ana"), &json!("ana"))
+    );
     let created = find(&lines, "token_created");
     assert_eq!(created[0]["actor"], "ana");
     assert_eq!(created[0]["subject"], mine.as_str());
     assert_eq!(created[1]["actor"], "root");
     assert_eq!(created[1]["subject"], ci.as_str());
     assert_eq!(created[1]["detail"], "name ci, principal ci-bot, teams sre");
-    assert_eq!(find(&lines, "role_changed")[0]["detail"], "member to read-only");
+    assert_eq!(
+        find(&lines, "role_changed")[0]["detail"],
+        "member to read-only"
+    );
     assert_eq!(find(&lines, "user_changed")[0]["detail"], "display name");
     assert_eq!(find(&lines, "sign_out")[0]["actor"], "ana");
     // No secret is ever recorded.
     let all = lines.iter().map(J::to_string).collect::<String>();
-    for secret in [PW, NEW_PW, "not the password", &secret, &ci_secret, &session] {
+    for secret in [
+        PW,
+        NEW_PW,
+        "not the password",
+        &secret,
+        &ci_secret,
+        &session,
+    ] {
         assert!(!all.contains(secret), "{secret} in the trail");
     }
     // Every entry is chained, and the chain verifies.
@@ -379,7 +422,13 @@ async fn lockouts_and_repeated_failures_raise_alerts() {
     let lines = export(app, As::Token(ROOT), "?action=alert").await;
     let alerts: Vec<String> = lines
         .iter()
-        .map(|l| format!("{} | {}", l["subject"].as_str().unwrap(), l["detail"].as_str().unwrap()))
+        .map(|l| {
+            format!(
+                "{} | {}",
+                l["subject"].as_str().unwrap(),
+                l["detail"].as_str().unwrap()
+            )
+        })
         .collect();
     assert_eq!(alerts.len(), 3, "{alerts:#?}");
     assert!(alerts[0].starts_with("account bo | failed_sign_ins: 3 failed sign-ins"));
@@ -400,11 +449,29 @@ async fn a_statement_that_deletes_many_memories_raises_an_alert() {
     })
     .await;
     let app = &s.app;
-    let r = cypher(app, As::Token(MEMBER), "UNWIND [1, 2, 3, 4, 5] AS i CREATE (:Note {i: i})", "other").await;
+    let r = cypher(
+        app,
+        As::Token(MEMBER),
+        "UNWIND [1, 2, 3, 4, 5] AS i CREATE (:Note {i: i})",
+        "other",
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.text);
-    let r = cypher(app, As::Token(MEMBER), "MATCH (n:Note) WHERE n.i <= 2 DETACH DELETE n", "other").await;
+    let r = cypher(
+        app,
+        As::Token(MEMBER),
+        "MATCH (n:Note) WHERE n.i <= 2 DETACH DELETE n",
+        "other",
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.text);
-    let r = cypher(app, As::Token(MEMBER), "MATCH (n:Note) DETACH DELETE n", "other").await;
+    let r = cypher(
+        app,
+        As::Token(MEMBER),
+        "MATCH (n:Note) DETACH DELETE n",
+        "other",
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.text);
     s.fold().await;
     let lines = export(app, As::Token(ROOT), "?action=alert").await;
@@ -422,13 +489,22 @@ async fn exports_are_oldest_first_filtered_and_for_admins_and_auditors_only() {
     let s = server(AlertsConfig::default()).await;
     let app = &s.app;
     for (i, p) in ["home", "other", "home", "other"].iter().enumerate() {
-        let r = cypher(app, As::Token(MEMBER), &format!("CREATE (:Note {{i: {i}}})"), p).await;
+        let r = cypher(
+            app,
+            As::Token(MEMBER),
+            &format!("CREATE (:Note {{i: {i}}})"),
+            p,
+        )
+        .await;
         assert_eq!(r.status, 200, "{}", r.text);
     }
     let lines = export(app, As::Token(ROOT), "").await;
     let writes: Vec<&J> = lines.iter().filter(|l| l["actor"] == "mia").collect();
     assert_eq!(writes.len(), 4, "{lines:#?}");
-    let parts: Vec<&str> = writes.iter().map(|l| l["partition"].as_str().unwrap()).collect();
+    let parts: Vec<&str> = writes
+        .iter()
+        .map(|l| l["partition"].as_str().unwrap())
+        .collect();
     assert_eq!(parts, vec!["home", "other", "home", "other"]);
     let at: Vec<&str> = lines.iter().map(|l| l["at"].as_str().unwrap()).collect();
     let mut sorted = at.clone();
@@ -437,24 +513,55 @@ async fn exports_are_oldest_first_filtered_and_for_admins_and_auditors_only() {
 
     // Filters.
     assert_eq!(export(app, As::Token(ROOT), "?actor=mia").await.len(), 4);
-    assert!(export(app, As::Token(ROOT), "?actor=nobody").await.is_empty());
+    assert!(export(app, As::Token(ROOT), "?actor=nobody")
+        .await
+        .is_empty());
     let future = "2999-01-01T00:00:00Z";
-    assert!(export(app, As::Token(ROOT), &format!("?since={future}")).await.is_empty());
+    assert!(export(app, As::Token(ROOT), &format!("?since={future}"))
+        .await
+        .is_empty());
     let past = "2000-01-01T00:00:00Z";
-    assert!(export(app, As::Token(ROOT), &format!("?until={past}")).await.is_empty());
+    assert!(export(app, As::Token(ROOT), &format!("?until={past}"))
+        .await
+        .is_empty());
     assert_eq!(
-        export(app, As::Token(ROOT), &format!("?since={past}&until={future}&actor=mia"))
-            .await
-            .len(),
+        export(
+            app,
+            As::Token(ROOT),
+            &format!("?since={past}&until={future}&actor=mia")
+        )
+        .await
+        .len(),
         4
     );
-    let r = call(app, "GET", "/v1/admin/audit/export?since=yesterday", As::Token(ROOT), None).await;
+    let r = call(
+        app,
+        "GET",
+        "/v1/admin/audit/export?since=yesterday",
+        As::Token(ROOT),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 400, "{}", r.text);
-    let r = call(app, "GET", "/v1/admin/audit/export?bogus=1", As::Token(ROOT), None).await;
+    let r = call(
+        app,
+        "GET",
+        "/v1/admin/audit/export?bogus=1",
+        As::Token(ROOT),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 400, "{}", r.text);
 
     // Roles: members and nobody are refused; auditors may export.
-    let r = call(app, "GET", "/v1/admin/audit/export", As::Token(MEMBER), None).await;
+    let r = call(
+        app,
+        "GET",
+        "/v1/admin/audit/export",
+        As::Token(MEMBER),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 403, "{}", r.text);
     let r = call(app, "GET", "/v1/admin/audit/export", As::Nobody, None).await;
     assert_eq!(r.status, 401, "{}", r.text);
@@ -492,7 +599,10 @@ async fn exports_page_through_long_trails() {
     }
     s.fold().await;
     let lines = export(&s.app, As::Token(ROOT), "?action=token_created").await;
-    let subjects: Vec<&str> = lines.iter().map(|l| l["subject"].as_str().unwrap()).collect();
+    let subjects: Vec<&str> = lines
+        .iter()
+        .map(|l| l["subject"].as_str().unwrap())
+        .collect();
     let expected: Vec<String> = (0..n).map(|i| format!("t{i:05}")).collect();
     assert_eq!(subjects, expected);
     s.engine.close().await.unwrap();
@@ -507,7 +617,13 @@ async fn the_summary_counts_writes_sign_ins_actors_and_alerts() {
     .await;
     let app = &s.app;
     for i in 0..3 {
-        cypher(app, As::Token(MEMBER), &format!("CREATE (:Note {{i: {i}}})"), "home").await;
+        cypher(
+            app,
+            As::Token(MEMBER),
+            &format!("CREATE (:Note {{i: {i}}})"),
+            "home",
+        )
+        .await;
     }
     call(
         app,
@@ -521,7 +637,14 @@ async fn the_summary_counts_writes_sign_ins_actors_and_alerts() {
     login(app, "ana", "wrong one").await;
     login(app, "ana", "wrong two").await;
     s.fold().await;
-    let r = call(app, "GET", "/v1/admin/audit/summary?days=3", As::Token(ROOT), None).await;
+    let r = call(
+        app,
+        "GET",
+        "/v1/admin/audit/summary?days=3",
+        As::Token(ROOT),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.text);
     let days = r.json["days"].as_array().unwrap();
     assert_eq!(days.len(), 3);
@@ -529,14 +652,31 @@ async fn the_summary_counts_writes_sign_ins_actors_and_alerts() {
     assert_eq!(today["writes"], 3, "{}", r.text);
     assert_eq!(today["sign_ins"], 1);
     assert_eq!(today["failed_sign_ins"], 2);
-    assert_eq!(r.json["top_actors"][0], json!({"actor": "mia", "entries": 3}));
+    assert_eq!(
+        r.json["top_actors"][0],
+        json!({"actor": "mia", "entries": 3})
+    );
     assert_eq!(r.json["alerts"].as_array().unwrap().len(), 2, "{}", r.text);
     assert_eq!(r.json["partial"], false);
     for bad in ["?days=0", "?days=32"] {
-        let r = call(app, "GET", &format!("/v1/admin/audit/summary{bad}"), As::Token(ROOT), None).await;
+        let r = call(
+            app,
+            "GET",
+            &format!("/v1/admin/audit/summary{bad}"),
+            As::Token(ROOT),
+            None,
+        )
+        .await;
         assert_eq!(r.status, 400, "{}", r.text);
     }
-    let r = call(app, "GET", "/v1/admin/audit/summary", As::Token(MEMBER), None).await;
+    let r = call(
+        app,
+        "GET",
+        "/v1/admin/audit/summary",
+        As::Token(MEMBER),
+        None,
+    )
+    .await;
     assert_eq!(r.status, 403, "{}", r.text);
     s.engine.close().await.unwrap();
 }

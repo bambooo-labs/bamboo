@@ -186,8 +186,8 @@ impl Security {
         now: Instant,
     ) {
         let where_ = place(via, peer);
-        let mut ev = AuditEvent::new(ANONYMOUS, action::SIGN_IN_FAILED)
-            .detail(format!("{where_}: {why}"));
+        let mut ev =
+            AuditEvent::new(ANONYMOUS, action::SIGN_IN_FAILED).detail(format!("{where_}: {why}"));
         if let Some(a) = attempted {
             ev = ev.subject(a);
         }
@@ -256,10 +256,7 @@ impl Security {
         }
         let q = f.entry(key.to_string()).or_default();
         q.push_back(now);
-        while q
-            .front()
-            .is_some_and(|t| now.duration_since(*t) >= window)
-        {
+        while q.front().is_some_and(|t| now.duration_since(*t) >= window) {
             q.pop_front();
         }
         q.len()
@@ -403,12 +400,26 @@ mod tests {
         let ip: IpAddr = "10.0.0.7".parse().unwrap();
         let t0 = Instant::now();
         for i in 0..2 {
-            s.sign_in_failed_at(Some("ana"), "wrong password", false, "console", Some(ip), t0 + Duration::from_secs(i))
-                .await;
+            s.sign_in_failed_at(
+                Some("ana"),
+                "wrong password",
+                false,
+                "console",
+                Some(ip),
+                t0 + Duration::from_secs(i),
+            )
+            .await;
         }
         assert!(alerts(&events(&inbox).await).is_empty());
-        s.sign_in_failed_at(Some("ana"), "wrong password", false, "console", Some(ip), t0 + Duration::from_secs(2))
-            .await;
+        s.sign_in_failed_at(
+            Some("ana"),
+            "wrong password",
+            false,
+            "console",
+            Some(ip),
+            t0 + Duration::from_secs(2),
+        )
+        .await;
         let evs = events(&inbox).await;
         assert_eq!(
             alerts(&evs),
@@ -429,8 +440,15 @@ mod tests {
             Some("console from 10.0.0.7: wrong password")
         );
         // The count starts again after an alert…
-        s.sign_in_failed_at(Some("ana"), "wrong password", false, "console", None, t0 + Duration::from_secs(3))
-            .await;
+        s.sign_in_failed_at(
+            Some("ana"),
+            "wrong password",
+            false,
+            "console",
+            None,
+            t0 + Duration::from_secs(3),
+        )
+        .await;
         assert_eq!(alerts(&events(&inbox).await).len(), 2);
         // …and failures older than the window do not count.
         let late = t0 + Duration::from_secs(1000);
