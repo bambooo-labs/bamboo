@@ -272,7 +272,7 @@ Start with `bamboo serve --require-token --http 0.0.0.0:8080 --tls-cert cert.pem
 <details>
 <summary><b>How do I see everything that is stored, or delete something?</b></summary>
 
-Open the admin console at `http://127.0.0.1:8080/admin`. **Memories** lists, searches and corrects facts, with each one's history and audit trail; **Graph** shows how memories, subjects and sources connect, 50 memories at a time. On a server started with `--require-token`, sign in with a token from `bamboo token create <name> --admin`.
+Open the admin console at `http://127.0.0.1:8080/admin`. **Memories** lists, searches and corrects facts, with each one's history and audit trail; **Graph** shows how memories, subjects and sources connect, 50 memories at a time. On a server started with `--require-token`, sign in with a username and password from `bamboo user add <name> --role admin`, or with a token from `bamboo token create <name> --admin`; **People** adds and manages everyone else ([people and roles](docs/REFERENCE.md#people-and-password-sign-in)).
 
 Or with openCypher at `POST /v1/cypher`:
 

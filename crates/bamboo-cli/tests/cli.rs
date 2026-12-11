@@ -437,6 +437,107 @@ fn doctor_reports_on_the_setup() {
 }
 
 #[test]
+fn people_from_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = format!("file://{}", dir.path().join("d").display());
+    let exec = |args: &[&str], stdin: &str| {
+        let mut child = clean_cmd(args)
+            .args(["--storage", &storage])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The command may exit before reading stdin; a closed pipe is fine.
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    let run = |args: &[&str], stdin: &str| {
+        let out = exec(args, stdin);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let fails = |args: &[&str], stdin: &str| {
+        let out = exec(args, stdin);
+        assert!(!out.status.success(), "{args:?} should fail");
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    let (_, err) = run(&["user", "list"], "");
+    assert!(err.contains("no people yet"), "{err}");
+    let add = [
+        "user",
+        "add",
+        "alice",
+        "--role",
+        "admin",
+        "--team",
+        "support",
+        "--company",
+        "--display-name",
+        "Alice A",
+        "--password-stdin",
+    ];
+    let (_, err) = run(&add, "correct horse battery\n");
+    assert!(err.contains("Added `alice` (admin)"), "{err}");
+    assert!(fails(&add, "correct horse battery\n").contains("already exists"));
+    let short = ["user", "add", "bob", "--password-stdin"];
+    assert!(fails(&short, "short\n").contains("at least 12"));
+    let long_name = "x".repeat(33);
+    let bad = fails(&["user", "add", &long_name, "--password-stdin"], "");
+    assert!(bad.contains("32"), "{bad}");
+    assert!(fails(&["user", "add", "bob", "--role", "boss"], "").contains("unknown role"));
+    // Without a terminal and without --password-stdin it explains what to do.
+    assert!(fails(&["user", "add", "bob"], "").contains("--password-stdin"));
+
+    let (out, _) = run(&["user", "list"], "");
+    assert!(
+        out.contains("alice") && out.contains("Alice A") && out.contains("support,company"),
+        "{out}"
+    );
+    assert!(out.contains("active"), "{out}");
+    assert!(!out.contains("argon2"), "hashes are never listed: {out}");
+
+    let (_, err) = run(&["user", "disable", "alice"], "");
+    assert!(err.contains("Disabled `alice`"), "{err}");
+    let (out, _) = run(&["user", "list", "--json"], "");
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(json[0]["username"], "alice");
+    assert_eq!(json[0]["disabled"], true);
+    assert!(!out.contains("argon2"), "{out}");
+    run(&["user", "enable", "alice"], "");
+    assert!(run(&["user", "list"], "").0.contains("active"));
+
+    let (_, err) = run(
+        &["user", "reset-password", "alice", "--password-stdin"],
+        "a brand new passphrase\n",
+    );
+    assert!(err.contains("Set a new password for `alice`"), "{err}");
+    let missing = fails(
+        &["user", "reset-password", "nobody", "--password-stdin"],
+        "",
+    );
+    assert!(missing.contains("no user `nobody`"), "{missing}");
+
+    run(&["token", "create", "alice"], "");
+    run(&["token", "create", "agent-b"], "");
+    let (_, err) = run(&["user", "revoke-tokens", "alice"], "");
+    assert!(err.contains("Revoked 1 token(s) of `alice`"), "{err}");
+    let (list, _) = run(&["token", "list"], "");
+    assert!(
+        !list.contains("alice") && list.contains("agent-b"),
+        "{list}"
+    );
+}
+
+#[test]
 fn issued_tokens_from_the_cli() {
     let dir = tempfile::tempdir().unwrap();
     let storage = format!("file://{}", dir.path().join("d").display());
@@ -1042,12 +1143,8 @@ fn claude_code_gets_the_skill_and_a_recall_hook() {
             c.env(k, v);
         }
         let mut child = c.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        // The command may exit before reading stdin; a closed pipe is fine.
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
         child.wait_with_output().unwrap()
     };
     let ok = |out: std::process::Output| {
