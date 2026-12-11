@@ -26,8 +26,8 @@ use bamboo_core::config::EngineConfig;
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::keys::Key;
 use bamboo_core::model::{
-    decode_record, encode_record, encode_seq, now_micros, Micros, PartitionMeta, TxOutcomeRecord,
-    TxStatus, FORMAT_VERSION,
+    decode_record, encode_record, encode_seq, now_micros, AuditChainPoint, Micros, PartitionMeta,
+    TxOutcomeRecord, TxStatus, FORMAT_VERSION,
 };
 use bamboo_core::IdempotencyKey;
 use bamboo_storage::cache::BuiltCache;
@@ -76,6 +76,8 @@ pub struct CommitOutcome {
 struct WriterState {
     schema: Schema,
     last_seq: u64,
+    /// The newest chained audit entry (`None` until the first one).
+    audit_tip: Option<AuditChainPoint>,
 }
 
 /// An open statement holding the writer mutex.
@@ -107,6 +109,8 @@ pub enum Begin {
 pub struct PartitionWriter {
     partition: String,
     db: Arc<Db>,
+    /// The bucket (for the audit inbox under `_catalog/`).
+    store: Arc<dyn ObjectStore>,
     keeper: Option<Arc<LeaseKeeper>>,
     state: Arc<Mutex<WriterState>>,
     cfg: EngineConfig,
@@ -168,7 +172,7 @@ impl PartitionWriter {
         epoch: u64,
         keeper: Option<Arc<LeaseKeeper>>,
     ) -> Result<Arc<Self>> {
-        let db = Arc::new(open_writer(store, partition, &db_options(cfg), cache).await?);
+        let db = Arc::new(open_writer(store.clone(), partition, &db_options(cfg), cache).await?);
         let kv: &dyn KvRead = db.as_ref();
         let now = now_micros();
         let meta = match kv.get(&Key::CatalogMeta.encode()?).await? {
@@ -248,13 +252,16 @@ impl PartitionWriter {
             .await
             .map_err(map_slate_err)?;
         handle.await_durable().await.map_err(map_slate_err)?;
+        let audit_tip = crate::audit::read_tip(db.as_ref()).await?;
         Ok(Arc::new(PartitionWriter {
             partition: partition.to_string(),
             db,
+            store,
             keeper,
             state: Arc::new(Mutex::new(WriterState {
                 schema,
                 last_seq: handle.seqnum(),
+                audit_tip,
             })),
             cfg: cfg.clone(),
             epoch,
@@ -273,6 +280,11 @@ impl PartitionWriter {
 
     pub fn config(&self) -> &EngineConfig {
         &self.cfg
+    }
+
+    /// The bucket the partition lives in.
+    pub fn store(&self) -> Arc<dyn ObjectStore> {
+        self.store.clone()
     }
 
     /// The underlying SlateDB handle (latest state, including the memtable).
@@ -382,7 +394,7 @@ impl PartitionWriter {
         // Visible-commit marker for readers' `min_seq` barrier (same batch, same seq).
         batch.put(Key::CatalogSeq.encode()?, encode_seq(seq));
         let (pending, objects) = tx.into_parts();
-        let audit_entries = crate::audit::entries(
+        let mut records = crate::audit::entries(
             &pending,
             &objects,
             &audit,
@@ -397,8 +409,12 @@ impl PartitionWriter {
                 properties_set: stats.properties_set,
             },
         )?;
-        for (k, v) in &audit_entries {
-            batch.put(k, v);
+        let tip = crate::audit::chain(&mut records, guard.audit_tip.as_ref())?;
+        for (k, v) in crate::audit::encode_entries(&records)? {
+            batch.put(&k, &v);
+        }
+        if let Some(t) = &tip {
+            batch.put(Key::AuditHead.encode()?, encode_record(t)?);
         }
         for (k, v) in pending {
             match v {
@@ -428,19 +444,26 @@ impl PartitionWriter {
             .map_err(map_slate_err)?;
         guard.last_seq = handle.seqnum();
         guard.schema = schema;
+        guard.audit_tip = tip;
         drop(guard);
         self.vectors_written
             .fetch_add(vectors_written, std::sync::atomic::Ordering::Relaxed);
+        self.durable(&handle, seq).await?;
+        Ok(CommitOutcome {
+            partition: self.partition.clone(),
+            seq: handle.seqnum(),
+            committed_at,
+            deduplicated: false,
+            result_json,
+            stats,
+        })
+    }
+
+    /// Wait until the batch with `seq` is durable in the object store.
+    async fn durable(&self, handle: &slatedb::WriteHandle, seq: u64) -> Result<()> {
         let timeout = Duration::from_millis(self.cfg.durability_timeout_ms.max(1));
         match tokio::time::timeout(timeout, handle.await_durable()).await {
-            Ok(Ok(())) => Ok(CommitOutcome {
-                partition: self.partition.clone(),
-                seq: handle.seqnum(),
-                committed_at,
-                deduplicated: false,
-                result_json,
-                stats,
-            }),
+            Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(match map_slate_err(e) {
                 BambooError::Fenced(m) => BambooError::Fenced(m),
                 other => BambooError::OutcomeUnknown(other.to_string()),
@@ -450,6 +473,60 @@ impl PartitionWriter {
                 timeout.as_millis()
             ))),
         }
+    }
+
+    /// Commit audit inbox objects as audit entries, in one atomic batch:
+    /// one entry per object, carrying the object's id, with an `AU/e/`
+    /// marker per object. Objects whose marker already exists (folded
+    /// before a crash, but not yet removed from the inbox) are skipped.
+    /// Returns how many entries were committed.
+    pub async fn append_events(
+        &self,
+        items: &[bamboo_storage::audit_inbox::InboxItem],
+    ) -> Result<usize> {
+        self.check_lease()?;
+        let mut guard = self.state.clone().lock_owned().await;
+        self.check_lease()?;
+        let kv: &dyn KvRead = self.db.as_ref();
+        let seq = guard.last_seq + 1;
+        let mut records = Vec::with_capacity(items.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for item in items {
+            if !seen.insert(item.id)
+                || kv
+                    .get(&Key::AuditFolded(item.id).encode()?)
+                    .await?
+                    .is_some()
+            {
+                continue;
+            }
+            records.push(crate::audit::inbox_entry(item, seq));
+        }
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let tip = crate::audit::chain(&mut records, guard.audit_tip.as_ref())?;
+        let mut batch = WriteBatch::new();
+        batch.put(Key::CatalogSeq.encode()?, encode_seq(seq));
+        for (k, v) in crate::audit::encode_entries(&records)? {
+            batch.put(&k, &v);
+        }
+        for r in &records {
+            batch.put(Key::AuditFolded(r.id).encode()?, encode_seq(seq));
+        }
+        if let Some(t) = &tip {
+            batch.put(Key::AuditHead.encode()?, encode_record(t)?);
+        }
+        let handle = self
+            .db
+            .write_with_options(batch, &WriteOptions { seqnum: seq })
+            .await
+            .map_err(map_slate_err)?;
+        guard.last_seq = handle.seqnum();
+        guard.audit_tip = tip;
+        drop(guard);
+        self.durable(&handle, seq).await?;
+        Ok(records.len())
     }
 
     /// Vectors committed since this writer opened.

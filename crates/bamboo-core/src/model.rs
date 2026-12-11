@@ -603,6 +603,114 @@ pub struct AuditRecord {
     pub relationships_created: u64,
     pub relationships_deleted: u64,
     pub properties_set: u64,
+    // Fields below were added after the first release and are encoded
+    // last: entries written before them decode through `AuditRecordV1`
+    // ([`AuditRecord::decode`]), and older binaries still read newer
+    // entries (bincode ignores trailing bytes).
+    /// Who or what a security event is about (a username, a token id).
+    pub subject: Option<String>,
+    /// Short description of a security event or maintenance job.
+    pub detail: Option<String>,
+    /// Hex SHA-256 of the entry before this one in the partition's chain
+    /// (see `bamboo_engine::audit`); `None` for entries written before the
+    /// chain existed.
+    pub prev_hash: Option<String>,
+}
+
+/// The first encoding of [`AuditRecord`], without the trailing fields.
+#[derive(Deserialize)]
+struct AuditRecordV1 {
+    id: crate::ObjectId,
+    seq: u64,
+    at: Micros,
+    actor: String,
+    action: String,
+    maintenance: bool,
+    statement_sha256: Option<String>,
+    idempotency_key: Option<String>,
+    created: Vec<crate::ObjectId>,
+    updated: Vec<crate::ObjectId>,
+    deleted: Vec<crate::ObjectId>,
+    ids_omitted: u64,
+    nodes_created: u64,
+    nodes_deleted: u64,
+    relationships_created: u64,
+    relationships_deleted: u64,
+    properties_set: u64,
+}
+
+impl AuditRecord {
+    /// Decode an `AU/t/` value, written by this or an earlier version.
+    pub fn decode(b: &[u8]) -> Result<AuditRecord> {
+        match decode_record::<AuditRecord>(b) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                let v1: AuditRecordV1 = decode_record(b).map_err(|_| e)?;
+                Ok(AuditRecord {
+                    id: v1.id,
+                    seq: v1.seq,
+                    at: v1.at,
+                    actor: v1.actor,
+                    action: v1.action,
+                    maintenance: v1.maintenance,
+                    statement_sha256: v1.statement_sha256,
+                    idempotency_key: v1.idempotency_key,
+                    created: v1.created,
+                    updated: v1.updated,
+                    deleted: v1.deleted,
+                    ids_omitted: v1.ids_omitted,
+                    nodes_created: v1.nodes_created,
+                    nodes_deleted: v1.nodes_deleted,
+                    relationships_created: v1.relationships_created,
+                    relationships_deleted: v1.relationships_deleted,
+                    properties_set: v1.properties_set,
+                    subject: None,
+                    detail: None,
+                    prev_hash: None,
+                })
+            }
+        }
+    }
+
+    /// An entry with no objects, counts or hash yet.
+    pub fn empty(id: crate::ObjectId, seq: u64, at: Micros, actor: &str, action: &str) -> Self {
+        AuditRecord {
+            id,
+            seq,
+            at,
+            actor: actor.to_string(),
+            action: action.to_string(),
+            maintenance: false,
+            statement_sha256: None,
+            idempotency_key: None,
+            created: Vec::new(),
+            updated: Vec::new(),
+            deleted: Vec::new(),
+            ids_omitted: 0,
+            nodes_created: 0,
+            nodes_deleted: 0,
+            relationships_created: 0,
+            relationships_deleted: 0,
+            properties_set: 0,
+            subject: None,
+            detail: None,
+            prev_hash: None,
+        }
+    }
+}
+
+/// A point in a partition's audit chain (`AU/head`, `AU/anchor`).
+///
+/// * `AU/head`: the newest entry (`seq`, `id`) and its own hash.
+/// * `AU/anchor`: written by retention. Entries with `seq` at or below it
+///   were removed (or are being removed), and `hash` is the hash the oldest
+///   kept entry records as its previous one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditChainPoint {
+    pub seq: u64,
+    pub id: crate::ObjectId,
+    /// Lowercase hex SHA-256.
+    pub hash: String,
 }
 
 /// Most object ids listed in one [`AuditRecord`].

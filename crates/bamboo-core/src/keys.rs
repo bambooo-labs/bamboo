@@ -53,6 +53,22 @@ pub const P_AUDIT: &[u8] = b"AU/";
 pub const P_AUDIT_TIME: &[u8] = b"AU/t/";
 /// Per-principal index of audit entries: `AU/a/{len}{actor}{!seq}{uuid}`.
 pub const P_AUDIT_ACTOR: &[u8] = b"AU/a/";
+/// Audit inbox objects already folded into the trail: `AU/e/{uuid}`
+/// (value: the commit sequence of their entry).
+pub const P_AUDIT_FOLDED: &[u8] = b"AU/e/";
+/// The newest entry of the audit chain and its hash.
+pub const K_AUDIT_HEAD: &[u8] = b"AU/head";
+/// Where retention cut the audit chain.
+pub const K_AUDIT_ANCHOR: &[u8] = b"AU/anchor";
+
+/// `AU/t/{!seq}`: entries with this commit sequence sort right after it,
+/// followed by every older entry.
+pub fn audit_seq_floor(seq: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(P_AUDIT_TIME.len() + 8);
+    out.extend_from_slice(P_AUDIT_TIME);
+    out.extend_from_slice(&(!seq).to_be_bytes());
+    out
+}
 
 /// Organisation membership, kept apart from memories: teams with their
 /// parent (`MB/t/{team}`), and who belongs to which team, both ways
@@ -397,6 +413,12 @@ pub enum Key {
         seq: u64,
         id: ObjectId,
     },
+    /// An audit inbox object already folded into the trail: `AU/e/{uuid}`.
+    AuditFolded(ObjectId),
+    /// The newest entry of the audit chain: `AU/head`.
+    AuditHead,
+    /// Where retention cut the audit chain: `AU/anchor`.
+    AuditAnchor,
     /// Which IVF index versions are active or being built: `VI/meta`.
     IvfMeta,
     /// A cluster centre: `VI/{version}/c/{cluster}`.
@@ -545,6 +567,12 @@ impl Key {
                 out.extend_from_slice(&(!seq).to_be_bytes());
                 push_id(&mut out, id);
             }
+            Key::AuditFolded(id) => {
+                out.extend_from_slice(P_AUDIT_FOLDED);
+                push_id(&mut out, id);
+            }
+            Key::AuditHead => out.extend_from_slice(K_AUDIT_HEAD),
+            Key::AuditAnchor => out.extend_from_slice(K_AUDIT_ANCHOR),
             Key::IvfMeta => out.extend_from_slice(b"VI/meta"),
             Key::IvfCentroid { version, cluster } => {
                 check_cluster(*cluster)?;
@@ -698,6 +726,18 @@ impl Key {
                 .to_string();
             let (seq, id) = audit_tail(&rest[len..])?;
             return Ok(Key::AuditByActor { actor, seq, id });
+        }
+        if let Some(r) = b.strip_prefix(P_AUDIT_FOLDED) {
+            if r.len() != OBJECT_ID_LEN {
+                return Err(bad("AU/e/ key has the wrong length"));
+            }
+            return Ok(Key::AuditFolded(ObjectId::parse_bytes(r)?));
+        }
+        if b == K_AUDIT_HEAD {
+            return Ok(Key::AuditHead);
+        }
+        if b == K_AUDIT_ANCHOR {
+            return Ok(Key::AuditAnchor);
         }
         Err(bad(&format!("unrecognised key {}", render_key(b))))
     }
@@ -1056,6 +1096,9 @@ mod tests {
             (any::<u64>(), arb_id()).prop_map(|(seq, id)| Key::Audit { seq, id }),
             ("[ -~/\\u{e9}]{0,40}", any::<u64>(), arb_id())
                 .prop_map(|(actor, seq, id)| Key::AuditByActor { actor, seq, id }),
+            arb_id().prop_map(Key::AuditFolded),
+            Just(Key::AuditHead),
+            Just(Key::AuditAnchor),
             Just(Key::IvfMeta),
             (any::<u64>(), 0..MAX_IVF_CLUSTERS)
                 .prop_map(|(version, cluster)| Key::IvfCentroid { version, cluster }),

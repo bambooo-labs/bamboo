@@ -1383,6 +1383,7 @@ impl<'a> Executor<'a> {
                 | Procedure::Dismiss => self.call_suggestion(proc, &a, guard).await?,
                 Procedure::Consolidate => self.call_consolidate(&a, guard).await?,
                 Procedure::Audit => self.call_audit(&a, guard).await?,
+                Procedure::AuditVerify => self.call_audit_verify(guard).await?,
                 Procedure::OrgSetTeam
                 | Procedure::OrgAddMember
                 | Procedure::OrgRemoveMember
@@ -1802,7 +1803,16 @@ impl<'a> Executor<'a> {
                 _ => return Err(type_err("memory.audit options must be a map")),
             },
         };
-        const KNOWN: [&str; 5] = ["since", "until", "actor", "object", "limit"];
+        const KNOWN: [&str; 8] = [
+            "since",
+            "until",
+            "actor",
+            "action",
+            "object",
+            "limit",
+            "order",
+            "after_seq",
+        ];
         if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
             return Err(BambooError::InvalidArgument(format!(
                 "unknown memory.audit option `{bad}`"
@@ -1824,6 +1834,29 @@ impl<'a> Executor<'a> {
             Some(Value::String(s)) => f.actor = Some(s.clone()),
             Some(_) => return Err(type_err("memory.audit actor must be a string")),
         }
+        match m.get("action") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => f.action = Some(s.clone()),
+            Some(_) => return Err(type_err("memory.audit action must be a string")),
+        }
+        let oldest = match m.get("order") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) if s == "newest" => false,
+            Some(Value::String(s)) if s == "oldest" => true,
+            Some(_) => {
+                return Err(type_err(
+                    "memory.audit order must be \"newest\" or \"oldest\"",
+                ))
+            }
+        };
+        let after_seq =
+            match m.get("after_seq") {
+                None | Some(Value::Null) => None,
+                Some(Value::Int(i)) if *i >= 0 && oldest => u64::try_from(*i).ok(),
+                Some(_) => return Err(type_err(
+                    "memory.audit after_seq must be a non-negative integer, with order \"oldest\"",
+                )),
+            };
         match m.get("object") {
             None | Some(Value::Null) => {}
             Some(Value::String(s)) => f.object = Some(ObjectId::parse(s)?),
@@ -1838,8 +1871,15 @@ impl<'a> Executor<'a> {
         let ids = |v: Vec<ObjectId>| {
             RtValue::List(v.iter().map(|i| RtValue::Str(i.as_string())).collect())
         };
-        Ok(list(&kv, &guard.scope, &f)
-            .await?
+        let found = if oldest {
+            // Exports read the whole trail page by page: not charged to
+            // the scan budget (administrators and auditors only).
+            crate::audit::list_oldest(self.raw(), &guard.scope, &f, after_seq).await?
+        } else {
+            list(&kv, &guard.scope, &f).await?
+        };
+        let opt = |v: Option<String>| v.map_or(RtValue::Null, RtValue::Str);
+        Ok(found
             .into_iter()
             .map(|r| {
                 let mut m = BTreeMap::new();
@@ -1867,9 +1907,51 @@ impl<'a> Executor<'a> {
                     "ids_omitted",
                     RtValue::Int(i64::try_from(r.ids_omitted).unwrap_or(i64::MAX)),
                 );
+                m.insert("subject", opt(r.subject));
+                m.insert("detail", opt(r.detail));
+                m.insert("prev_hash", opt(r.prev_hash));
                 m
             })
             .collect())
+    }
+
+    /// `memory.auditVerify()`: check the audit chain of this partition
+    /// (administrators and auditors only).
+    async fn call_audit_verify(
+        &mut self,
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        if !(guard.scope.admin || guard.scope.auditor) {
+            return Err(BambooError::Forbidden(
+                "memory.auditVerify needs an administrator or auditor".into(),
+            ));
+        }
+        let kv = self.raw();
+        let partition = match kv
+            .get(&bamboo_core::keys::Key::CatalogMeta.encode()?)
+            .await?
+        {
+            Some(b) => {
+                bamboo_core::model::decode_record::<bamboo_core::model::PartitionMeta>(&b)?
+                    .partition
+            }
+            None => String::new(),
+        };
+        let r = crate::audit::verify(kv).await?;
+        let int = |n: u64| RtValue::Int(i64::try_from(n).unwrap_or(i64::MAX));
+        let mut m = BTreeMap::new();
+        m.insert("partition", RtValue::Str(partition));
+        m.insert("checked", int(r.checked));
+        m.insert("ok", RtValue::Bool(r.ok));
+        m.insert(
+            "broken_id",
+            r.broken
+                .map_or(RtValue::Null, |id| RtValue::Str(id.as_string())),
+        );
+        m.insert("reason", r.reason.map_or(RtValue::Null, RtValue::Str));
+        m.insert("head", r.head.map_or(RtValue::Null, RtValue::Str));
+        m.insert("anchor_seq", r.anchor_seq.map_or(RtValue::Null, int));
+        Ok(vec![m])
     }
 
     async fn call_suggestion(

@@ -21,6 +21,44 @@ pub struct BambooConfig {
     pub gateway: GatewayConfig,
     #[serde(default)]
     pub embedding: EmbeddingConfig,
+    #[serde(default)]
+    pub audit: AuditConfig,
+}
+
+/// `[audit]`: how long the audit trail is kept, and how often the home
+/// partition's writer folds security events into it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    /// Days an entry is kept; 0 keeps every entry.
+    #[serde(default = "default_audit_retention_days")]
+    pub retention_days: u32,
+    /// Seconds between two reads of the audit inbox.
+    #[serde(default = "default_audit_fold_secs")]
+    pub fold_secs: u64,
+    /// Seconds between two retention runs.
+    #[serde(default = "default_audit_retention_check_secs")]
+    pub retention_check_secs: u64,
+}
+
+fn default_audit_retention_days() -> u32 {
+    365
+}
+fn default_audit_fold_secs() -> u64 {
+    5
+}
+fn default_audit_retention_check_secs() -> u64 {
+    3_600
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        AuditConfig {
+            retention_days: default_audit_retention_days(),
+            fold_secs: default_audit_fold_secs(),
+            retention_check_secs: default_audit_retention_check_secs(),
+        }
+    }
 }
 
 /// `[embedding]`: turn text into vectors on the server, through any
@@ -398,6 +436,19 @@ impl BambooConfig {
     pub fn validate(&self) -> Result<()> {
         self.embedding.resolve()?;
         let g = &self.gateway;
+        let w = g.alerts.webhook_url.trim();
+        let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
+            .iter()
+            .any(|l| {
+                w.strip_prefix(l)
+                    .is_some_and(|r| r.is_empty() || r.starts_with([':', '/']))
+            });
+        if !w.is_empty() && !(w.starts_with("https://") || local) {
+            return Err(BambooError::Config(
+                "gateway.alerts.webhook_url must be an https:// URL (or http:// on this machine)"
+                    .into(),
+            ));
+        }
         if g.tls_cert.trim().is_empty() != g.tls_key.trim().is_empty() {
             return Err(BambooError::Config(
                 "HTTPS needs both gateway.tls_cert and gateway.tls_key (BAMBOO_TLS_CERT, BAMBOO_TLS_KEY)"
@@ -1168,6 +1219,73 @@ pub struct GatewayConfig {
     /// belongs to (through its token).
     #[serde(default)]
     pub team_quotas: Vec<TeamQuota>,
+    /// Security alerts (bulk deletes, failed sign-ins, lockouts).
+    #[serde(default)]
+    pub alerts: AlertsConfig,
+}
+
+/// `[gateway.alerts]`: when to raise a security alert, and where to send
+/// it. Every alert is logged at `warn` and recorded in the audit trail;
+/// with `webhook_url` it is also POSTed there as JSON.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertsConfig {
+    /// `https://` (or loopback `http://`) URL that receives each alert;
+    /// empty = none. It may carry a secret, so it is never shown.
+    #[serde(default)]
+    pub webhook_url: String,
+    /// One statement deleting at least this many memories; 0 = off.
+    #[serde(default = "default_alert_bulk_delete")]
+    pub bulk_delete: u64,
+    /// This many failed sign-ins for one account, or from one address,
+    /// within `failed_sign_in_window_secs`; 0 = off.
+    #[serde(default = "default_alert_failed_sign_ins")]
+    pub failed_sign_ins: u32,
+    #[serde(default = "default_alert_window_secs")]
+    pub failed_sign_in_window_secs: u64,
+    /// How long one webhook call may take, in milliseconds.
+    #[serde(default = "default_alert_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl std::fmt::Debug for AlertsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlertsConfig")
+            .field("webhook_url", &(!self.webhook_url.is_empty()))
+            .field("bulk_delete", &self.bulk_delete)
+            .field("failed_sign_ins", &self.failed_sign_ins)
+            .field(
+                "failed_sign_in_window_secs",
+                &self.failed_sign_in_window_secs,
+            )
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+fn default_alert_bulk_delete() -> u64 {
+    100
+}
+fn default_alert_failed_sign_ins() -> u32 {
+    10
+}
+fn default_alert_window_secs() -> u64 {
+    600
+}
+fn default_alert_timeout_ms() -> u64 {
+    5_000
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        AlertsConfig {
+            webhook_url: String::new(),
+            bulk_delete: default_alert_bulk_delete(),
+            failed_sign_ins: default_alert_failed_sign_ins(),
+            failed_sign_in_window_secs: default_alert_window_secs(),
+            timeout_ms: default_alert_timeout_ms(),
+        }
+    }
 }
 
 /// `[[gateway.cert_principals]]`: the principal a client certificate acts as.
@@ -1280,6 +1398,7 @@ impl Default for GatewayConfig {
             cert_principals: Vec::new(),
             oidc: OidcConfig::default(),
             team_quotas: Vec::new(),
+            alerts: AlertsConfig::default(),
         }
     }
 }

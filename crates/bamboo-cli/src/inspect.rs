@@ -3,9 +3,9 @@
 
 use bamboo_core::keys::{render_key, Key};
 use bamboo_core::model::{
-    decode_doc_freq, decode_record, decode_seq, decode_token_version, AuditRecord, EdgeHopHeader,
-    EdgeRecord, FtPosting, FtsStats, IvfMeta, PartitionMeta, SchemaEntry, SuggestionRecord,
-    TxOutcomeRecord, VertexRecord,
+    decode_doc_freq, decode_record, decode_seq, decode_token_version, AuditChainPoint, AuditRecord,
+    EdgeHopHeader, EdgeRecord, FtPosting, FtsStats, IvfMeta, PartitionMeta, SchemaEntry,
+    SuggestionRecord, TxOutcomeRecord, VertexRecord,
 };
 
 fn json<T: serde::Serialize>(v: &T) -> String {
@@ -47,8 +47,14 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::CatalogMeta) => decode_record::<PartitionMeta>(value).map(|r| json(&r)),
         Ok(Key::CatalogSeq) => decode_seq(value).map(|s| format!("seq = {s}")),
         Ok(Key::Suggestion(_)) => decode_record::<SuggestionRecord>(value).map(|r| json(&r)),
-        Ok(Key::Audit { .. }) => decode_record::<AuditRecord>(value).map(|r| json(&r)),
+        Ok(Key::Audit { .. }) => AuditRecord::decode(value).map(|r| json(&r)),
         Ok(Key::AuditByActor { seq, .. }) => Ok(format!("index of audit entry seq = {seq}")),
+        Ok(Key::AuditFolded(_)) => {
+            decode_seq(value).map(|s| format!("folded audit inbox object, entry seq = {s}"))
+        }
+        Ok(Key::AuditHead | Key::AuditAnchor) => {
+            decode_record::<AuditChainPoint>(value).map(|r| json(&r))
+        }
         Ok(Key::IvfMeta) => decode_record::<IvfMeta>(value).map(|r| json(&r)),
         Ok(Key::IvfCentroid { .. }) => Ok(format!("centre ({} dims)", value.len() / 4)),
         Ok(Key::IvfEntry { .. }) => Ok(format!("listed vector ({} bytes)", value.len())),
@@ -212,26 +218,26 @@ mod tests {
             (
                 key(Key::Audit { seq: 4, id }),
                 encode_record(&bamboo_core::model::AuditRecord {
-                    id,
-                    seq: 4,
-                    at: 0,
-                    actor: "alice".into(),
-                    action: "statement".into(),
-                    maintenance: false,
-                    statement_sha256: None,
-                    idempotency_key: None,
-                    created: vec![],
-                    updated: vec![],
-                    deleted: vec![],
-                    ids_omitted: 0,
                     nodes_created: 1,
-                    nodes_deleted: 0,
-                    relationships_created: 0,
-                    relationships_deleted: 0,
-                    properties_set: 0,
+                    ..bamboo_core::model::AuditRecord::empty(id, 4, 0, "alice", "statement")
                 })
                 .unwrap(),
                 "\"actor\":\"alice\"",
+            ),
+            (
+                key(Key::AuditFolded(id)),
+                bamboo_core::model::encode_seq(9).to_vec(),
+                "entry seq = 9",
+            ),
+            (
+                key(Key::AuditHead),
+                encode_record(&AuditChainPoint {
+                    seq: 9,
+                    id,
+                    hash: "ab".into(),
+                })
+                .unwrap(),
+                "\"hash\":\"ab\"",
             ),
             (
                 key(Key::IvfMeta),

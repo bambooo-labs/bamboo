@@ -10,7 +10,7 @@ use crate::kv::KvRead;
 use crate::reader::PartitionReader;
 use crate::value::RtValue;
 use crate::writer::{Begin, PartitionWriter, StoredResult, WriterIdentity};
-use bamboo_core::config::{BambooConfig, EngineConfig};
+use bamboo_core::config::{AuditConfig, BambooConfig, EngineConfig};
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::model::{now_micros, SchemaEntry, SchemaKind, TemporalFilter, Value};
 use bamboo_core::{IdempotencyKey, ScopeSet};
@@ -70,7 +70,14 @@ pub struct Engine {
     cfg: EngineConfig,
     partitions: BTreeMap<String, PartitionHandle>,
     embedder: Option<Arc<dyn crate::embed::Embedder>>,
+    /// `[audit]`: retention and how often the inbox is folded.
+    audit: AuditConfig,
 }
+
+/// Audit inbox objects folded per batch.
+const FOLD_BATCH: usize = 500;
+/// Audit entries removed per retention batch.
+const RETENTION_CHUNK: usize = 2_000;
 
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -105,7 +112,9 @@ pub fn check_role(scope: &ScopeSet, stmt: &Statement, writes: bool) -> Result<()
     }
     if scope.auditor && !audit_only(stmt) {
         return Err(BambooError::Forbidden(
-            "auditors may only read the audit trail (CALL memory.audit ... RETURN ...)".into(),
+            "auditors may only read the audit trail (CALL memory.audit ... RETURN ..., \
+             CALL memory.auditVerify())"
+                .into(),
         ));
     }
     Ok(())
@@ -117,7 +126,10 @@ fn audit_only(stmt: &Statement) -> bool {
     let Statement::Query(q) = stmt else {
         return false;
     };
-    let is_audit = |c: &Clause| matches!(c, Clause::Call { name, .. } if Procedure::lookup(name) == Some(Procedure::Audit));
+    let is_audit = |c: &Clause| {
+        matches!(c, Clause::Call { name, .. }
+            if matches!(Procedure::lookup(name), Some(Procedure::Audit | Procedure::AuditVerify)))
+    };
     match q.clauses.as_slice() {
         [c] => is_audit(c),
         [c, Clause::Return(_)] => is_audit(c),
@@ -131,7 +143,17 @@ impl Engine {
             cfg,
             partitions: BTreeMap::new(),
             embedder: None,
+            audit: AuditConfig::default(),
         }
+    }
+
+    /// Use `[audit]` settings other than the defaults.
+    pub fn set_audit_config(&mut self, audit: AuditConfig) {
+        self.audit = audit;
+    }
+
+    pub fn audit_config(&self) -> &AuditConfig {
+        &self.audit
     }
 
     /// Embed `memory.recall` query text when no query vector is given.
@@ -175,6 +197,7 @@ impl Engine {
     ) -> Result<Engine> {
         bamboo_storage::lease::ensure_catalog(&store, &cfg.engine.partitions).await?;
         let mut e = Engine::new(cfg.engine.clone());
+        e.set_audit_config(cfg.audit.clone());
         for p in partitions {
             let w = PartitionWriter::open(store.clone(), p, &cfg.engine, cache, id.clone()).await?;
             e.add_writer(w);
@@ -433,6 +456,97 @@ impl Engine {
                         since = Some(started);
                     }
                     Err(err) => tracing::warn!("consolidation: {err}"),
+                }
+            }
+        }))
+    }
+
+    /// The writer of the home partition (the first configured partition),
+    /// if this process holds it.
+    pub fn home_writer(&self) -> Option<&Arc<PartitionWriter>> {
+        let home = self.cfg.partitions.first()?;
+        self.partitions.get(home)?.writer.as_ref()
+    }
+
+    /// Fold the bucket's audit inbox into the home partition's trail: read
+    /// pending objects oldest first, commit them as entries in one atomic
+    /// batch per [`FOLD_BATCH`], then delete them. A crash after the commit
+    /// leaves them in the inbox, and the next fold skips them by id. Does
+    /// nothing unless this process writes the home partition. Returns the
+    /// number of entries committed.
+    pub async fn fold_audit_inbox(&self) -> Result<usize> {
+        let Some(w) = self.home_writer() else {
+            return Ok(0);
+        };
+        let inbox = bamboo_storage::audit_inbox::AuditInbox::new(w.store());
+        let mut total = 0;
+        loop {
+            let items = inbox.pending(FOLD_BATCH).await?;
+            if items.is_empty() {
+                return Ok(total);
+            }
+            total += w.append_events(&items).await?;
+            let names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
+            inbox.remove(&names).await?;
+            if items.len() < FOLD_BATCH {
+                return Ok(total);
+            }
+        }
+    }
+
+    /// Remove audit entries older than `[audit] retention_days` (none when
+    /// it is 0) from every partition this process writes, and their index
+    /// keys, in batches of [`RETENTION_CHUNK`] through the fenced writer.
+    /// Each batch carries its own `system` entry (`retention`) saying how
+    /// many entries it removed, and the first one records where the chain
+    /// now starts (`AU/anchor`), so verification still passes. The newest
+    /// commit's entries are always kept. Returns the entries removed per
+    /// partition.
+    pub async fn trim_audit(&self, now: bamboo_core::model::Micros) -> Result<Vec<(String, u64)>> {
+        let mut out = Vec::new();
+        if self.audit.retention_days == 0 {
+            return Ok(out);
+        }
+        let cutoff = now.saturating_sub(
+            i64::from(self.audit.retention_days).saturating_mul(86_400 * 1_000_000),
+        );
+        for (name, h) in &self.partitions {
+            let Some(w) = &h.writer else { continue };
+            out.push((name.clone(), trim_partition(w, cutoff).await?));
+        }
+        Ok(out)
+    }
+
+    /// Fold the audit inbox every `[audit] fold_secs` (when this process
+    /// writes the home partition) and apply retention every
+    /// `retention_check_secs`, starting soon after start-up.
+    pub fn spawn_audit(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
+        if self.partitions.values().all(|h| h.writer.is_none()) {
+            return None;
+        }
+        let engine = Arc::downgrade(self);
+        let fold = Duration::from_secs(self.audit.fold_secs.max(1));
+        let check = Duration::from_secs(self.audit.retention_check_secs.max(1));
+        Some(tokio::spawn(async move {
+            let mut next_trim = tokio::time::Instant::now() + fold;
+            loop {
+                tokio::time::sleep(fold).await;
+                let Some(e) = engine.upgrade() else { return };
+                match e.fold_audit_inbox().await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::debug!(events = n, "audit inbox folded"),
+                    Err(err) => tracing::warn!("audit inbox: {err}"),
+                }
+                if tokio::time::Instant::now() >= next_trim {
+                    next_trim = tokio::time::Instant::now() + check;
+                    match e.trim_audit(now_micros()).await {
+                        Ok(done) => {
+                            for (partition, n) in done.iter().filter(|(_, n)| *n > 0) {
+                                tracing::info!(%partition, removed = n, "audit retention");
+                            }
+                        }
+                        Err(err) => tracing::warn!("audit retention: {err}"),
+                    }
                 }
             }
         }))
@@ -718,6 +832,62 @@ impl Engine {
                 Ok(resp(rows, c.seq, true, stats))
             }
         }
+    }
+}
+
+/// Remove a partition's audit entries older than `cutoff` (see
+/// [`Engine::trim_audit`]), finishing any removal a crash interrupted.
+async fn trim_partition(w: &PartitionWriter, cutoff: bamboo_core::model::Micros) -> Result<u64> {
+    use bamboo_core::keys::K_AUDIT_ANCHOR;
+    use bamboo_core::model::{decode_record, encode_record, format_micros, AuditChainPoint};
+    let db = w.db();
+    let kv: &dyn KvRead = db.as_ref();
+    let cut = crate::audit::retention_cut(kv, cutoff).await?;
+    let anchor: Option<AuditChainPoint> = match kv.get(K_AUDIT_ANCHOR).await? {
+        Some(b) => Some(decode_record(&b)?),
+        None => None,
+    };
+    // Remove up to the newer of the two; record a new anchor only when the
+    // cut moves past the old one.
+    let (upto, new_anchor) = match (cut, &anchor) {
+        (Some(c), Some(a)) if c.seq <= a.seq => (a.seq, None),
+        (Some(c), _) => (c.seq, Some(c)),
+        (None, Some(a)) => (a.seq, None),
+        (None, None) => return Ok(0),
+    };
+    let mut removed = 0u64;
+    let mut new_anchor = new_anchor;
+    loop {
+        let recs = crate::audit::retention_chunk(kv, upto, RETENTION_CHUNK).await?;
+        if recs.is_empty() {
+            return Ok(removed);
+        }
+        let mut txn = match w.begin(None).await? {
+            Begin::Fresh(t) => t,
+            Begin::Duplicate(_) => {
+                return Err(BambooError::Internal(
+                    "a write without an idempotency key was reported as a duplicate".into(),
+                ))
+            }
+        };
+        txn.audit = crate::audit::AuditContext {
+            detail: Some(format!(
+                "removed {} audit entries older than {} (commit sequence {upto} and below)",
+                recs.len(),
+                format_micros(cutoff)
+            )),
+            ..crate::audit::AuditContext::system("retention")
+        };
+        for rec in &recs {
+            for k in crate::audit::removal_keys(rec)? {
+                txn.tx.delete(k);
+            }
+        }
+        if let Some(a) = new_anchor.take() {
+            txn.tx.put(K_AUDIT_ANCHOR.to_vec(), encode_record(&a)?);
+        }
+        w.commit(txn, "{}".into()).await?;
+        removed += recs.len() as u64;
     }
 }
 

@@ -90,6 +90,7 @@ pub enum Procedure {
     Dismiss,
     Consolidate,
     Audit,
+    AuditVerify,
     OrgSetTeam,
     OrgAddMember,
     OrgRemoveMember,
@@ -110,6 +111,7 @@ impl Procedure {
             "memory.dismiss" => Some(Procedure::Dismiss),
             "memory.consolidate" => Some(Procedure::Consolidate),
             "memory.audit" => Some(Procedure::Audit),
+            "memory.auditverify" => Some(Procedure::AuditVerify),
             "org.setteam" => Some(Procedure::OrgSetTeam),
             "org.addmember" => Some(Procedure::OrgAddMember),
             "org.removemember" => Some(Procedure::OrgRemoveMember),
@@ -131,6 +133,7 @@ impl Procedure {
             Procedure::Dismiss => "memory.dismiss",
             Procedure::Consolidate => "memory.consolidate",
             Procedure::Audit => "memory.audit",
+            Procedure::AuditVerify => "memory.auditVerify",
             Procedure::OrgSetTeam => "org.setTeam",
             Procedure::OrgAddMember => "org.addMember",
             Procedure::OrgRemoveMember => "org.removeMember",
@@ -165,6 +168,7 @@ impl Procedure {
             Procedure::Dismiss => "memory.dismiss(suggestion_id :: STRING)",
             Procedure::Consolidate => "memory.consolidate(options = {} :: MAP)",
             Procedure::Audit => "memory.audit(options = {} :: MAP)",
+            Procedure::AuditVerify => "memory.auditVerify()",
             Procedure::OrgSetTeam => "org.setTeam(team :: STRING, parent = null :: STRING?)",
             Procedure::OrgAddMember => "org.addMember(principal :: STRING, team :: STRING)",
             Procedure::OrgRemoveMember => "org.removeMember(principal :: STRING, team :: STRING)",
@@ -216,6 +220,18 @@ impl Procedure {
                 "updated",
                 "deleted",
                 "ids_omitted",
+                "subject",
+                "detail",
+                "prev_hash",
+            ],
+            Procedure::AuditVerify => &[
+                "partition",
+                "checked",
+                "ok",
+                "broken_id",
+                "reason",
+                "head",
+                "anchor_seq",
             ],
             Procedure::OrgSetTeam | Procedure::OrgTeams => &["team", "parent"],
             Procedure::OrgAddMember | Procedure::OrgRemoveMember => {
@@ -236,6 +252,7 @@ impl Procedure {
             Procedure::Dismiss => (1, 1),
             Procedure::Consolidate => (0, 1),
             Procedure::Audit => (0, 1),
+            Procedure::AuditVerify => (0, 0),
             Procedure::OrgSetTeam => (1, 2),
             Procedure::OrgAddMember | Procedure::OrgRemoveMember => (2, 2),
             Procedure::OrgTeams => (0, 0),
@@ -243,7 +260,7 @@ impl Procedure {
         }
     }
 
-    pub fn all() -> [Procedure; 15] {
+    pub fn all() -> [Procedure; 16] {
         [
             Procedure::Recall,
             Procedure::Keyword,
@@ -255,6 +272,7 @@ impl Procedure {
             Procedure::Dismiss,
             Procedure::Consolidate,
             Procedure::Audit,
+            Procedure::AuditVerify,
             Procedure::OrgSetTeam,
             Procedure::OrgAddMember,
             Procedure::OrgRemoveMember,
