@@ -405,7 +405,7 @@ fn page(status: StatusCode, body: String, targets: &[&str]) -> Response {
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
              <title>Sign in to Bamboo</title><style>\
              body{{font:16px/1.5 system-ui,sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem;color:#1d2b1f;background:#f7faf6}}\
-             h1{{font-size:1.3rem}} input[type=password]{{width:100%;padding:.6rem;font:inherit;box-sizing:border-box}}\
+             h1{{font-size:1.3rem}} input[type=password],input[name=username]{{width:100%;padding:.6rem;font:inherit;box-sizing:border-box}}\
              button{{padding:.6rem 1.2rem;font:inherit;margin:.8rem .5rem 0 0;cursor:pointer}}\
              .err{{color:#a3261b}} code{{background:#e8efe6;padding:0 .25rem}}\
              @media (prefers-color-scheme: dark){{body{{background:#121a13;color:#dfe9dc}}code{{background:#223024}}}}\
@@ -737,10 +737,7 @@ pub async fn authorize_post(
             Ok(Some(u)) => u,
             Ok(None) => {
                 tracing::info!(username = %username, "password sign-in for an agent refused");
-                return refused(
-                    "That username and password were not accepted. Check them and try again.",
-                )
-                .await;
+                return refused(crate::users::LOGIN_REFUSED).await;
             }
             Err(e) => return error_page(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
         };

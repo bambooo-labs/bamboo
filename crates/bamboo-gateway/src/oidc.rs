@@ -567,7 +567,7 @@ pub async fn callback(
     // A company account whose principal is a person's username is that
     // person: their role limits carry over and the token is theirs.
     let person = match st.auth.user_store() {
-        Some(users) => match users.get(&who.principal).await {
+        Some(users) => match person_for(users, &who.principal).await {
             Ok(u) => u,
             Err(e) => return page_error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
         },
@@ -585,7 +585,10 @@ pub async fn callback(
         &client,
         &request,
         crate::oauth::Grantee {
-            principal: who.principal,
+            // The person's own username, so principal and owner agree.
+            principal: person
+                .as_ref()
+                .map_or(who.principal, |u| u.username.clone()),
             teams: who.teams,
             company: oidc.config().company,
             partitions: Vec::new(),
@@ -595,4 +598,50 @@ pub async fn callback(
         },
     )
     .await
+}
+
+/// The person a company principal belongs to: the username equal to it,
+/// or else to its lowercase form (identity providers often vary the case
+/// of an email address, and usernames are usually written in lowercase).
+pub(crate) async fn person_for(
+    users: &bamboo_storage::users::UserStore,
+    principal: &str,
+) -> bamboo_core::error::Result<Option<bamboo_storage::users::UserRecord>> {
+    if let Some(u) = users.get(principal).await? {
+        return Ok(Some(u));
+    }
+    let lower = principal.to_lowercase();
+    if lower != principal {
+        return users.get(&lower).await;
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod person_tests {
+    use super::person_for;
+    use bamboo_storage::users::{NewUser, UserStore};
+    use slatedb::object_store::memory::InMemory;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_company_principal_finds_its_person_whatever_the_case() {
+        let users = UserStore::new(Arc::new(InMemory::new()));
+        users
+            .create(NewUser {
+                username: "dana@acme.example".into(),
+                password: "correct horse battery".into(),
+                ..NewUser::default()
+            })
+            .await
+            .unwrap();
+        for p in ["dana@acme.example", "Dana@Acme.Example"] {
+            let u = person_for(&users, p).await.unwrap().unwrap();
+            assert_eq!(u.username, "dana@acme.example", "{p}");
+        }
+        assert!(person_for(&users, "erin@acme.example")
+            .await
+            .unwrap()
+            .is_none());
+    }
 }

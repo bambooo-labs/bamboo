@@ -795,7 +795,7 @@ async fn a_person_connects_an_agent_with_a_password() {
         )
         .await;
         assert_eq!(r.status, 401, "{who}");
-        assert!(r.body.contains("not accepted"), "{}", r.body);
+        assert!(r.body.contains("wrong username or password"), "{}", r.body);
         assert!(!r.body.contains(pw), "the password is never echoed");
     }
 
@@ -872,4 +872,94 @@ async fn a_person_connects_an_agent_with_a_password() {
     )
     .await;
     assert_eq!(me.status, 401, "{}", me.body);
+    // …and so does connecting another agent with her password.
+    let r = send(
+        &app,
+        "POST",
+        "/oauth/authorize",
+        FORM,
+        submit("ana", "correct horse battery"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_password_sign_in_locks_out_and_limits_each_address() {
+    use bamboo_storage::users::{NewUser, UserStore};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (engine, c) = engine(&store).await;
+    let app = app(state(&store, engine.clone(), &c, true));
+    for name in ["ana", "ben"] {
+        UserStore::new(store.clone())
+            .create(NewUser {
+                username: name.into(),
+                password: "correct horse battery".into(),
+                ..NewUser::default()
+            })
+            .await
+            .unwrap();
+    }
+    let cb = "https://app.example/cb";
+    let reg = send(
+        &app,
+        "POST",
+        "/oauth/register",
+        Some("application/json"),
+        json!({"client_name": "App", "redirect_uris": [cb]}).to_string(),
+        None,
+    )
+    .await;
+    let client_id = reg.json()["client_id"].as_str().unwrap().to_string();
+    let challenge = pkce_challenge(VERIFIER);
+    let attempt = |ip: &str, user: &str, password: &str| {
+        let body = form(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", cb),
+            ("state", "s"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("username", user),
+            ("password", password),
+            ("action", "allow"),
+        ]);
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/oauth/authorize")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap();
+        let addr: std::net::SocketAddr = format!("{ip}:5000").parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        let app = app.clone();
+        async move { app.oneshot(req).await.unwrap().status().as_u16() }
+    };
+    // Five failed attempts lock Ana's account: then even her password is
+    // refused, with the same answer.
+    for i in 0..5 {
+        let ip = format!("198.51.100.{i}");
+        assert_eq!(attempt(&ip, "ana", "not her password").await, 401);
+    }
+    assert_eq!(
+        attempt("198.51.100.9", "ana", "correct horse battery").await,
+        401,
+        "locked"
+    );
+    // One address gets a burst of attempts, then 429, whoever they are for.
+    let mut codes = Vec::new();
+    for _ in 0..12 {
+        codes.push(attempt("203.0.113.5", "nobody", "x").await);
+    }
+    assert!(codes.contains(&429), "{codes:?}");
+    assert_eq!(codes[0], 401);
+    // Another address and account are unaffected.
+    assert_eq!(
+        attempt("192.0.2.7", "ben", "correct horse battery").await,
+        302,
+        "ben signs in"
+    );
+    engine.close().await.unwrap();
 }
