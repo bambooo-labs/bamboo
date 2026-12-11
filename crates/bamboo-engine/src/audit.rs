@@ -29,7 +29,9 @@ use crate::graph::TxObjects;
 use crate::kv::KvRead;
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::keys::{audit_actor_prefix, Key, P_AUDIT_TIME};
-use bamboo_core::model::{decode_record, encode_record, AuditRecord, Micros, AUDIT_MAX_IDS};
+use bamboo_core::model::{
+    decode_audit, encode_audit, encode_record, AuditEvent, AuditRecord, Micros, AUDIT_MAX_IDS,
+};
 use bamboo_core::{ObjectId, ScopeSet};
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,6 +142,7 @@ pub fn entries(
     at: Micros,
     idempotency_key: Option<String>,
     counts: AuditCounts,
+    head: &mut Option<String>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let (mut mine, mut swept) = (Touched::default(), Touched::default());
     // Vertices whose vectors alone changed (re-embedding): listed as updated
@@ -189,6 +192,10 @@ pub fn entries(
             relationships_created: counts.relationships_created,
             relationships_deleted: counts.relationships_deleted,
             properties_set: counts.properties_set,
+            subject: None,
+            detail: None,
+            prev_hash: None,
+            hash: None,
         };
     let mut recs = Vec::with_capacity(2);
     let has_swept = !(swept.created.is_empty()
@@ -204,13 +211,49 @@ pub fn entries(
             AuditCounts::default(),
         ));
     }
-    let mut out = Vec::with_capacity(3);
+    seal(&mut recs, head)?;
+    encode_entries(recs)
+}
+
+/// Action of an alert entry (bulk delete, repeated failed sign-ins, ...).
+pub const ALERT_ACTION: &str = "alert";
+
+/// Chain `recs`, in order, onto `head`, and move `head` to the last one.
+fn seal(recs: &mut [AuditRecord], head: &mut Option<String>) -> Result<()> {
+    for r in recs {
+        r.prev_hash = head.clone();
+        r.hash = None;
+        let h = chain_hash(r)?;
+        r.hash = Some(h.clone());
+        *head = Some(h);
+    }
+    Ok(())
+}
+
+/// The hash an entry carries: SHA-256 (hex) over a fixed label and the
+/// entry with `hash` left empty, which includes `prev_hash`.
+pub fn chain_hash(rec: &AuditRecord) -> Result<String> {
+    let mut r = rec.clone();
+    r.hash = None;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"bamboo-audit-chain-v1\n");
+    ctx.update(&encode_record(&r)?);
+    Ok(hex(ctx.finish().as_ref()))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `AU/t/` entries and their `AU/a/` index keys.
+fn encode_entries(recs: Vec<AuditRecord>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut out = Vec::with_capacity(recs.len() * 2);
     for rec in recs {
         if !rec.maintenance {
             out.push((
                 Key::AuditByActor {
                     actor: rec.actor.clone(),
-                    seq,
+                    seq: rec.seq,
                     id: rec.id,
                 }
                 .encode()?,
@@ -218,9 +261,332 @@ pub fn entries(
             ));
         }
         out.push((
-            Key::Audit { seq, id: rec.id }.encode()?,
-            encode_record(&rec)?,
+            Key::Audit {
+                seq: rec.seq,
+                id: rec.id,
+            }
+            .encode()?,
+            encode_audit(&rec)?,
         ));
+    }
+    Ok(out)
+}
+
+/// Entries for security events taken in from the audit inbox, each keeping
+/// the id it was given there, chained onto `head` in the order given.
+/// Events by `system` (alerts) are maintenance entries; the others are
+/// listed under their actor too, so people see their own sign-ins.
+pub fn event_entries(
+    events: &[(ObjectId, AuditEvent)],
+    seq: u64,
+    head: &mut Option<String>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut recs: Vec<AuditRecord> = events
+        .iter()
+        .map(|(id, e)| {
+            let e = e.clone().clipped();
+            AuditRecord {
+                id: *id,
+                seq,
+                at: e.at,
+                maintenance: e.actor == SYSTEM_ACTOR,
+                actor: e.actor,
+                action: e.action,
+                statement_sha256: None,
+                idempotency_key: None,
+                created: Vec::new(),
+                updated: Vec::new(),
+                deleted: Vec::new(),
+                ids_omitted: 0,
+                nodes_created: 0,
+                nodes_deleted: 0,
+                relationships_created: 0,
+                relationships_deleted: 0,
+                properties_set: 0,
+                subject: e.subject,
+                detail: e.detail,
+                prev_hash: None,
+                hash: None,
+            }
+        })
+        .collect();
+    seal(&mut recs, head)?;
+    encode_entries(recs)
+}
+
+/// Order the entries of one commit (all with the same `seq`) along their
+/// chain, newest first, starting from the entry whose hash is `want` (or,
+/// with no `want`, the one no other entry points back to). Returns the
+/// ordered entries and those left over, which are not on that chain.
+fn chain_order(
+    group: Vec<AuditRecord>,
+    want: Option<&str>,
+) -> (Vec<AuditRecord>, Vec<AuditRecord>) {
+    let mut rest = group;
+    let mut out = Vec::with_capacity(rest.len());
+    let mut want: Option<String> = match want {
+        Some(w) => Some(w.to_string()),
+        None => {
+            let pointed: BTreeSet<&str> =
+                rest.iter().filter_map(|r| r.prev_hash.as_deref()).collect();
+            let tops: Vec<&AuditRecord> = rest
+                .iter()
+                .filter(|r| r.hash.as_deref().is_some_and(|h| !pointed.contains(h)))
+                .collect();
+            match tops.as_slice() {
+                [one] => one.hash.clone(),
+                _ => None,
+            }
+        }
+    };
+    while let Some(w) = want.take() {
+        let Some(i) = rest
+            .iter()
+            .position(|r| r.hash.as_deref() == Some(w.as_str()))
+        else {
+            break;
+        };
+        let r = rest.swap_remove(i);
+        want = r.prev_hash.clone();
+        out.push(r);
+    }
+    (out, rest)
+}
+
+/// Keys of the newest commit's entries (one `seq`), read from `AU/t/`.
+async fn newest_group(kv: &dyn KvRead) -> Result<Vec<AuditRecord>> {
+    let mut out: Vec<AuditRecord> = Vec::new();
+    let mut after: Option<Bytes> = None;
+    loop {
+        let page = kv
+            .scan_range(P_AUDIT_TIME, after.as_deref(), FIRST_PAGE)
+            .await?;
+        for (k, v) in &page {
+            let rec = decode(k, v)?;
+            if out.first().is_some_and(|f| f.seq != rec.seq) {
+                return Ok(out);
+            }
+            out.push(rec);
+        }
+        match page.last() {
+            Some((k, _)) if page.len() == FIRST_PAGE => after = Some(k.clone()),
+            _ => return Ok(out),
+        }
+    }
+}
+
+/// The hash of the newest entry in the trail, which the next entry points
+/// back to; `None` for an empty trail or one whose newest entry predates
+/// chaining.
+pub async fn head(kv: &dyn KvRead) -> Result<Option<String>> {
+    let (ordered, _) = chain_order(newest_group(kv).await?, None);
+    Ok(ordered.first().and_then(|r| r.hash.clone()))
+}
+
+/// Where the chain is broken.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ChainBreak {
+    pub seq: u64,
+    pub id: Option<ObjectId>,
+    pub at: Option<Micros>,
+    pub reason: String,
+}
+
+/// Result of [`verify`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct VerifyReport {
+    /// Entries read.
+    pub entries: u64,
+    /// Entries whose hash matched and that link to the next older entry.
+    pub verified: u64,
+    /// Entries written before the trail was chained (not checked).
+    pub unchained: u64,
+    /// Hash of the newest entry: record it elsewhere to detect the newest
+    /// entries being removed later.
+    pub head: Option<String>,
+    /// The oldest verified entry points to an entry that is no longer
+    /// there (removed by retention).
+    pub starts_after_removed: bool,
+    /// The first problem found, newest first; `None` when the chain holds.
+    pub broken: Option<ChainBreak>,
+}
+
+/// Check the whole trail, newest first: every chained entry's hash must
+/// match its contents, and each must point back to the entry committed
+/// before it. Stops at the first break.
+pub async fn verify(kv: &dyn KvRead) -> Result<VerifyReport> {
+    let mut rep = VerifyReport::default();
+    // The hash the next (older) entry must have, once known.
+    let mut want: Option<String> = None;
+    let mut top = true;
+    let mut oldest_prev: Option<String> = None;
+    let mut group: Vec<AuditRecord> = Vec::new();
+    let mut after: Option<Bytes> = None;
+    let mut done = false;
+    while !done {
+        let page = kv.scan_range(P_AUDIT_TIME, after.as_deref(), PAGE).await?;
+        done = page.len() < PAGE;
+        if let Some((k, _)) = page.last() {
+            after = Some(k.clone());
+        }
+        let mut recs = Vec::with_capacity(page.len() + 1);
+        for (k, v) in &page {
+            match decode(k, v) {
+                Ok(r) => recs.push(r),
+                Err(e) => {
+                    let seq = match Key::decode(k) {
+                        Ok(Key::Audit { seq, .. }) => seq,
+                        _ => 0,
+                    };
+                    rep.broken = Some(ChainBreak {
+                        seq,
+                        id: None,
+                        at: None,
+                        reason: format!("unreadable entry: {e}"),
+                    });
+                    return Ok(rep);
+                }
+            }
+        }
+        let mut flush = |group: Vec<AuditRecord>, rep: &mut VerifyReport| -> bool {
+            if group.is_empty() {
+                return true;
+            }
+            let seq = group[0].seq;
+            rep.entries += group.len() as u64;
+            let unchained = group.iter().filter(|r| r.hash.is_none()).count();
+            if unchained == group.len() {
+                if let Some(w) = &want {
+                    rep.broken = Some(ChainBreak {
+                        seq,
+                        id: None,
+                        at: Some(group[0].at),
+                        reason: format!(
+                            "the next older entry should have hash {w}, but it is unchained"
+                        ),
+                    });
+                    return false;
+                }
+                rep.unchained += unchained as u64;
+                top = false;
+                return true;
+            }
+            let (ordered, rest) = chain_order(group, want.as_deref());
+            if top {
+                rep.head = ordered.first().and_then(|r| r.hash.clone());
+                top = false;
+            }
+            if let Some(r) = rest.first() {
+                rep.broken = Some(ChainBreak {
+                    seq,
+                    id: Some(r.id),
+                    at: Some(r.at),
+                    reason: match (&want, ordered.is_empty()) {
+                        (Some(w), true) => format!("an entry is missing: none has hash {w}"),
+                        _ => "an entry is not on the chain".into(),
+                    },
+                });
+                return false;
+            }
+            for r in &ordered {
+                match chain_hash(r) {
+                    Ok(h) if Some(&h) == r.hash.as_ref() => {}
+                    _ => {
+                        rep.broken = Some(ChainBreak {
+                            seq,
+                            id: Some(r.id),
+                            at: Some(r.at),
+                            reason: "the entry was changed: its hash does not match".into(),
+                        });
+                        return false;
+                    }
+                }
+                rep.verified += 1;
+                oldest_prev = r.prev_hash.clone();
+            }
+            want = oldest_prev.clone();
+            true
+        };
+        for r in recs {
+            if group.first().is_some_and(|g| g.seq != r.seq) {
+                if !flush(std::mem::take(&mut group), &mut rep) {
+                    return Ok(rep);
+                }
+            }
+            group.push(r);
+        }
+        if done && !flush(std::mem::take(&mut group), &mut rep) {
+            return Ok(rep);
+        }
+    }
+    rep.starts_after_removed = want.is_some();
+    Ok(rep)
+}
+
+/// `AU/t/` key prefix shared by every entry of commit `seq`.
+fn seq_prefix(seq: u64) -> Vec<u8> {
+    let mut k = P_AUDIT_TIME.to_vec();
+    k.extend_from_slice(&(!seq).to_be_bytes());
+    k
+}
+
+/// The newest entry committed at or before `seq`.
+async fn at_or_before(kv: &dyn KvRead, seq: u64) -> Result<Option<AuditRecord>> {
+    let start = match seq.checked_add(1) {
+        Some(s) => seq_prefix(s),
+        None => P_AUDIT_TIME.to_vec(),
+    };
+    let after = (seq != u64::MAX).then_some(start.as_slice());
+    let page = kv.scan_range(P_AUDIT_TIME, after, 1).await?;
+    page.first().map(|(k, v)| decode(k, v)).transpose()
+}
+
+/// Up to `limit` keys (`AU/t/` and their `AU/a/` index keys) of the oldest
+/// entries made before `cutoff`, for retention. Entries are kept per
+/// commit: a commit is removed only when its newest entry is older than
+/// `cutoff`. The trail is ordered by commit, so the boundary is found by
+/// bisection, without reading the whole trail.
+pub async fn expired(
+    kv: &dyn KvRead,
+    last_seq: u64,
+    cutoff: Micros,
+    limit: usize,
+) -> Result<Vec<Vec<u8>>> {
+    // Largest seq whose newest entry at or before it is older than cutoff.
+    let (mut lo, mut hi) = (0u64, last_seq);
+    if at_or_before(kv, hi).await?.is_some_and(|r| r.at < cutoff) {
+        lo = hi;
+    } else {
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            match at_or_before(kv, mid).await? {
+                Some(r) if r.at >= cutoff => hi = mid - 1,
+                _ => lo = mid,
+            }
+        }
+    }
+    let Some(boundary) = at_or_before(kv, lo).await? else {
+        return Ok(Vec::new());
+    };
+    if boundary.at >= cutoff {
+        return Ok(Vec::new());
+    }
+    let start = seq_prefix(boundary.seq.saturating_add(1));
+    let after = (boundary.seq != u64::MAX).then_some(start.as_slice());
+    let mut out = Vec::new();
+    for (k, v) in kv.scan_range(P_AUDIT_TIME, after, limit).await? {
+        let rec = decode(&k, &v)?;
+        if !rec.maintenance {
+            out.push(
+                Key::AuditByActor {
+                    actor: rec.actor,
+                    seq: rec.seq,
+                    id: rec.id,
+                }
+                .encode()?,
+            );
+        }
+        out.push(k.to_vec());
     }
     Ok(out)
 }
@@ -237,6 +603,8 @@ pub struct AuditFilter {
     pub actor: Option<String>,
     /// Only entries that created, updated or deleted this object.
     pub object: Option<ObjectId>,
+    /// Only entries with this action (`statement`, `sign_in`, `alert`, ...).
+    pub action: Option<String>,
     /// Newest entries returned.
     pub limit: usize,
 }
@@ -248,6 +616,7 @@ impl Default for AuditFilter {
             until: None,
             actor: None,
             object: None,
+            action: None,
             limit: 100,
         }
     }
@@ -318,6 +687,7 @@ pub async fn list(kv: &dyn KvRead, scope: &ScopeSet, f: &AuditFilter) -> Result<
             if !can_read(scope, &rec)
                 || f.until.is_some_and(|t| rec.at >= t)
                 || f.actor.as_ref().is_some_and(|a| *a != rec.actor)
+                || f.action.as_ref().is_some_and(|a| *a != rec.action)
                 || f.object.is_some_and(|o| {
                     !(rec.created.contains(&o)
                         || rec.updated.contains(&o)
@@ -341,7 +711,7 @@ pub async fn list(kv: &dyn KvRead, scope: &ScopeSet, f: &AuditFilter) -> Result<
 }
 
 fn decode(k: &[u8], v: &[u8]) -> Result<AuditRecord> {
-    decode_record(v).map_err(|e| {
+    decode_audit(v).map_err(|e| {
         BambooError::Codec(format!(
             "audit entry {}: {e}",
             bamboo_core::keys::render_key(k)

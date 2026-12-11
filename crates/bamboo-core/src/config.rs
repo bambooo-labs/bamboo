@@ -21,6 +21,10 @@ pub struct BambooConfig {
     pub gateway: GatewayConfig,
     #[serde(default)]
     pub embedding: EmbeddingConfig,
+    /// `[audit]`: how long the audit trail is kept and how often security
+    /// events are taken in.
+    #[serde(default)]
+    pub audit: AuditConfig,
 }
 
 /// `[embedding]`: turn text into vectors on the server, through any
@@ -500,6 +504,11 @@ impl BambooConfig {
                     .into(),
             ));
         }
+        if self.audit.inbox_poll_ms == 0 {
+            return Err(BambooError::Config(
+                "audit.inbox_poll_ms must be greater than 0".into(),
+            ));
+        }
         let co = &self.engine.consolidation;
         if !(co.similarity.is_finite() && co.similarity > 0.0 && co.similarity <= 1.0)
             || co.neighbours == 0
@@ -847,6 +856,36 @@ pub struct EngineConfig {
     /// IVF vector index (`[engine.vector_index]`).
     #[serde(default)]
     pub vector_index: VectorIndexConfig,
+}
+
+/// The audit trail: how long entries are kept and how often security
+/// events are taken in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    /// Delete entries older than this many days; 0 keeps them for ever.
+    #[serde(default = "default_audit_retention_days")]
+    pub retention_days: u32,
+    /// How often the writer of the home partition takes in security events
+    /// from the audit inbox.
+    #[serde(default = "default_inbox_poll_ms")]
+    pub inbox_poll_ms: u64,
+}
+
+fn default_audit_retention_days() -> u32 {
+    365
+}
+fn default_inbox_poll_ms() -> u64 {
+    2_000
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        AuditConfig {
+            retention_days: default_audit_retention_days(),
+            inbox_poll_ms: default_inbox_poll_ms(),
+        }
+    }
 }
 
 /// The `VI/` IVF vector index: search looks in the nearest clusters only

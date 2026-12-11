@@ -59,6 +59,8 @@ pub struct ExecEnv {
     /// Tag written vectors with `vector_model` (they came from the server's
     /// embedder); otherwise they are stored untagged.
     pub server_vectors: bool,
+    /// The partition the statement runs in.
+    pub partition: String,
 }
 
 impl ExecEnv {
@@ -1383,6 +1385,7 @@ impl<'a> Executor<'a> {
                 | Procedure::Dismiss => self.call_suggestion(proc, &a, guard).await?,
                 Procedure::Consolidate => self.call_consolidate(&a, guard).await?,
                 Procedure::Audit => self.call_audit(&a, guard).await?,
+                Procedure::AuditVerify => self.call_audit_verify(guard).await?,
                 Procedure::OrgSetTeam
                 | Procedure::OrgAddMember
                 | Procedure::OrgRemoveMember
@@ -1802,7 +1805,7 @@ impl<'a> Executor<'a> {
                 _ => return Err(type_err("memory.audit options must be a map")),
             },
         };
-        const KNOWN: [&str; 5] = ["since", "until", "actor", "object", "limit"];
+        const KNOWN: [&str; 6] = ["since", "until", "actor", "object", "action", "limit"];
         if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
             return Err(BambooError::InvalidArgument(format!(
                 "unknown memory.audit option `{bad}`"
@@ -1823,6 +1826,11 @@ impl<'a> Executor<'a> {
             None | Some(Value::Null) => {}
             Some(Value::String(s)) => f.actor = Some(s.clone()),
             Some(_) => return Err(type_err("memory.audit actor must be a string")),
+        }
+        match m.get("action") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => f.action = Some(s.clone()),
+            Some(_) => return Err(type_err("memory.audit action must be a string")),
         }
         match m.get("object") {
             None | Some(Value::Null) => {}
@@ -1867,9 +1875,63 @@ impl<'a> Executor<'a> {
                     "ids_omitted",
                     RtValue::Int(i64::try_from(r.ids_omitted).unwrap_or(i64::MAX)),
                 );
+                let opt = |v: Option<String>| v.map_or(RtValue::Null, RtValue::Str);
+                m.insert("subject", opt(r.subject));
+                m.insert("detail", opt(r.detail));
+                m.insert("prev_hash", opt(r.prev_hash));
+                m.insert("hash", opt(r.hash));
                 m
             })
             .collect())
+    }
+
+    /// `memory.auditVerify()`: check the hash chain of the whole trail
+    /// (administrators and auditors only). It reads every entry, so it is
+    /// not charged to the statement's scan budget.
+    async fn call_audit_verify(
+        &mut self,
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        if !(guard.scope.admin || guard.scope.auditor) {
+            return Err(BambooError::Forbidden(
+                "memory.auditVerify is for administrators and auditors".into(),
+            ));
+        }
+        let r = crate::audit::verify(self.raw()).await?;
+        let int = |n: u64| RtValue::Int(i64::try_from(n).unwrap_or(i64::MAX));
+        let mut m = BTreeMap::new();
+        m.insert("partition", RtValue::Str(self.env.partition.clone()));
+        m.insert("ok", RtValue::Bool(r.broken.is_none()));
+        m.insert("entries", int(r.entries));
+        m.insert("verified", int(r.verified));
+        m.insert("unchained", int(r.unchained));
+        m.insert("head", r.head.map_or(RtValue::Null, RtValue::Str));
+        m.insert(
+            "starts_after_removed",
+            RtValue::Bool(r.starts_after_removed),
+        );
+        let b = r.broken;
+        m.insert(
+            "broken_seq",
+            b.as_ref().map_or(RtValue::Null, |b| int(b.seq)),
+        );
+        m.insert(
+            "broken_id",
+            b.as_ref()
+                .and_then(|b| b.id)
+                .map_or(RtValue::Null, |i| RtValue::Str(i.as_string())),
+        );
+        m.insert(
+            "broken_at",
+            b.as_ref()
+                .and_then(|b| b.at)
+                .map_or(RtValue::Null, |t| RtValue::Str(format_micros(t))),
+        );
+        m.insert(
+            "reason",
+            b.map_or(RtValue::Null, |b| RtValue::Str(b.reason)),
+        );
+        Ok(vec![m])
     }
 
     async fn call_suggestion(
