@@ -86,6 +86,7 @@ CALL memory.invalidate($old_id, $new_id, '2026-11-19T14:30:00Z') YIELD edge RETU
 | `GET /v1/health` | Status, role and partitions. |
 | `GET /v1/metrics` | Prometheus text format. |
 | `GET /admin` | The admin console (see [Admin console](#admin-console)). |
+| `GET /v1/admin/audit/export`, `GET /v1/admin/audit/summary` | The audit trail as newline-delimited JSON, and the dashboard's counts; administrators and auditors (see [Audit trail](#audit-trail)). |
 | `GET /v1/admin/overview`, `GET /v1/admin/config`, `GET /v1/admin/tokens` (`?all=true` adds revoked), `POST /v1/admin/tokens`, `DELETE /v1/admin/tokens/{id or name}` | The console's API; administrators only (`403 FORBIDDEN` otherwise). `POST` takes `{name, principal?, teams?, company?, admin?, partitions?}` and returns `{token, record}`, the token shown once. Revoking here takes effect at once on this gateway. A server whose tokens are only in the config file answers the token calls with `409 PRECONDITION`. |
 
 Send `Authorization: Bearer <token>` with each request. A token maps to a principal, teams, company scope, admin flag and partition allowlist, and comes from one of two places:
@@ -285,25 +286,80 @@ Every committed write leaves one entry under `AU/`: who made it, when, what kind
 
 * a write that fails, or is never committed, leaves no entry;
 * a write retried with the same idempotency key within the idempotency window (`tx_ttl_secs`) is answered from `TX/` and leaves exactly one entry; a retry after the window runs the write again and leaves a second;
-* entries cannot be edited or deleted: no statement, procedure or maintenance job writes under `AU/`, only the commit itself;
+* no statement or procedure writes under `AU/`; only commits add entries, and only the retention job removes them (see below);
 * objects a statement removes as housekeeping rather than for the caller go into a second entry in the same batch, by `system` with action `housekeeping`, so the caller's entry names only what they changed and can see: suggestions that expired (dropped by the next `memory.suggest`), and relationships a `DETACH DELETE` removes whose other end the caller cannot read;
 * re-embedding changes only a memory's vectors; its entry lists that memory under `updated`.
 
 | Field | Meaning |
 |---|---|
-| `actor` | The principal that ran the statement, or `system` for the server's own maintenance |
-| `action` | `statement` (Cypher, including memory procedures), `admin` (index commands), or for maintenance `consolidate`, `vector-index`, `reembed`, `housekeeping`, or `internal` for any other write the server makes on its own |
+| `actor` | The principal that ran the statement, `system` for the server's own maintenance, `anonymous` for a failed sign-in, `cli` for `bamboo user` and `bamboo token` |
+| `action` | `statement` (Cypher, including memory procedures), `admin` (index commands), a security event (below), or for maintenance `consolidate`, `vector-index`, `reembed`, `housekeeping`, `retention`, `inbox_invalid`, or `internal` for any other write the server makes on its own |
 | `maintenance` | `true` for the server's own maintenance. Only administrators read these, even if a principal is called `system` |
+| `subject`, `detail` | For security events: whom or what the event is about (a username, a token id), and a short description (at most 256 and 1,024 bytes). Empty for writes |
 | `statement_sha256` | SHA-256 of the Cypher text. The text is not stored, but the hash is unsalted and parameters are not hashed, so anyone who can read the entry can confirm a guessed statement with inline literals; pass memory content as parameters. The idempotency key is stored as sent |
 | `created`, `updated`, `deleted` | Ids of the vertices, relationships and suggestions the write touched (up to 10,000; the rest are counted in `ids_omitted`) |
-| `seq`, `at`, `idempotency_key` | The commit sequence, commit time and idempotency key |
+| `seq`, `at`, `idempotency_key` | The commit sequence, the time (commit time for writes, event time for security events) and idempotency key |
+| `prev_hash` | SHA-256 of the entry before it in the partition's chain (below) |
 
 ```cypher
 CALL memory.audit({object: $id}) YIELD at, actor, action, created, updated, deleted
 RETURN at, actor, action, created, updated, deleted
 ```
 
-Options: `since`, `until` (times), `actor`, `object` (an id) and `limit` (100). Entries come newest first by commit sequence. Visibility is checked inside the scan: administrators see every entry, anyone else only entries for writes they made, read from that principal's own index (`AU/a/`), so other principals' entries are never read. Reading pages through the keys (16 first, then doubling up to 256) and stops once `limit` entries match, or at the first entry older than `since` (commit times follow the sequence unless a writer's clock went back). So the cost depends on how far back the answer lies, not on the size of the trail; each key read counts against the query's `max_scanned_keys` budget once. Reads (`MATCH`, `memory.recall`, ...) are not recorded. The trail grows by one entry per write and is never compacted away.
+Options: `since`, `until` (times), `actor`, `action`, `object` (an id), `limit` (100), `order` (`"newest"`, the default, or `"oldest"`) and `after_seq` (with `order: "oldest"`). Entries come newest first by commit sequence. Visibility is checked inside the scan: administrators see every entry, anyone else only entries for writes they made, read from that principal's own index (`AU/a/`), so other principals' entries are never read. Reading pages through the keys (16 first, then doubling up to 256) and stops once `limit` entries match, or at the first entry older than `since` (commit times follow the sequence unless a writer's clock went back; entries up to 5 minutes out of order are still found). So the cost depends on how far back the answer lies, not on the size of the trail; each key read counts against the query's `max_scanned_keys` budget once. Reads (`MATCH`, `memory.recall`, ...) are not recorded.
+
+`order: "oldest"` (administrators and auditors) reads from the oldest entry, in commit order, without the scan budget: a page ends at a commit-sequence boundary once `limit` entries matched, so a page with fewer than `limit` entries is the last, and the next page is `after_seq` = the last entry's `seq`. Memory stays bounded however long the trail is. Exports use it.
+
+**Security events.** Sign-ins and changes to people and tokens happen outside any partition, so the gateway and the command line put them in the audit inbox: one small JSON object per event, created with a create-only write at `_catalog/audit-inbox/<uuidv7>.json` (`{actor, action, subject?, detail?, at}`). The writer of the home partition (the first in `engine.partitions`) folds the inbox into its trail every `audit.fold_secs` (5) seconds: up to 500 events, oldest first, in one atomic batch with an `AU/e/{id}` marker per event, then deletes the objects. A fold that crashes after its commit leaves the objects behind, and the next fold skips them by id, so each event is recorded once. An object that is not a valid event is recorded as `inbox_invalid` (maintenance) and removed. Only the writer holding the home partition's lease folds.
+
+| Action | Actor, subject and detail |
+|---|---|
+| `sign_in` | The person; themselves; how (`console`, `agent sign-in page for <client>`, `company sign-in for <client>`) and the address |
+| `sign_in_failed` | `anonymous`; the username typed (none for a token on the agent sign-in page); where from and why (`wrong password`, `no such account`, `account disabled`, `account locked`). The password is never recorded |
+| `lockout` | `system`; the account; the attempt that locked it |
+| `sign_out` | The person; themselves |
+| `user_added`, `user_changed`, `user_disabled`, `user_enabled`, `role_changed`, `password_reset` | The administrator (or `cli`); the person; the new role and teams, what changed, `member to read-only`, sessions ended |
+| `token_created`, `token_revoked` | Who made or revoked it; the token's id; its name and scopes (never the secret). Covers `/v1/admin/tokens`, `/v1/me/tokens`, `DELETE /v1/admin/users/{name}/tokens`, tokens issued by OAuth sign-in, and `bamboo token` / `bamboo user revoke-tokens` |
+| `alert` | `system`; the account, address or principal; the kind of alert and why (see [Security alerts](#security-alerts)) |
+| `audit_exported` | Who downloaded `GET /v1/admin/audit/export`; `audit trail`; the filters |
+
+Index commands and settings changes made with Cypher are recorded as writes (`admin`, `statement`).
+
+**Tamper evidence.** Each partition's entries form a hash chain in commit order (commit sequence, then entry id). An entry's hash is SHA-256 over the previous entry's hash (64 hex digits; 64 zeros for the first) followed by the entry's own `bincode` record without `prev_hash`; the entry stores the previous hash in `prev_hash`, and `AU/head` holds the newest entry's sequence, id and hash. The chain is written in the same batch as the entries. `CALL memory.auditVerify()` (administrators and auditors) walks a partition's trail from the newest entry, holding one commit sequence of entries at a time, and returns one row per partition:
+
+| Column | Meaning |
+|---|---|
+| `partition` | The partition checked |
+| `checked` | Hashed entries checked |
+| `ok` | `true` when every entry matches the hash its successor recorded and the newest matches `AU/head` |
+| `broken_id`, `reason` | The oldest entry where the chain breaks, and why: edited, removed (in the middle, at the oldest end or at the newest end), moved to another sequence, or added |
+| `head` | The newest entry's hash |
+| `anchor_seq` | Where retention last cut the trail (null if it never did) |
+
+Entries written before chaining have no `prev_hash`; they are not checked, and the oldest hashed entry starts the chain. Verification proves that entries were not changed, removed or added after the fact by anyone without the writer's lease; someone who can rewrite the whole partition can rebuild a consistent chain, so keep copies of `head` (the console's *Verify* shows it) or of exports elsewhere to compare.
+
+**Retention.** `audit.retention_days` (365; 0 keeps everything) sets how long entries are kept. Every `audit.retention_check_secs` (3600) the writer of each partition removes, in batches of 2,000 under its lease, every entry whose commit sequence is at or below the newest sequence that only holds entries older than the cutoff, with their `AU/a/` and `AU/e/` keys. The newest commit is always kept. Before the first batch it records at `AU/anchor` the sequence, id and hash of the newest entry it removes, and each batch adds one `retention` entry (by `system`) saying how many entries it removed and up to which sequence. Verification then starts from the anchor, so a trimmed trail still verifies, while removing any other entry, or editing the anchor, still breaks it. A job interrupted between batches finishes on its next run. This is the only thing that removes audit entries.
+
+**Export.** `GET /v1/admin/audit/export` (administrators and auditors) streams every entry of every partition the caller may read as newline-delimited JSON (`application/x-ndjson`), one object per line with the `memory.audit` columns and `partition`. Query parameters `since`, `until` (RFC 3339), `actor` and `action` filter it. Each partition's entries come in commit order (oldest first) and partitions are interleaved by entry time; the gateway reads 500 entries per partition at a time and holds no more, however long the trail. A refusal or a bad filter is an error status; an error after the first line ends the stream with one line `{"error": {code, message}}`. The download itself is recorded (`audit_exported`).
+
+```bash
+bamboo audit export --url https://bamboo.example --token "$ADMIN_TOKEN" \
+  --since 2026-01-01T00:00:00Z --action sign_in_failed --out failed.ndjson
+```
+
+`bamboo audit export` takes `--since`, `--until`, `--actor`, `--action` and `--out FILE` (default stdout), reads the URL and token from `--url` / `BAMBOO_URL` and `--token` / `BAMBOO_TOKEN`, and fails if the stream ends with an error line.
+
+`GET /v1/admin/audit/summary?days=7` (1 to 31; administrators and auditors) returns what the console's audit dashboard shows: per day (UTC) the writes, sign-ins and failed sign-ins, the ten most active actors, the ten latest alerts, and whether it stopped after 200,000 entries (`partial`).
+
+### Security alerts
+
+`[gateway.alerts]` raises an alert when:
+
+* one account, or one address, has `failed_sign_ins` (10) failed sign-ins within `failed_sign_in_window_secs` (600), counted by each gateway (then the count starts again);
+* an account is locked (every lockout);
+* one statement deletes at least `bulk_delete` (100) memories (vertices), counted from the statement's result.
+
+0 turns a threshold off. An alert is logged at `warn`, recorded as an `alert` event, and, when `webhook_url` is set (`https://`, or `http://` on loopback), POSTed there as JSON `{alert, subject, detail, at}` (`alert`: `failed_sign_ins`, `lockout` or `bulk_delete`). The call runs in the background with a `timeout_ms` (5000) limit and does not follow redirects; failures are logged without the URL. Alerts never contain passwords or tokens, and the webhook URL is shown as `***` in `/v1/admin/config`.
 
 ### HTTPS and sign-in
 
@@ -433,12 +489,14 @@ bamboo user reset-password ana                    # clears a lockout and ends he
 bamboo user revoke-tokens ana                     # every token she owns or that acts as her
 ```
 
+Each of these changes, and each `bamboo token create` and `revoke`, is recorded in the audit trail with actor `cli` (see [Audit trail](#audit-trail)).
+
 | Role | Scopes |
 |---|---|
 | `admin` | `admin` (everything, `/v1/admin/*`) |
 | `member` | read and write within their teams (and company, if set) |
 | `read-only` | reads within their scopes; the engine refuses every write |
-| `auditor` | `CALL memory.audit ... [RETURN ...]` over the whole trail, nothing else |
+| `auditor` | `CALL memory.audit ... [RETURN ...]` and `CALL memory.auditVerify()` over the whole trail, `GET /v1/admin/audit/export` and `/summary`, nothing else |
 
 Roles travel inside the scope set (`read_only`, `auditor`, also on the internal gRPC principal), so the engine enforces them whichever gateway routed the statement.
 
@@ -465,8 +523,8 @@ Open `http://127.0.0.1:8080/admin` (the `admin=` URL that `bamboo serve` prints)
 * **Review.** Pairs linked by `CONFLICTS_WITH`: keep one (the other is closed with `memory.invalidate` and stays in history) or dismiss the flag. Consolidation preview (`dry_run`) and run, and suggested memories waiting for approval.
 * **Access.** Issued tokens (create, shown once; revoke after typing the name), teams (`org.setTeam`) and members (`org.addMember`, `org.removeMember`). With several partitions, team changes are applied in each.
 * **People.** Everyone who can sign in with a password: role, teams, company scope, status (active, locked or disabled) and active tokens. Add a person (username, name, role, teams, password typed twice), change their name, role and teams, reset their password (clears a lockout and signs them out), revoke all their tokens, or disable and enable them (after typing the username). You cannot change your own role or disable yourself.
-* **Audit.** `memory.audit` filtered by actor, object id and time, 50 entries by default, exported as JSON or CSV.
-* **Maintenance.** Indexes (`SHOW INDEXES`; create and drop property indexes, names checked against `[A-Za-z_][A-Za-z0-9_]*`), the effective settings with secrets replaced by `***` (keys ending in `token`, `secret`, `api_key` or `password`, and credentials in URLs), and the commands for doctor, reembed, connect, tokens and the service.
+* **Audit.** A dashboard of the last 7 days (writes, sign-ins and failed sign-ins per day, the most active actors, recent alerts) and the chain's status from `memory.auditVerify`; *Verify* checks every partition again and lists any broken entry. Below, `memory.audit` filtered by actor, action, object id and time, 50 entries by default, with each security event's subject and detail, exported as JSON or CSV; *Full export* downloads `GET /v1/admin/audit/export` with the same filters.
+* **Maintenance.** Indexes (`SHOW INDEXES`; create and drop property indexes, names checked against `[A-Za-z_][A-Za-z0-9_]*`), the effective settings with secrets replaced by `***` (keys ending in `token`, `secret`, `api_key`, `password` or `webhook_url`, and credentials in URLs), and the commands for doctor, reembed, connect, tokens and the service.
 * **Query.** openCypher with JSON parameters, a choice of versions, as-of time and partition, examples, the last 20 queries (browser local storage) and table or JSON output.
 
 Everything the console does goes through the same APIs as any client (`/v1/cypher`, `/v1/recall`, `/v1/remember`, `/v1/suggestions` and `/v1/admin/*`) as the signed-in administrator, so visibility rules apply and every change is in the audit trail. The theme follows the system and can be set to light or dark.
@@ -535,7 +593,8 @@ A certificate that maps to no principal is not enough on its own, and a certific
 | `org.setTeam(team, parent?)` | `team, parent` (administrators; see [Teams and organisation](#teams-and-organisation)) |
 | `org.addMember(principal, team)`, `org.removeMember(principal, team)` | `principal, team, changed` (administrators) |
 | `org.teams()`, `org.members(team?)` | `team, parent`; `principal, team` (administrators) |
-| `memory.audit(options?)` | `id, at, seq, actor, action, maintenance, statement_sha256, idempotency_key, created, updated, deleted, ids_omitted` (options: `since`, `until`, `actor`, `object`, `limit`; see [Audit trail](#audit-trail)) |
+| `memory.audit(options?)` | `id, at, seq, actor, action, maintenance, statement_sha256, idempotency_key, created, updated, deleted, ids_omitted, subject, detail, prev_hash` (options: `since`, `until`, `actor`, `action`, `object`, `limit`, `order`, `after_seq`; see [Audit trail](#audit-trail)) |
+| `memory.auditVerify()` | `partition, checked, ok, broken_id, reason, head, anchor_seq` (administrators and auditors; see [Audit trail](#audit-trail)) |
 
   `memory.recall` options: `k`, `k_kw`, `k_vec`, `n_seed`, `hops` (≤ 2), `as_of`, `token_budget`, `max_postings_per_term`, `limit`, `hop_decay` (0.5), `entity_seeds` (2), `entity_fanout` (4), `entity_decay` (0.05), `w_keyword` (1), `w_vector` (3), `rrf_k` (60), `w_rrf` (0.65), `w_recency` (0), `w_confidence` (0), `half_life_days` (30), `time_phrases`, `w_time`, `w_latest` (see [Time phrases in recall](#time-phrases-in-recall) and the algorithm below).
 
@@ -594,7 +653,8 @@ bamboo gateway   --config config/cloudflare-r2.toml
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
 | `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]`, `[engine.suggestions]` (`enabled` = false, `ttl_days` = 14, `max_pending` = 50, `confidence` = 0.6), `[engine.consolidation]` (`enabled` = false, `similarity` = 0.9, `neighbours` = 10, `batch` = 1000, `interval_secs` = 3600), `[engine.vector_index]` (`enabled` = true, `min_vectors` = 5000, `probe_dims` = 0 for all, `nprobe` = 0 for automatic, `train_sample` = 50000, `retrain_growth` = 2.0, `check_secs` = 600) |
 | `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms`, `query_prefix`, `document_prefix` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
-| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key`, `tls_client_ca`, `[[gateway.cert_principals]]`, `[gateway.oidc]`, `[[gateway.team_quotas]]` |
+| `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key`, `tls_client_ca`, `[[gateway.cert_principals]]`, `[gateway.oidc]`, `[[gateway.team_quotas]]`, `[gateway.alerts]` (`webhook_url` = none, `bulk_delete` = 100, `failed_sign_ins` = 10, `failed_sign_in_window_secs` = 600, `timeout_ms` = 5000; see [Security alerts](#security-alerts)) |
+| `[audit]` | `retention_days` = 365 (0 keeps everything), `fold_secs` = 5, `retention_check_secs` = 3600 (see [Audit trail](#audit-trail)) |
 
 See [`config/local-dev.toml`](../config/local-dev.toml) and [`config/cloudflare-r2.toml`](../config/cloudflare-r2.toml).
 
@@ -659,7 +719,9 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `VI/meta`, `VI/{version}/c/{cluster}` | Vector index: the active version and the one being built (`bincode`: model tag, dimensions, cluster count, vectors trained on), and each version's cluster centres (`f32` LE) |
 | `VI/{version}/l/{cluster}/{uuid}/{nnn}`, `VI/{version}/r/{uuid}/{nnn}` | A vector (piece `nnn`) listed in its cluster, with the same bytes as its `VEC/` entry, and which cluster it is in (`u32` LE), so changing or deleting it finds the listing. `version` is 16 hex digits, `cluster` 5 decimal digits |
 | `SG/{uuid}` | A suggested memory waiting for approval (`bincode`: owner, text, about, source, created and expiry times). Never searched or recalled. |
-| `AU/t/{!seq}{uuid}` | Audit entry for one committed write, in the same batch as the write (`bincode`: seq, time, actor, action, maintenance flag, statement SHA-256, idempotency key, ids created / updated / deleted, counts). `!seq` is the commit sequence's bitwise complement (8 bytes, big-endian), so the newest entries sort first. Never edited. See [Audit trail](#audit-trail) |
+| `AU/t/{!seq}{uuid}` | Audit entry for one committed write, in the same batch as the write (`bincode`: seq, time, actor, action, maintenance flag, statement SHA-256, idempotency key, ids created / updated / deleted, counts, then subject, detail and the previous entry's hash). `!seq` is the commit sequence's bitwise complement (8 bytes, big-endian), so the newest entries sort first. Never edited; removed only by retention. Entries from before subject, detail and hash were added still decode. See [Audit trail](#audit-trail) |
+| `AU/e/{uuid}` | A folded inbox event's id: the commit sequence it was recorded at (8 bytes, little-endian), so a fold repeated after a crash skips it |
+| `AU/head`, `AU/anchor` | The newest entry of the chain, and where retention last cut it (`bincode`: seq, id, hash) |
 | `AU/a/{len}{actor}{!seq}{uuid}` | Empty: lists a principal's entries (not maintenance), newest first; `len` is the actor's byte length (2 bytes, big-endian) |
 | `MB/t/{team}`, `MB/m/{principal}/{team}`, `MB/r/{team}/{principal}` | Organisation: a team and its parent (`bincode`), and a membership, written twice (empty values) so both a principal's teams and a team's members are one prefix scan. Team and principal names must not contain `/` or NUL. See [Teams and organisation](#teams-and-organisation) |
 
@@ -679,6 +741,7 @@ The physical layout is identical on `file://` and `s3://`:
 │   ├── databases.json
 │   ├── leases/<partition>.json     # If-None-Match: * / If-Match: <etag>
 │   ├── tokens/<id>.json            # issued tokens: SHA-256 of the secret, scopes, revoked_at
+│   ├── audit-inbox/<uuidv7>.json   # security events waiting to be folded into the home partition's trail
 │   └── oauth/                      # sign-in: clients/<client_id>.json, codes/<sha256>.json, logins/<sha256>.json
 └── <partition>/                    # managed by unmodified SlateDB
 ```

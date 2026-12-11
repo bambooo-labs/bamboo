@@ -9,8 +9,17 @@
 //! * a write retried with the same idempotency key within the idempotency
 //!   window (`tx_ttl_secs`) is answered from `TX/` without a new batch, so
 //!   it leaves exactly one entry (a retry after the window runs again),
-//! * there is no way to edit or delete an entry: no statement, procedure or
-//!   maintenance job writes under `AU/` except the commit itself.
+//! * no statement or procedure writes under `AU/`: only commits add
+//!   entries, and only the retention job ([`retention_cut`],
+//!   [`retention_chunk`]) removes them, oldest first, recording where it
+//!   cut at `AU/anchor`.
+//!
+//! Each partition's entries form a hash chain in commit order (sequence,
+//! then id): an entry records the hash of the one before it
+//! (`prev_hash`), and `AU/head` names the newest. [`verify`] walks the
+//! chain and reports the oldest break. Security events from the bucket's
+//! audit inbox are folded into the home partition's trail as entries too
+//! ([`inbox_entry`]).
 //!
 //! Entries live at `AU/t/{!seq}{uuid}`, so a forward scan reads the newest
 //! first; entries made for a principal are also listed under

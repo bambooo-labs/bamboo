@@ -567,7 +567,10 @@ fn people_from_the_cli() {
     assert_eq!(events[0]["subject"], "alice");
     assert_eq!(events[0]["detail"], "role admin, teams support, company");
     let all = events.iter().map(|e| e.to_string()).collect::<String>();
-    assert!(!all.contains("horse") && !all.contains("passphrase"), "{all}");
+    assert!(
+        !all.contains("horse") && !all.contains("passphrase"),
+        "{all}"
+    );
 }
 
 #[test]

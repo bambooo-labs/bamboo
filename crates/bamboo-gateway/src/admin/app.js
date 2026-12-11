@@ -1299,6 +1299,7 @@ function verifyTable(rows) {
     { label: 'Chain', cell: x => x.ok ? badge('intact', 'green') : badge('broken', 'bad') },
     { label: 'First broken entry', cell: x => x.broken_id ? h('code', null, x.broken_id) : h('span', { class: 'muted' }, '–') },
     { label: 'Why', cell: x => x.reason || h('span', { class: 'muted' }, x.anchor_seq ? `older entries removed by retention up to #${x.anchor_seq}` : '–') },
+    { label: 'Newest hash', cell: x => x.head ? h('code', { class: 'small', title: x.head }, String(x.head).slice(0, 16) + '…') : h('span', { class: 'muted' }, '–') },
   ], rows, { empty: 'No partitions.' });
 }
 
