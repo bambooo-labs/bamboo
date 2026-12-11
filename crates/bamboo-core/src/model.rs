@@ -608,6 +608,82 @@ pub struct AuditRecord {
 /// Most object ids listed in one [`AuditRecord`].
 pub const AUDIT_MAX_IDS: usize = 10_000;
 
+/// A security event (sign-in, account or token change, alert) reported by
+/// a gateway, reader or the CLI. Events are dropped into the bucket's audit
+/// inbox (`_catalog/audit-inbox/`) without the writer lease, and the writer
+/// of the home partition folds them into its audit trail as ordinary
+/// entries (`maintenance` false).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    /// Who did it: a username, a token's principal, or `system`.
+    pub actor: String,
+    /// What happened: `sign_in`, `sign_in_failed`, `lockout`, `user_added`,
+    /// `token_created`, `alert`, ...
+    pub action: String,
+    /// Who or what it is about: a username, a token id, an address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// A short, human-readable description. Never a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// When it happened.
+    pub at: Micros,
+}
+
+/// Longest `actor`, `action` and `subject` kept in an [`AuditEvent`].
+pub const AUDIT_EVENT_MAX_NAME: usize = 256;
+/// Longest `detail` kept in an [`AuditEvent`].
+pub const AUDIT_EVENT_MAX_DETAIL: usize = 1024;
+
+fn clip(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+}
+
+impl AuditEvent {
+    /// An event that happened now.
+    pub fn new(actor: impl Into<String>, action: impl Into<String>) -> Self {
+        AuditEvent {
+            actor: actor.into(),
+            action: action.into(),
+            subject: None,
+            detail: None,
+            at: now_micros(),
+        }
+    }
+
+    /// Set the subject.
+    pub fn subject(mut self, s: impl Into<String>) -> Self {
+        self.subject = Some(s.into());
+        self
+    }
+
+    /// Set the detail.
+    pub fn detail(mut self, d: impl Into<String>) -> Self {
+        self.detail = Some(d.into());
+        self
+    }
+
+    /// Cut over-long fields to [`AUDIT_EVENT_MAX_NAME`] and
+    /// [`AUDIT_EVENT_MAX_DETAIL`] bytes (at a character boundary).
+    pub fn clipped(mut self) -> Self {
+        clip(&mut self.actor, AUDIT_EVENT_MAX_NAME);
+        clip(&mut self.action, AUDIT_EVENT_MAX_NAME);
+        if let Some(s) = &mut self.subject {
+            clip(s, AUDIT_EVENT_MAX_NAME);
+        }
+        if let Some(d) = &mut self.detail {
+            clip(d, AUDIT_EVENT_MAX_DETAIL);
+        }
+        self
+    }
+}
+
 /// One trained version of the IVF vector index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IvfVersion {
@@ -808,5 +884,17 @@ mod tests {
     fn rfc3339_round_trip() {
         let m = parse_rfc3339("2026-11-19T14:30:00Z").unwrap();
         assert_eq!(format_micros(m), "2026-11-19T14:30:00Z");
+    }
+
+    #[test]
+    fn audit_events_as_json() {
+        let e = AuditEvent::new("ana", "sign_in");
+        let j = serde_json::to_value(&e).unwrap();
+        assert!(j.get("subject").is_none() && j.get("detail").is_none());
+        let e = e.subject("ana").detail("console");
+        let back: AuditEvent = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(back, e);
+        let c = AuditEvent::new("x", "y").subject("ü".repeat(200)).clipped();
+        assert!(c.subject.unwrap().len() <= AUDIT_EVENT_MAX_NAME);
     }
 }
