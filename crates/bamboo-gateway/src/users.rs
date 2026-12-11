@@ -38,6 +38,8 @@ pub const COOKIE: &str = "bamboo_session";
 /// The one answer to every refused sign-in.
 pub const LOGIN_REFUSED: &str =
     "wrong username or password (after 5 failed attempts an account is locked for 15 minutes)";
+/// Longest token name (`bamboo_storage::tokens`).
+const MAX_TOKEN_NAME: usize = 64;
 /// Expired sessions are deleted at most this often (microseconds).
 const SWEEP_EVERY: i64 = 3600 * 1_000_000;
 
@@ -60,17 +62,46 @@ pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
 /// API checks sessions the same way as tokens. The cookie is `SameSite=Strict`
 /// and browsers send JSON bodies and `DELETE` cross-site only after a CORS
 /// preflight, which this server never grants.
-pub async fn cookie_to_bearer(mut req: axum::extract::Request) -> axum::extract::Request {
+///
+/// A cookie whose session has ended, expired or never existed is ignored
+/// (the request goes on as if it had none, so anonymous access still works
+/// where it is allowed) and the answer clears it.
+pub async fn cookie_to_bearer(
+    State(st): State<AppState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     if req.headers().contains_key(header::AUTHORIZATION) {
-        return req;
+        return next.run(req).await;
     }
-    let value = session_cookie(req.headers())
-        .filter(|t| bamboo_storage::users::parse_session(t).is_some())
-        .and_then(|t| HeaderValue::from_str(&format!("Bearer {t}")).ok());
-    if let Some(v) = value {
+    let Some(tok) =
+        session_cookie(req.headers()).filter(|t| bamboo_storage::users::parse_session(t).is_some())
+    else {
+        return next.run(req).await;
+    };
+    let bearer = format!("Bearer {tok}");
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip());
+    if matches!(st.auth.person(Some(&bearer), peer).await, Ok(None)) {
+        let secure = https(
+            &st,
+            req.headers(),
+            req.extensions().get::<crate::tls::ClientCert>().is_some(),
+        );
+        let mut r = next.run(req).await;
+        if let Ok(v) = HeaderValue::from_str(&cookie("", 0, secure)) {
+            r.headers_mut().append(header::SET_COOKIE, v);
+        }
+        return r;
+    }
+    // Active, or the check failed (busy bucket, rate limit): let the
+    // request's own authentication answer.
+    if let Ok(v) = HeaderValue::from_str(&bearer) {
         req.headers_mut().insert(header::AUTHORIZATION, v);
     }
-    req
+    next.run(req).await
 }
 
 fn authorization(headers: &HeaderMap) -> Option<&str> {
@@ -371,12 +402,21 @@ pub fn token_for(u: &UserRecord, b: MyTokenBody) -> Result<NewToken> {
         ));
     }
     let prefix = format!("{}.", u.username);
+    let full = if name.starts_with(&prefix) {
+        name.to_string()
+    } else {
+        format!("{prefix}{name}")
+    };
+    if full.len() > MAX_TOKEN_NAME {
+        return Err(BambooError::InvalidArgument(format!(
+            "token names are at most {MAX_TOKEN_NAME} characters including your username: \
+             `{full}` is {}; pick a name of at most {} characters",
+            full.len(),
+            MAX_TOKEN_NAME.saturating_sub(prefix.len())
+        )));
+    }
     Ok(NewToken {
-        name: if name.starts_with(&prefix) {
-            name.to_string()
-        } else {
-            format!("{prefix}{name}")
-        },
+        name: full,
         principal: Some(u.username.clone()),
         teams,
         company,
@@ -524,7 +564,7 @@ pub async fn create(
 fn not_self_lockout(c: &Caller, name: &str, ch: &UserChange) -> Result<()> {
     let demote = ch.role.is_some_and(|r| r != Role::Admin);
     if c.scope.principal == name && (ch.disabled == Some(true) || demote) {
-        return Err(BambooError::Precondition(
+        return Err(BambooError::Forbidden(
             "you cannot disable yourself or give up your own admin role; ask another administrator"
                 .into(),
         ));
@@ -707,6 +747,19 @@ mod tests {
             ));
         }
         assert!(token_for(&person(Role::Member), body(" ")).is_err());
+        // The `ana.` prefix counts toward the 64-character limit, with a
+        // clear answer instead of a refusal from the store.
+        assert_eq!(
+            token_for(&person(Role::Member), body(&"x".repeat(60)))
+                .unwrap()
+                .name
+                .len(),
+            64
+        );
+        match token_for(&person(Role::Member), body(&"x".repeat(61))) {
+            Err(BambooError::InvalidArgument(m)) => assert!(m.contains("at most 60"), "{m}"),
+            other => panic!("{other:?}"),
+        }
         assert!(
             token_for(&person(Role::ReadOnly), body("r"))
                 .unwrap()

@@ -714,6 +714,15 @@ pub async fn authorize_post(
             &[redirect, provider.as_deref().unwrap_or("")],
         );
     };
+    // A person (signed in, or with one of their own tokens) keeps the new
+    // token under their account, so they can see and revoke it.
+    let owner = match st.auth.user_store() {
+        Some(users) => match users.get(&caller.scope.principal).await {
+            Ok(u) => u.map(|u| u.username),
+            Err(e) => return error_page(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+        },
+        None => None,
+    };
     grant(
         o,
         &client,
@@ -725,7 +734,7 @@ pub async fn authorize_post(
             partitions: caller.partitions.clone().unwrap_or_default(),
             read_only: caller.scope.read_only,
             auditor: caller.scope.auditor,
-            owner: None,
+            owner,
         },
     )
     .await

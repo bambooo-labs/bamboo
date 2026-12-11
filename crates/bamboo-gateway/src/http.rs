@@ -770,7 +770,8 @@ pub fn app(state: AppState) -> axum::Router {
         .route("/v1/health", get(health))
         .route("/v1/metrics", get(metrics))
         .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024))
-        .layer(axum::middleware::map_request(
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
             crate::users::cookie_to_bearer,
         ))
         .layer(axum::middleware::map_request(client_cert_header))

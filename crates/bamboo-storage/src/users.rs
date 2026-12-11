@@ -5,9 +5,10 @@
 //! * `_catalog/users/{username}.json` — a person: display name, [`Role`],
 //!   teams, company flag, disabled flag and an Argon2id password hash (PHC
 //!   string with its own random salt). The password itself is never stored.
-//!   Failed sign-ins are counted in the record, so every gateway sharing the
-//!   bucket applies the same lockout: [`MAX_FAILED_LOGINS`] failures lock the
-//!   account for [`LOCKOUT`].
+//!   Sign-in attempts are counted in the record before the password is
+//!   checked, so every gateway sharing the bucket applies the same lockout,
+//!   even to guesses sent in parallel: [`MAX_FAILED_LOGINS`] attempts without
+//!   a success lock the account for [`LOCKOUT`].
 //! * `_catalog/sessions/{id}.json` — a console session made by a password
 //!   sign-in: the username, its expiry and a SHA-256 of the session secret.
 //!   The session token (`bms_<16 hex id>_<48 hex secret>`) lives only in the
@@ -35,12 +36,17 @@ pub const USER_DIR: &str = "_catalog/users";
 pub const SESSION_DIR: &str = "_catalog/sessions";
 /// Every session token starts with this.
 pub const SESSION_PREFIX: &str = "bms_";
-/// Failed sign-ins in a row that lock an account…
+/// Written by refused sign-ins, so they cost the same as real ones.
+const LOGIN_DECOY: &str = "_catalog/login-decoy.json";
+/// Sign-in attempts since the last success that lock an account…
 pub const MAX_FAILED_LOGINS: u32 = 5;
 /// …and for how long.
 pub const LOCKOUT: Duration = Duration::from_secs(15 * 60);
 /// How long a console session lasts unless configured otherwise.
 pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+/// Longest new username, leaving room in agent-token names, which are
+/// `<username>.<name>` and at most 64 characters.
+pub const MAX_USERNAME_CHARS: usize = 32;
 /// Shortest password accepted.
 pub const MIN_PASSWORD_CHARS: usize = 12;
 /// Longest password accepted (hashing cost grows with length).
@@ -69,7 +75,8 @@ pub struct UserRecord {
     pub password_hash: String,
     pub created_at: String,
     pub updated_at: String,
-    /// Failed sign-ins since the last success or lockout.
+    /// Sign-in attempts since the last success or lockout (counted before
+    /// the password is checked).
     #[serde(default)]
     pub failed_logins: u32,
     /// Sign-in is refused until then (microseconds since the epoch).
@@ -150,18 +157,12 @@ pub struct UserChange {
     pub disabled: Option<bool>,
 }
 
-/// Check a username: 1-64 letters, digits, `-`, `_`, `.` or `@`, and not
+/// Check a username: 1-32 letters, digits, `-`, `_`, `.` or `@`, and not
 /// a name the server uses itself.
 pub fn validate_username(name: &str) -> Result<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
-        && !name.starts_with('.');
-    if !ok {
+    if !name_shape_ok(name) || name.len() > MAX_USERNAME_CHARS {
         return Err(BambooError::InvalidArgument(format!(
-            "username `{name}` must be 1-64 letters, digits, `-`, `_`, `.` or `@`"
+            "username `{name}` must be 1-{MAX_USERNAME_CHARS} letters, digits, `-`, `_`, `.` or `@`"
         )));
     }
     if ["system", "bamboo", "anonymous"].contains(&name.to_ascii_lowercase().as_str()) {
@@ -170,6 +171,17 @@ pub fn validate_username(name: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Could `name` be a stored username? Looser than [`validate_username`]
+/// on length, so records made with an older limit are still found.
+fn name_shape_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+        && !name.starts_with('.')
 }
 
 fn validate_teams(teams: &[String]) -> Result<()> {
@@ -353,7 +365,7 @@ impl UserStore {
 
     /// The person called `username`, if any.
     pub async fn get(&self, username: &str) -> Result<Option<UserRecord>> {
-        if validate_username(username).is_err() {
+        if !name_shape_ok(username) {
             return Ok(None);
         }
         Ok(get_json(self.store.as_ref(), &user_path(username))
@@ -441,8 +453,15 @@ impl UserStore {
     }
 
     /// Check a sign-in. `Ok(None)` for every refusal — unknown user, wrong
-    /// password, disabled or locked account — and each takes one Argon2
-    /// verification, so neither the answer nor its timing says which.
+    /// password, disabled or locked account.
+    ///
+    /// Each attempt on a usable account first takes one try from the
+    /// account's budget with a conditional write, and only then checks the
+    /// password, so parallel guesses (from many addresses) still get at
+    /// most [`MAX_FAILED_LOGINS`] checks per [`LOCKOUT`]. A refusal that
+    /// takes no try writes a decoy object instead, so every attempt costs
+    /// one bucket read, one bucket write and one Argon2 verification, and
+    /// timing does not show whether the account exists.
     pub async fn login(&self, username: &str, password: &str) -> Result<Option<UserRecord>> {
         self.login_at(username, password, now_micros()).await
     }
@@ -454,40 +473,78 @@ impl UserStore {
         password: &str,
         now: Micros,
     ) -> Result<Option<UserRecord>> {
-        let rec = self.get(username).await?;
-        let usable = rec.as_ref().filter(|r| !r.disabled && !r.locked_at(now));
-        let phc = usable.map_or(decoy_hash(), |r| r.password_hash.as_str());
-        let ok = verify_password(password, phc);
-        let Some(r) = usable else {
-            return Ok(None);
+        let current = if name_shape_ok(username) {
+            get_json::<UserRecord>(self.store.as_ref(), &user_path(username)).await?
+        } else {
+            None
         };
-        if ok {
-            if r.failed_logins == 0 && r.locked_until.is_none() {
-                return Ok(Some(r.clone()));
+        let taken = match current {
+            Some((rec, etag)) if !rec.disabled && !rec.locked_at(now) => {
+                self.take_try(rec, etag, now).await?
             }
-            return self
-                .update(username, |r| {
-                    r.failed_logins = 0;
-                    r.locked_until = None;
-                    Ok(())
-                })
-                .await
-                .map(Some);
+            _ => {
+                self.touch_decoy(now).await?;
+                None
+            }
+        };
+        let phc = taken
+            .as_ref()
+            .map_or(decoy_hash(), |r| r.password_hash.as_str());
+        if !verify_password(password, phc) || taken.is_none() {
+            return Ok(None);
         }
-        let lockout = i64::try_from(LOCKOUT.as_micros()).unwrap_or(i64::MAX);
-        self.update(username, |r| {
-            if r.locked_at(now) {
-                return Ok(());
-            }
-            r.failed_logins += 1;
-            if r.failed_logins >= MAX_FAILED_LOGINS {
+        // Right password: start the count again. Re-read inside the
+        // conditional update, so a person disabled meanwhile is refused.
+        match self
+            .update(username, |r| {
+                if r.disabled {
+                    return Err(BambooError::Unauthenticated("disabled".into()));
+                }
                 r.failed_logins = 0;
-                r.locked_until = Some(now.saturating_add(lockout));
-            }
-            Ok(())
-        })
-        .await?;
-        Ok(None)
+                r.locked_until = None;
+                Ok(())
+            })
+            .await
+        {
+            Ok(r) => Ok(Some(r)),
+            Err(BambooError::Unauthenticated(_) | BambooError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Count one sign-in attempt on `rec` (read at version `etag`), locking
+    /// the account when it reaches [`MAX_FAILED_LOGINS`]. One conditional
+    /// put and no retry: `None` if another attempt changed the record first
+    /// (that attempt is refused; the person can simply try again).
+    async fn take_try(
+        &self,
+        mut rec: UserRecord,
+        etag: Option<String>,
+        now: Micros,
+    ) -> Result<Option<UserRecord>> {
+        rec.failed_logins += 1;
+        if rec.failed_logins >= MAX_FAILED_LOGINS {
+            let lockout = i64::try_from(LOCKOUT.as_micros()).unwrap_or(i64::MAX);
+            rec.failed_logins = 0;
+            rec.locked_until = Some(now.saturating_add(lockout));
+        }
+        rec.updated_at = format_micros(now_micros());
+        let path = user_path(&rec.username);
+        Ok(put_if(self.store.as_ref(), &path, &rec, etag)
+            .await?
+            .then_some(rec))
+    }
+
+    /// The write a refused sign-in does in place of [`UserStore::take_try`].
+    async fn touch_decoy(&self, now: Micros) -> Result<()> {
+        let body = PutPayload::from(serde_json::to_vec_pretty(
+            &serde_json::json!({ "at": now }),
+        )?);
+        self.store
+            .put(&Path::from(LOGIN_DECOY), body)
+            .await
+            .map(|_| ())
+            .map_err(map_os_err)
     }
 }
 
@@ -686,10 +743,11 @@ mod tests {
             ".hidden",
             "System",
             "anonymous",
-            &"x".repeat(65),
+            &"x".repeat(MAX_USERNAME_CHARS + 1),
         ] {
             assert!(validate_username(bad).is_err(), "{bad:?}");
         }
+        validate_username(&"x".repeat(MAX_USERNAME_CHARS)).unwrap();
         assert!(validate_password("short").is_err());
         assert!(validate_password(&"p".repeat(MAX_PASSWORD_BYTES + 1)).is_err());
         validate_password(PW).unwrap();
@@ -856,6 +914,71 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(u.set_password("ana", "short").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_read_an_unlocked_record_is_not_checked_after_a_lock() {
+        let (u, _) = stores();
+        u.create(ana()).await.unwrap();
+        let t0 = now_micros();
+        // One attempt reads the record while the account is still open…
+        let (stale, etag) = get_json::<UserRecord>(u.store.as_ref(), &user_path("ana"))
+            .await
+            .unwrap()
+            .unwrap();
+        // …while parallel guesses lock it.
+        for _ in 0..MAX_FAILED_LOGINS {
+            assert!(u
+                .login_at("ana", "wrong password!", t0)
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert!(u.get("ana").await.unwrap().unwrap().locked_at(t0));
+        // The slow attempt cannot take a try from the old version, so its
+        // password is never checked, right or wrong.
+        assert!(u.take_try(stale, etag, t0).await.unwrap().is_none());
+        assert!(u.login_at("ana", PW, t0).await.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_burst_of_parallel_guesses_is_counted() {
+        let (u, _) = stores();
+        u.create(ana()).await.unwrap();
+        let t0 = now_micros();
+        let mut tasks = Vec::new();
+        for _ in 0..40 {
+            let u = u.clone();
+            tasks.push(tokio::spawn(async move {
+                u.login_at("ana", "wrong password!", t0).await
+            }));
+        }
+        for t in tasks {
+            // Conflicting attempts are refused, never an error.
+            assert!(t.await.unwrap().unwrap().is_none());
+        }
+        let r = u.get("ana").await.unwrap().unwrap();
+        assert!(r.locked_at(t0) || r.failed_logins > 0, "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn refusals_do_the_same_bucket_work_as_attempts() {
+        let (u, _) = stores();
+        // An unknown name writes the decoy, like a real attempt writes the
+        // person's record.
+        assert!(u
+            .login_at("nobody", PW, now_micros())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(u
+            .login_at("../x", PW, now_micros())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(u.store.head(&Path::from(LOGIN_DECOY)).await.is_ok());
+        // The decoy is not a person.
+        assert!(u.list().await.unwrap().is_empty());
     }
 
     #[tokio::test]

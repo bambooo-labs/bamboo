@@ -16,7 +16,8 @@
 //! A person's agent tokens (`owner`, or a principal that is a person's
 //! username) stop working while that person is disabled, and never carry
 //! wider scopes than the person has now: their role's limits and teams are
-//! applied on every lookup.
+//! applied on every lookup. The same holds for `[[gateway.tokens]]` and
+//! `[[gateway.cert_principals]]` entries whose principal is a person.
 //!
 //! When `allow_anonymous` is set (local development), requests without a
 //! token act as `anonymous_principal`.
@@ -96,10 +97,14 @@ fn loopback_origin(origin: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Records read from the bucket, kept for `ttl`.
+/// Records read from the bucket, kept for `ttl` ("no such record" for at
+/// most [`NEGATIVE_TTL`], so a person added later is found quickly).
 struct Cached<T> {
     ttl: Duration,
     map: tokio::sync::Mutex<HashMap<String, (Option<T>, Instant)>>,
+    /// Bumped by every `forget`: a load that started before it does not
+    /// put its (possibly stale) result in the cache.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl<T: Clone> Cached<T> {
@@ -107,30 +112,53 @@ impl<T: Clone> Cached<T> {
         Cached {
             ttl,
             map: tokio::sync::Mutex::new(HashMap::new()),
+            generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    async fn get<F, Fut>(&self, key: &str, load: F) -> Result<Option<T>>
+    fn fresh(&self, v: &Option<T>, at: Instant) -> bool {
+        let ttl = if v.is_some() {
+            self.ttl
+        } else {
+            self.ttl.min(NEGATIVE_TTL)
+        };
+        at.elapsed() < ttl
+    }
+
+    /// The cached value, if it is still fresh (`Some(None)`: cached as missing).
+    async fn peek(&self, key: &str) -> Option<Option<T>> {
+        let m = self.map.lock().await;
+        m.get(key)
+            .and_then(|(v, at)| self.fresh(v, *at).then(|| v.clone()))
+    }
+
+    /// The value for `key`, from the cache or else from `load`. The flag
+    /// says whether `load` ran (the bucket was read).
+    async fn get<F, Fut>(&self, key: &str, load: F) -> Result<(Option<T>, bool)>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Option<T>>>,
     {
-        if let Some((v, at)) = self.map.lock().await.get(key) {
-            if at.elapsed() < self.ttl {
-                return Ok(v.clone());
-            }
+        if let Some(v) = self.peek(key).await {
+            return Ok((v, false));
         }
+        let gen = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         let v = load().await?;
         let mut m = self.map.lock().await;
-        if m.len() >= CACHE_CAP {
-            m.clear();
+        if self.generation.load(std::sync::atomic::Ordering::SeqCst) == gen {
+            if m.len() >= CACHE_CAP {
+                m.clear();
+            }
+            m.insert(key.to_string(), (v.clone(), Instant::now()));
         }
-        m.insert(key.to_string(), (v.clone(), Instant::now()));
-        Ok(v)
+        Ok((v, true))
     }
 
     async fn forget(&self, key: &str) {
-        self.map.lock().await.remove(key);
+        let mut m = self.map.lock().await;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        m.remove(key);
     }
 }
 
@@ -180,10 +208,15 @@ impl IssuedTokens {
                     .map_err(|e| BambooError::Unavailable(format!("cannot read user records: {e}")))
             })
             .await
+            .map(|(u, _)| u)
     }
 
     /// The session and person behind a session token, if it is active and
-    /// the person is enabled.
+    /// the person is enabled. Only lookups that read the bucket and find
+    /// nothing count against the address, and the limit is checked only
+    /// before such a read: a session already in the cache is always
+    /// answered, so one stale cookie behind a shared address does not
+    /// lock out everyone else there.
     async fn session(
         &self,
         token: &str,
@@ -192,23 +225,26 @@ impl IssuedTokens {
         let Some((id, _)) = parse_session(token) else {
             return Ok(None);
         };
-        if let Some(ip) = peer {
-            if !self.failures.allows(ip) {
-                return Err(BambooError::RateLimited(
-                    "too many unknown sessions from this address; try again shortly".into(),
-                ));
+        let (rec, read) = match self.session_cache.peek(id).await {
+            Some(r) => (r, false),
+            None => {
+                if let Some(ip) = peer {
+                    if !self.failures.allows(ip) {
+                        return Err(BambooError::RateLimited(
+                            "too many unknown sessions from this address; try again shortly".into(),
+                        ));
+                    }
+                }
+                self.session_cache
+                    .get(id, || async {
+                        self.sessions.get(id).await.map_err(|e| {
+                            BambooError::Unavailable(format!("cannot read sessions: {e}"))
+                        })
+                    })
+                    .await?
             }
-        }
-        let rec = self
-            .session_cache
-            .get(id, || async {
-                self.sessions
-                    .get(id)
-                    .await
-                    .map_err(|e| BambooError::Unavailable(format!("cannot read sessions: {e}")))
-            })
-            .await?
-            .filter(|r| SessionStore::matches(r, token, bamboo_core::model::now_micros()));
+        };
+        let rec = rec.filter(|r| SessionStore::matches(r, token, bamboo_core::model::now_micros()));
         let found = match rec {
             Some(r) => self
                 .user(&r.username)
@@ -217,7 +253,7 @@ impl IssuedTokens {
                 .map(|u| (r, u)),
             None => None,
         };
-        if let (None, Some(ip)) = (&found, peer) {
+        if let (None, true, Some(ip)) = (&found, read, peer) {
             self.failures.charge(ip);
         }
         Ok(found)
@@ -225,8 +261,16 @@ impl IssuedTokens {
 
     /// The caller for an issued token, limited by the person it belongs to.
     async fn token_caller(&self, r: &TokenRecord) -> Result<Caller> {
-        let mut c = caller_of_record(r);
         let person = r.owner.as_deref().unwrap_or(&r.principal);
+        self.limited_by_person(caller_of_record(r), person, r.owner.is_some())
+            .await
+    }
+
+    /// Narrow `c` to what `person` may do now, if there is such a person:
+    /// refused while they are disabled, never wider than their role and
+    /// teams. `owned`: the credential was made by that person, so it stops
+    /// working if they are deleted.
+    async fn limited_by_person(&self, mut c: Caller, person: &str, owned: bool) -> Result<Caller> {
         match self.user(person).await? {
             Some(u) if u.disabled => Err(BambooError::Unauthenticated(format!(
                 "`{person}` is disabled, and so are their tokens"
@@ -235,7 +279,7 @@ impl IssuedTokens {
                 limit_to(&mut c.scope, &u.scope());
                 Ok(c)
             }
-            None if r.owner.is_some() => Err(BambooError::Unauthenticated(format!(
+            None if owned => Err(BambooError::Unauthenticated(format!(
                 "this token belonged to `{person}`, who no longer exists"
             ))),
             None => Ok(c),
@@ -518,7 +562,7 @@ impl Authenticator {
         cert: Option<&str>,
     ) -> Result<Caller> {
         let caller = match (authorization, cert.and_then(|cn| self.certs.get(cn))) {
-            (None, Some(c)) => c.clone(),
+            (None, Some(c)) => self.as_person(c.clone()).await?,
             _ => self.identify(authorization, peer).await?,
         };
         if let Some(q) = &self.quotas {
@@ -535,6 +579,7 @@ impl Authenticator {
 
     async fn identify(&self, authorization: Option<&str>, peer: Option<IpAddr>) -> Result<Caller> {
         let err = match self.authenticate(authorization) {
+            Ok(c) if authorization.is_some() => return self.as_person(c).await,
             Ok(c) => return Ok(c),
             Err(e) => e,
         };
@@ -560,6 +605,20 @@ impl Authenticator {
             None => Err(BambooError::Unauthenticated(
                 "unknown or revoked bearer token".into(),
             )),
+        }
+    }
+
+    /// A `[[gateway.tokens]]` or `[[gateway.cert_principals]]` caller whose
+    /// principal is a person (`bamboo user`) is held to that person, like
+    /// their issued tokens: refused while they are disabled, never wider
+    /// than their current role and teams.
+    async fn as_person(&self, c: Caller) -> Result<Caller> {
+        match &self.issued {
+            Some(i) => {
+                let person = c.scope.principal.clone();
+                i.limited_by_person(c, &person, false).await
+            }
+            None => Ok(c),
         }
     }
 
@@ -737,6 +796,35 @@ mod tests {
             .await
             .is_ok());
         assert!(BambooError::RateLimited("x".into()).is_retryable());
+    }
+
+    #[tokio::test]
+    async fn the_cache_forgets_missing_records_quickly_and_ignores_stale_loads() {
+        let c: Cached<u32> = Cached::new(Duration::from_secs(60));
+        // A record is kept for the ttl, "missing" only for NEGATIVE_TTL.
+        assert_eq!(
+            c.get("a", || async { Ok(Some(1)) }).await.unwrap(),
+            (Some(1), true)
+        );
+        assert_eq!(
+            c.get("a", || async { Ok(Some(2)) }).await.unwrap(),
+            (Some(1), false)
+        );
+        c.get("b", || async { Ok(None) }).await.unwrap();
+        assert!(c.fresh(&Some(1), Instant::now() - Duration::from_secs(30)));
+        assert!(!c.fresh(&None, Instant::now() - NEGATIVE_TTL));
+        // A load that was running when the key was forgotten is not cached.
+        let (v, read) = c
+            .get("c", || async {
+                c.forget("c").await;
+                Ok(Some(3))
+            })
+            .await
+            .unwrap();
+        assert_eq!((v, read), (Some(3), true));
+        assert_eq!(c.peek("c").await, None);
+        c.forget("a").await;
+        assert_eq!(c.peek("a").await, None);
     }
 
     #[test]
