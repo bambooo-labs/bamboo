@@ -22,6 +22,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod admin;
+pub mod audit;
 pub mod auth;
 pub mod context;
 pub mod grpc;
@@ -33,6 +34,7 @@ pub mod oauth;
 pub mod oidc;
 pub mod remember;
 pub mod router;
+pub mod security;
 pub mod service;
 pub mod suggest;
 pub mod tls;

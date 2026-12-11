@@ -740,6 +740,8 @@ pub fn app(state: AppState) -> axum::Router {
             "/v1/admin/tokens/:id",
             axum::routing::delete(admin_token_revoke),
         )
+        .route("/v1/admin/audit/export", get(crate::audit::export))
+        .route("/v1/admin/audit/summary", get(crate::audit::summary))
         .route("/v1/auth/login", post(crate::users::login))
         .route("/v1/auth/logout", post(crate::users::logout))
         .route("/v1/auth/me", get(crate::users::me))

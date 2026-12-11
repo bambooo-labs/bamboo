@@ -64,6 +64,8 @@ pub struct Authenticator {
     session_ttl: Duration,
     /// Password sign-ins per address (each costs an Argon2 verification).
     logins: Arc<crate::limit::Limiter>,
+    /// Security events and alerts (`[gateway.alerts]`).
+    security: Arc<crate::security::Security>,
 }
 
 /// Password sign-ins allowed per address at once…
@@ -445,7 +447,14 @@ impl Authenticator {
             certs,
             session_ttl: Duration::from_secs(cfg.session_hours.clamp(1, 24 * 30) * 3600),
             logins: Arc::new(crate::limit::Limiter::new(LOGIN_BURST, LOGIN_REFILL)),
+            security: Arc::new(crate::security::Security::new(cfg.alerts.clone(), None)),
         }
+    }
+
+    /// Security events and alerts. Events are recorded in the bucket's
+    /// audit inbox once [`Authenticator::with_issued_tokens`] gave it.
+    pub fn security(&self) -> &Arc<crate::security::Security> {
+        &self.security
     }
 
     /// May a browser page from `origin` call the API? Requests without an
@@ -467,6 +476,7 @@ impl Authenticator {
 
     /// [`Authenticator::with_issued_tokens`] with a custom cache time (tests).
     pub fn with_issued_tokens_ttl(mut self, store: Arc<dyn ObjectStore>, ttl: Duration) -> Self {
+        self.security = Arc::new(self.security.with_store(store.clone()));
         self.issued = Some(Arc::new(IssuedTokens::new(store, ttl)));
         self
     }

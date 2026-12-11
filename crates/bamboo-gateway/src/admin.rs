@@ -82,7 +82,8 @@ fn secret_key(name: &str) -> bool {
 }
 
 /// Replace secrets in a settings document: values under keys that end in
-/// `token`, `secret`, `api_key` or `password`, and credentials inside URLs.
+/// `token`, `secret`, `api_key`, `password` or `webhook_url`, and
+/// credentials inside URLs.
 pub fn redact(v: &J) -> J {
     match v {
         J::Object(m) => J::Object(
@@ -343,6 +344,15 @@ pub async fn create_token(st: &AppState, caller: &Caller, body: NewTokenBody) ->
         })
         .await?;
     let r = issued.record;
+    st.auth
+        .security()
+        .event(
+            &caller.scope.principal,
+            crate::security::action::TOKEN_CREATED,
+            &r.id,
+            Some(crate::users::token_detail(&r)),
+        )
+        .await;
     Ok(json!({
         "token": issued.token,
         "record": {
@@ -359,6 +369,15 @@ pub async fn revoke_token(st: &AppState, caller: &Caller, id_or_name: &str) -> R
     require_admin(caller)?;
     let r = store(st)?.revoke(id_or_name).await?;
     st.auth.forget_token(&r.id).await;
+    st.auth
+        .security()
+        .event(
+            &caller.scope.principal,
+            crate::security::action::TOKEN_REVOKED,
+            &r.id,
+            Some(format!("name {}", r.name)),
+        )
+        .await;
     Ok(json!({"id": r.id, "name": r.name, "revoked_at": r.revoked_at}))
 }
 

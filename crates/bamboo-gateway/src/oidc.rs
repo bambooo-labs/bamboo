@@ -521,6 +521,7 @@ pub async fn start(
 pub async fn callback(
     State(st): State<AppState>,
     headers: HeaderMap,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     Query(p): Query<HashMap<String, String>>,
 ) -> Response {
     let (Some(o), Some(oidc)) = (st.oauth.as_ref(), st.oidc.as_ref()) else {
@@ -562,8 +563,28 @@ pub async fn callback(
     let callback = callback_url(&o.base(&headers));
     let who = match oidc.finish(code, &login, &callback).await {
         Ok(w) => w,
-        Err(e) => return page_error(StatusCode::UNAUTHORIZED, &e.to_string()),
+        Err(e) => {
+            st.auth
+                .security()
+                .sign_in_failed(
+                    None,
+                    "the company sign-in did not finish",
+                    false,
+                    "company sign-in",
+                    crate::http::ip(&peer),
+                )
+                .await;
+            return page_error(StatusCode::UNAUTHORIZED, &e.to_string());
+        }
     };
+    st.auth
+        .security()
+        .sign_in(
+            &who.principal,
+            &format!("company sign-in for {}", client.client_name),
+            crate::http::ip(&peer),
+        )
+        .await;
     crate::oauth::grant(
         o,
         &client,

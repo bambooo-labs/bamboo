@@ -677,6 +677,10 @@ async fn run_front_ends(
     rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let auth = Arc::new(Authenticator::from_config(&cfg.gateway).with_issued_tokens(store.clone()));
+    // Bulk-delete alerts ([gateway.alerts]) for every statement served here.
+    let svc: Arc<dyn bamboo_gateway::QueryService> = Arc::new(
+        bamboo_gateway::security::Alerting::new(svc, auth.security().clone()),
+    );
     // Sign-in for remote MCP clients only matters when tokens are required.
     let oauth = (!cfg.gateway.allow_anonymous).then(|| {
         Arc::new(bamboo_gateway::oauth::OAuth::new(
@@ -800,6 +804,7 @@ async fn run(cli: Cli) -> Result<()> {
             );
             let index = engine.spawn_vector_index();
             let consolidation = engine.spawn_consolidation();
+            let audit = engine.spawn_audit();
             let rx = shutdown_channel();
             let res = run_front_ends(
                 &cfg,
@@ -811,7 +816,7 @@ async fn run(cli: Cli) -> Result<()> {
                 rx,
             )
             .await;
-            for t in [index, consolidation].into_iter().flatten() {
+            for t in [index, consolidation, audit].into_iter().flatten() {
                 t.abort();
             }
             engine.close().await?;
@@ -872,8 +877,9 @@ async fn run(cli: Cli) -> Result<()> {
             ));
             let index = engine.spawn_vector_index();
             let consolidation = engine.spawn_consolidation();
+            let audit = engine.spawn_audit();
             let res = serve_engine(&cfg, engine.clone(), "writer", listener, started).await;
-            for t in [index, consolidation].into_iter().flatten() {
+            for t in [index, consolidation, audit].into_iter().flatten() {
                 t.abort();
             }
             res?;

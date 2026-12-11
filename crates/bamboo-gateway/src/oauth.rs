@@ -35,6 +35,8 @@ const MAX_URI_LEN: usize = 2_000;
 const MAX_NAME_LEN: usize = 100;
 /// The one scope Bamboo grants.
 pub const SCOPE: &str = "memory";
+/// Where agent sign-ins come from, in the audit trail.
+pub const VIA_AGENT_PAGE: &str = "agent sign-in page";
 
 /// OAuth endpoints for one gateway.
 pub struct OAuth {
@@ -701,6 +703,16 @@ pub async fn authorize_post(
         }
     };
     let Some(caller) = caller else {
+        st.auth
+            .security()
+            .sign_in_failed(
+                None,
+                "token not accepted",
+                false,
+                VIA_AGENT_PAGE,
+                crate::http::ip(&peer),
+            )
+            .await;
         let provider = company_page(&st).await;
         return page(
             StatusCode::UNAUTHORIZED,
@@ -723,6 +735,14 @@ pub async fn authorize_post(
         },
         None => None,
     };
+    st.auth
+        .security()
+        .sign_in(
+            &caller.scope.principal,
+            &format!("{VIA_AGENT_PAGE} for {}", client.client_name),
+            crate::http::ip(&peer),
+        )
+        .await;
     grant(
         o,
         &client,
@@ -857,6 +877,20 @@ pub async fn token(State(st): State<AppState>, Form(p): Form<HashMap<String, Str
             owner: grant.owner,
         })
         .await;
+    if let Ok(t) = &issued {
+        st.auth
+            .security()
+            .event(
+                &t.record.principal,
+                crate::security::action::TOKEN_CREATED,
+                &t.record.id,
+                Some(format!(
+                    "{} (agent sign-in)",
+                    crate::users::token_detail(&t.record)
+                )),
+            )
+            .await;
+    }
     match issued {
         Ok(t) => (
             StatusCode::OK,
