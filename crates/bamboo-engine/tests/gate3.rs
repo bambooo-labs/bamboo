@@ -290,8 +290,8 @@ async fn one_statement_writes_every_index_atomically() {
         .map(|k| bamboo_core::keys::render_key(k))
         .collect();
     // Only catalog, schema, the (zeroed) corpus stats, the analysis version
-    // and the audit trail (one entry per committed statement, never deleted)
-    // remain.
+    // and the audit trail (one entry per committed statement, never deleted,
+    // plus the chain head) remain.
     assert!(
         left.iter().all(|k| k.starts_with("CAT/")
             || k.starts_with("SC/")
@@ -300,7 +300,7 @@ async fn one_statement_writes_every_index_atomically() {
             || k == "FTS/version"),
         "{left:?}"
     );
-    assert_eq!(left.iter().filter(|k| k.starts_with("AU/")).count(), 3);
+    assert_eq!(left.iter().filter(|k| k.starts_with("AU/t/")).count(), 3);
     let db = w.db();
     let kv: &dyn KvRead = db.as_ref();
     let stats = FtsStats::decode(
