@@ -109,8 +109,24 @@ jobs:
           npm install --no-save typescript@5.9.3
           npx tsc -p tsconfig.json --noEmit
           npm test
+      # docs/demo: seed a second server, check the result and that a rerun
+      # is refused. Passwords and tokens stay out of the log.
+      - name: Team demo seed
+        run: |
+          export BAMBOO_STORAGE_URL="file://$RUNNER_TEMP/demo"
+          token=$(./target/debug/bamboo token create demo-admin --admin)
+          ./target/debug/bamboo serve --config docs/demo/bamboo.toml \
+            --http 127.0.0.1:8081 --grpc 127.0.0.1:9091 > "$RUNNER_TEMP/demo.log" 2>&1 &
+          for _ in $(seq 50); do curl -s -o /dev/null localhost:8081/v1/health && break; sleep 0.2; done
+          python docs/demo/seed.py --url http://127.0.0.1:8081 --token "$token" > "$RUNNER_TEMP/seed.out"
+          grep -E '^(==>|    |Done)' "$RUNNER_TEMP/seed.out"
+          grep -q '^Done: 100 memories written' "$RUNNER_TEMP/seed.out"
+          grep -q '2 conflict, 2 same_as, 1 supersede' "$RUNNER_TEMP/seed.out"
+          if python docs/demo/seed.py --url http://127.0.0.1:8081 --token "$token"; then
+            echo "a second run should be refused"; exit 1
+          fi
       - if: failure()
-        run: cat "$RUNNER_TEMP/serve.log"
+        run: cat "$RUNNER_TEMP/serve.log" "$RUNNER_TEMP/demo.log"
 
   install-script:
     name: install.sh (${{ matrix.os }})

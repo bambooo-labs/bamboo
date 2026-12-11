@@ -1,0 +1,11 @@
+# Settings for the team demo (docs/demo/README.md).
+# Storage and the listen address come from the command line.
+
+[gateway]
+allow_anonymous = false     # everyone signs in or uses a token
+
+[engine.consolidation]
+enabled = true              # near-duplicates and contradictions for Review
+
+[engine.suggestions]
+enabled = true              # suggested memories wait for approval
