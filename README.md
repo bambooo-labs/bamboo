@@ -1,6 +1,6 @@
 # Bamboo — shared memory for your AI agents and your team
 
-[![Coverage](https://img.shields.io/badge/coverage-92.8%25-97ca00)](docs/REFERENCE.md#coverage)
+[![Coverage](https://img.shields.io/badge/coverage-92.9%25-97ca00)](docs/REFERENCE.md#coverage)
 [![License](https://img.shields.io/badge/license-Elastic--2.0-007ec6)](LICENSE)
 
 AI assistants forget everything when a conversation ends, and each tool remembers on its own. **Bamboo gives all your AI agents, and your whole team, one shared memory.** Claude, Cursor, ChatGPT and your own agents save the facts worth keeping, and when a question comes up, Bamboo hands back the facts that matter, with their dates and sources.
