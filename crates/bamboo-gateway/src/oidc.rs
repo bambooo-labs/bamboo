@@ -564,6 +564,22 @@ pub async fn callback(
         Ok(w) => w,
         Err(e) => return page_error(StatusCode::UNAUTHORIZED, &e.to_string()),
     };
+    // A company account whose principal is a person's username is that
+    // person: their role limits carry over and the token is theirs.
+    let person = match st.auth.user_store() {
+        Some(users) => match users.get(&who.principal).await {
+            Ok(u) => u,
+            Err(e) => return page_error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+        },
+        None => None,
+    };
+    if person.as_ref().is_some_and(|u| u.disabled) {
+        return page_error(
+            StatusCode::FORBIDDEN,
+            "this account is disabled; ask an administrator",
+        );
+    }
+    let limits = person.as_ref().map(|u| u.scope());
     crate::oauth::grant(
         o,
         &client,
@@ -573,9 +589,9 @@ pub async fn callback(
             teams: who.teams,
             company: oidc.config().company,
             partitions: Vec::new(),
-            read_only: false,
-            auditor: false,
-            owner: None,
+            read_only: limits.as_ref().is_some_and(|s| s.read_only),
+            auditor: limits.as_ref().is_some_and(|s| s.auditor),
+            owner: person.map(|u| u.username),
         },
     )
     .await
