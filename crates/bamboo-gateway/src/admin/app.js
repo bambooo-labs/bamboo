@@ -1237,45 +1237,122 @@ async function viewPeople(main) {
 
 /* ---------- Audit ---------- */
 
+const AUDIT_FIELDS = 'id, at, seq, actor, action, maintenance, idempotency_key, created, updated, deleted, ids_omitted, subject, detail, prev_hash';
+const SECURITY_ACTIONS = ['sign_in', 'sign_in_failed', 'lockout', 'sign_out', 'user_added', 'user_changed', 'user_disabled', 'user_enabled',
+  'role_changed', 'password_reset', 'token_created', 'token_revoked', 'alert', 'audit_exported', 'retention'];
+const BAD_ACTIONS = new Set(['sign_in_failed', 'lockout', 'alert', 'user_disabled']);
+
 async function audit(opts) {
   const o = {};
   for (const [k, v] of Object.entries(opts)) if (v !== undefined && v !== '' && v !== null) o[k] = v;
-  const r = await cypher('CALL memory.audit($opts) YIELD id, at, seq, actor, action, maintenance, idempotency_key, created, updated, deleted, ids_omitted ' +
-    'RETURN id, at, seq, actor, action, maintenance, idempotency_key, created, updated, deleted, ids_omitted', { opts: o });
+  const r = await cypher(`CALL memory.audit($opts) YIELD ${AUDIT_FIELDS} RETURN ${AUDIT_FIELDS}`, { opts: o });
   return r.objs.sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, opts.limit || 100);
 }
 
 function changes(x) {
   const c = (x.created || []).length, u = (x.updated || []).length, d = (x.deleted || []).length;
+  if (!c && !u && !d && !x.ids_omitted && (x.subject || x.detail)) {
+    return h('span', null, x.subject ? h('strong', null, x.subject) : null, x.subject && x.detail ? ' · ' : null, x.detail ? h('span', { class: 'muted' }, x.detail) : null);
+  }
   return h('span', { class: 'chips' }, c ? badge(`+${c} created`, 'green') : null, u ? badge(`~${u} updated`, 'info') : null, d ? badge(`−${d} deleted`, 'bad') : null, x.ids_omitted ? badge('ids hidden') : null, !c && !u && !d && !x.ids_omitted ? h('span', { class: 'muted' }, 'settings only') : null);
 }
+
+function actionBadge(a) { return badge(a, BAD_ACTIONS.has(a) ? 'bad' : SECURITY_ACTIONS.includes(a) ? 'info' : null); }
 
 function auditTable(rows, compact) {
   const cols = [
     { label: 'When', cell: x => h('span', { title: x.at }, compact ? ago(x.at) : when(x.at)) },
     { label: 'Who', cell: x => h('span', null, x.actor, x.maintenance ? badge('server', 'info') : null) },
-    { label: 'Action', cell: x => badge(x.action) },
-    { label: 'Changes', cell: changes },
+    { label: 'Action', cell: x => actionBadge(x.action) },
+    { label: 'What', cell: changes },
   ];
-  return table(cols, rows, { onRow: openAudit, empty: 'No writes recorded yet.' });
+  return table(cols, rows, { onRow: openAudit, empty: 'Nothing recorded yet.' });
 }
 
 function openAudit(x) {
-  const ids = (label, list, kind) => list && list.length ? [h('h3', null, label), h('div', { class: 'chips' }, list.map(id => h('button', { class: 'sm mono', onclick: () => openFact(id) }, short(id))))] : null;
+  const ids = (label, list) => list && list.length ? [h('h3', null, label), h('div', { class: 'chips' }, list.map(id => h('button', { class: 'sm mono', onclick: () => openFact(id) }, short(id))))] : null;
   drawer(h('div', null, h('div', { class: 'muted small' }, 'Audit entry'), h('code', null, x.id)), [
     h('dl', { class: 'kv' },
       h('dt', null, 'When'), h('dd', null, `${when(x.at)} (${x.at})`),
       h('dt', null, 'Who'), h('dd', null, x.actor),
-      h('dt', null, 'Action'), h('dd', null, badge(x.action), x.maintenance ? ' server maintenance' : ''),
+      h('dt', null, 'Action'), h('dd', null, actionBadge(x.action), x.maintenance ? ' server maintenance' : ''),
+      x.subject ? [h('dt', null, 'Subject'), h('dd', null, x.subject)] : null,
+      x.detail ? [h('dt', null, 'Detail'), h('dd', null, x.detail)] : null,
       h('dt', null, 'Commit'), h('dd', null, `#${x.seq}`),
-      x.idempotency_key ? [h('dt', null, 'Idempotency key'), h('dd', null, h('code', null, x.idempotency_key))] : null),
+      x.idempotency_key ? [h('dt', null, 'Idempotency key'), h('dd', null, h('code', null, x.idempotency_key))] : null,
+      x.prev_hash ? [h('dt', null, 'Previous entry hash'), h('dd', null, h('code', { class: 'small' }, x.prev_hash))] : null),
     ids('Created', x.created), ids('Updated', x.updated), ids('Deleted', x.deleted),
     h('p', { class: 'muted small section' }, 'Ids are memories, subjects, sources or links. Opening one shows it if it is a memory that still exists.'),
   ]);
 }
 
+/** Check every partition's chain: one row per partition. */
+async function auditVerify() {
+  return (await cypher('CALL memory.auditVerify() YIELD partition, checked, ok, broken_id, reason, head, anchor_seq ' +
+    'RETURN partition, checked, ok, broken_id, reason, head, anchor_seq')).objs;
+}
+
+function verifyTable(rows) {
+  return table([
+    { label: 'Partition', cell: x => h('code', null, x.partition) },
+    { label: 'Entries checked', num: true, cell: x => num(x.checked) },
+    { label: 'Chain', cell: x => x.ok ? badge('intact', 'green') : badge('broken', 'bad') },
+    { label: 'First broken entry', cell: x => x.broken_id ? h('code', null, x.broken_id) : h('span', { class: 'muted' }, '–') },
+    { label: 'Why', cell: x => x.reason || h('span', { class: 'muted' }, x.anchor_seq ? `older entries removed by retention up to #${x.anchor_seq}` : '–') },
+  ], rows, { empty: 'No partitions.' });
+}
+
+function auditDashboard() {
+  const out = h('div', null, loading('Reading the last 7 days…'));
+  const chain = h('div', null, loading('Checking the chain…'));
+  api('/v1/admin/audit/summary?days=7').then((sm) => {
+    const max = Math.max(1, ...sm.days.map(d => d.writes));
+    const days = table([
+      { label: 'Day', cell: d => d.day },
+      { label: 'Writes', cell: d => h('div', { class: 'bar' }, h('span', null, num(d.writes)), h('div', { class: 'track' }, h('div', { class: 'fill', 'data-w': d.writes / max }))) },
+      { label: 'Sign-ins', num: true, cell: d => num(d.sign_ins) },
+      { label: 'Failed sign-ins', num: true, cell: d => d.failed_sign_ins ? badge(num(d.failed_sign_ins), 'warn') : '0' },
+    ], sm.days);
+    const actors = table([
+      { label: 'Who', cell: a => h('a', { href: '#/audit?actor=' + encodeURIComponent(a.actor) }, a.actor) },
+      { label: 'Entries', num: true, cell: a => num(a.entries) },
+    ], sm.top_actors, { empty: 'Nobody yet.' });
+    const alerts = sm.alerts.length ? h('ul', { class: 'list' }, sm.alerts.map(a => h('li', null,
+      h('span', { class: 'muted small', title: a.at }, ago(a.at)), ' ', badge('alert', 'bad'), ' ', h('strong', null, a.subject || ''), ' ', h('span', null, a.detail || ''))))
+      : h('div', { class: 'empty' }, 'No alerts in the last 7 days.');
+    fill(out,
+      h('div', { class: 'grid g2' },
+        h('div', { class: 'card' }, h('h2', null, 'Last 7 days'), days),
+        h('div', { class: 'card' }, h('h2', null, 'Most active'), actors)),
+      h('div', { class: 'card section' }, h('h2', null, 'Recent alerts'), alerts),
+      sm.partial ? h('p', { class: 'muted small' }, `Counted the first ${num(sm.entries)} entries only.`) : null);
+    for (const f of out.querySelectorAll('.fill')) f.style.width = (Number(f.dataset.w) * 100).toFixed(1) + '%';
+  }).catch(e => fill(out, e.status === 403 ? h('div', { class: 'muted small' }, 'The summary is for administrators and auditors.') : errorBox(e)));
+  auditVerify().then((rows) => {
+    const bad = rows.filter(x => !x.ok);
+    fill(chain, h('div', { class: 'row' },
+      bad.length ? badge(`chain broken in ${bad.length} partition(s)`, 'bad') : badge('chain intact', 'green'),
+      h('span', { class: 'muted small' }, `${num(rows.reduce((a, x) => a + (x.checked || 0), 0))} entries checked in ${rows.length} partition(s)`)),
+    bad.length ? verifyTable(bad) : null);
+  }).catch(e => fill(chain, e.status === 403 ? h('div', { class: 'muted small' }, 'Checking the chain is for administrators and auditors.') : errorBox(e)));
+  return h('div', null, h('div', { class: 'card' }, h('h2', null, 'Chain'), chain), h('div', { class: 'section' }, out));
+}
+
+function verifyNow() {
+  modal((close) => {
+    const body = h('div', null, loading('Checking every entry…'));
+    auditVerify().then(rows => fill(body,
+      h('p', { class: 'muted' }, rows.every(x => x.ok) ? 'Every entry matches the hash recorded in the one after it: nothing was edited or removed.' : 'Some entries were edited, removed or moved. The first broken entry of each partition is listed.'),
+      verifyTable(rows))).catch(e => fill(body, errorBox(e)));
+    return h('div', { class: 'form' }, h('h2', null, 'Verify the audit trail'), body,
+      h('div', { class: 'row end' }, h('button', { type: 'button', onclick: close }, 'Close')));
+  });
+}
+
 async function viewAudit(main, params) {
   const actor = h('input', { placeholder: 'principal', value: params.get('actor') || '' });
+  const action = h('input', { placeholder: 'any', list: 'audit-actions', value: params.get('action') || '' });
+  const actions = h('datalist', { id: 'audit-actions' }, ['statement', ...SECURITY_ACTIONS].map(a => h('option', { value: a })));
   const object = h('input', { placeholder: 'an id', value: params.get('object') || '' });
   const since = h('input', { type: 'datetime-local' });
   const until = h('input', { type: 'datetime-local' });
@@ -1283,21 +1360,34 @@ async function viewAudit(main, params) {
   const serverToo = h('input', { type: 'checkbox', checked: true });
   const out = h('div', null, loading());
   let rows = [];
+  const filters = () => ({ actor: actor.value.trim(), action: action.value.trim(), since: toIso(since.value), until: toIso(until.value) });
+  async function fullExport() {
+    try {
+      const q = new URLSearchParams();
+      for (const [k, v] of Object.entries(filters())) if (v) q.set(k, v);
+      const text = await api('/v1/admin/audit/export' + (q.toString() ? '?' + q : ''), { text: true });
+      download('bamboo-audit.ndjson', 'application/x-ndjson', text);
+    } catch (e) { fail(e); }
+  }
   async function run() {
     fill(out, loading());
     try {
-      rows = await audit({ actor: actor.value.trim(), object: object.value.trim(), since: toIso(since.value), until: toIso(until.value), limit: Number(limit.value) });
+      rows = await audit(Object.assign(filters(), { object: object.value.trim(), limit: Number(limit.value) }));
       if (!serverToo.checked) rows = rows.filter(x => !x.maintenance);
       fill(out, h('div', { class: 'card-head' }, h('span', { class: 'muted' }, `${rows.length} entries, newest first`),
         h('div', { class: 'row' }, h('button', { class: 'sm', onclick: () => download('bamboo-audit.json', 'application/json', JSON.stringify(rows, null, 2)) }, 'Export JSON'),
-          h('button', { class: 'sm', onclick: () => download('bamboo-audit.csv', 'text/csv', toCsv(rows)) }, 'Export CSV'))),
+          h('button', { class: 'sm', onclick: () => download('bamboo-audit.csv', 'text/csv', toCsv(rows)) }, 'Export CSV'),
+          h('button', { class: 'sm', title: 'Every matching entry, oldest first (administrators and auditors)', onclick: fullExport }, 'Full export'))),
       auditTable(rows, false));
     } catch (e) { fill(out, h('div', { class: 'drawer-body' }, errorBox(e))); }
   }
   fill(main,
-    header('Audit', 'Every write: who, when and what changed. Entries cannot be edited or deleted.'),
-    h('div', { class: 'card' }, h('form', { class: 'form cols', onsubmit: (e) => { e.preventDefault(); run(); } },
-      h('label', { class: 'field' }, 'Who', actor), h('label', { class: 'field' }, 'Object id', object),
+    header('Audit', 'Every write and security event: who, when and what. Each entry carries the hash of the one before it, so edits and removals are detected; only retention removes old entries.',
+      h('button', { onclick: verifyNow }, 'Verify')),
+    auditDashboard(),
+    h('div', { class: 'card section' }, h('form', { class: 'form cols', onsubmit: (e) => { e.preventDefault(); run(); } },
+      h('label', { class: 'field' }, 'Who', actor), h('label', { class: 'field' }, 'Action', action, actions),
+      h('label', { class: 'field' }, 'Object id', object),
       h('label', { class: 'field' }, 'Since', since), h('label', { class: 'field' }, 'Until', until),
       h('label', { class: 'field' }, 'Limit', limit), h('label', { class: 'check' }, serverToo, 'Include server maintenance'),
       h('button', { class: 'primary', type: 'submit' }, 'Filter'))),
@@ -1306,7 +1396,7 @@ async function viewAudit(main, params) {
 }
 
 function toCsv(rows) {
-  const cols = ['at', 'seq', 'actor', 'action', 'maintenance', 'id', 'created', 'updated', 'deleted'];
+  const cols = ['at', 'seq', 'actor', 'action', 'subject', 'detail', 'maintenance', 'id', 'created', 'updated', 'deleted'];
   const cell = (v) => { const t = Array.isArray(v) ? v.join(' ') : v === null || v === undefined ? '' : String(v); return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
   return [cols.join(','), ...rows.map(r => cols.map(c => cell(r[c])).join(','))].join('\n') + '\n';
 }
