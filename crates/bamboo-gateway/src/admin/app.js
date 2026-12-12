@@ -773,12 +773,13 @@ function addMemory(after) {
 /* For a write action (WRITE_ACTIONS), what it did to one object comes from
    the created / updated / deleted lists. Any other action (sign_in,
    token_created, share, ...) is shown by its label, in plain words. */
-function sameTime(a, b) { return !!a && !!b && (a === b || Date.parse(a) === Date.parse(b)); }
 function cap(t) { return t ? t[0].toUpperCase() + t.slice(1) : t; }
 
 /* One list for a memory: its audit entries and its versions (the
-   SUPERSEDES chain), newest first. Each event: { at, what, who, link, now }. */
-function factTimeline(id, f, newer, older, trail) {
+   SUPERSEDES chain), newest first. Each event: { at, what, who, owner, link, now }.
+   `sup` is the SUPERSEDES edge that closed this version, if any: its owner
+   replaced it, and the audit entry that created it is that replacement. */
+function factTimeline(id, f, newer, older, sup, trail) {
   const ev = [];
   const byTime = (a, b) => String(a.valid_from).localeCompare(String(b.valid_from));
   newer = newer.filter(x => x.id !== id).sort(byTime);
@@ -793,17 +794,18 @@ function factTimeline(id, f, newer, older, trail) {
       ev.push({ at: x.at, what: older.length ? 'replaced an older version' : 'created', who: x.actor, link: older[0] });
     } else if (has('deleted')) {
       ev.push({ at: x.at, what: 'deleted', who: x.actor });
-    } else if (has('updated') && sameTime(x.at, f.valid_to)) {
+    } else if (has('updated') && sup && (x.created || []).includes(sup.edge)) {
       replacedBy = x.actor;
     } else if (has('updated')) {
       ev.push({ at: x.at, what: x.action === 'consolidate' ? 'edited by consolidation' : 'edited', who: x.actor });
     }
   }
-  if (!created) ev.push({ at: f.created_at || f.valid_from, what: older.length ? 'replaced an older version' : 'created', who: f.owner, link: older[0] });
+  // Without the creating audit entry the creator is unknown: show the owner.
+  if (!created) ev.push({ at: f.created_at || f.valid_from, what: older.length ? 'replaced an older version' : 'created', owner: f.owner, link: older[0] });
   if (f.valid_to) {
-    const next = newer[0];
+    const next = (sup && newer.find(n => n.id === sup.id)) || newer[0];
     ev.push(next
-      ? { at: f.valid_to, what: 'replaced by a newer version', who: replacedBy || next.owner, link: next }
+      ? { at: f.valid_to, what: 'replaced by a newer version', who: replacedBy || (sup && sup.by) || null, link: next }
       : { at: f.valid_to, what: 'stopped being true', who: replacedBy });
   }
   // The direct neighbours are linked from the replace events above.
@@ -818,7 +820,7 @@ function factTimeline(id, f, newer, older, trail) {
 function timelineList(events, open) {
   if (!events.length) return h('div', { class: 'muted small' }, 'Nothing recorded yet.');
   return h('ul', { class: 'timeline' }, events.map(e => h('li', { class: e.now ? 'now' : null },
-    h('div', null, h('b', null, cap(e.what)), e.who ? h('span', null, ' by ', e.who) : null),
+    h('div', null, h('b', null, cap(e.what)), e.who ? h('span', null, ' by ', e.who) : null, e.owner ? h('span', { class: 'muted' }, ' · owner ', e.owner) : null),
     h('div', { class: 'small muted', title: e.at || '' }, e.at ? when(e.at) : 'time not recorded'),
     e.link ? h('button', { class: 'link', onclick: () => open(e.link.id) }, clip(e.link.text, 140)) : null)));
 }
@@ -826,19 +828,20 @@ function timelineList(events, open) {
 async function openFact(id, after) {
   const d = drawer(h('div', null, h('div', { class: 'muted small' }, 'Memory'), h('code', null, id)), loading());
   try {
-    const [main, newer, older, conflicts, trail] = await Promise.all([
+    const [main, newer, older, sup, conflicts, trail] = await Promise.all([
       cypher('MATCH (f:Fact) WHERE id(f) = $id OPTIONAL MATCH (f)-[:ABOUT]->(e:Entity) OPTIONAL MATCH (f)-[:FROM]->(s:Episode) ' +
         'RETURN f.text AS text, f.visibility AS visibility, f.owner AS owner, f.valid_from AS valid_from, f.valid_to AS valid_to, f.confidence AS confidence, ' +
         'f.created_at AS created_at, f.updated_by AS updated_by, f.updated_at AS updated_at, ' +
         'collect(DISTINCT e.name) AS about, collect(DISTINCT s.source_uri) AS sources', { id }, { temporal: 'all' }),
       cypher('MATCH (n:Fact)-[:SUPERSEDES*1..3]->(f:Fact) WHERE id(f) = $id RETURN DISTINCT id(n) AS id, n.text AS text, n.owner AS owner, n.valid_from AS valid_from, n.valid_to AS valid_to', { id }, { temporal: 'all' }),
       cypher('MATCH (f:Fact)-[:SUPERSEDES*1..3]->(o:Fact) WHERE id(f) = $id RETURN DISTINCT id(o) AS id, o.text AS text, o.owner AS owner, o.valid_from AS valid_from, o.valid_to AS valid_to', { id }, { temporal: 'all' }),
+      cypher('MATCH (n:Fact)-[r:SUPERSEDES]->(f:Fact) WHERE id(f) = $id RETURN id(n) AS id, id(r) AS edge, r.owner AS by', { id }, { temporal: 'all' }),
       cypher('MATCH (f:Fact)-[r:CONFLICTS_WITH]-(o:Fact) WHERE id(f) = $id RETURN id(o) AS id, o.text AS text, r.similarity AS similarity, r.reason AS reason', { id }, { temporal: 'all' }),
       audit({ object: id, limit: 50 }).catch(() => []),
     ]);
     const f = main.objs[0];
     if (!f) { fill(d.body, h('div', { class: 'empty' }, 'This id is not a memory you can see (it may be a subject, a source or a link).')); return; }
-    const events = factTimeline(id, f, newer.objs, older.objs, trail);
+    const events = factTimeline(id, f, newer.objs, older.objs, sup.objs[0], trail);
     fill(d.body,
       h('p', { class: 'fact-text' }, f.text),
       h('div', { class: 'row' }, statusOf(f), visBadge(f.visibility), f.confidence !== null && f.confidence < 1 ? badge(`confidence ${f.confidence}`, 'warn') : null),
@@ -1375,7 +1378,6 @@ function actionBadge(a) { const k = AUDIT_ACTIONS[a]; const el = badge(actionLab
 function hasChanges(x) { return (x.created || []).length + (x.updated || []).length + (x.deleted || []).length > 0 || !!x.ids_omitted; }
 /** A write (it changed stored objects), as opposed to a sign-in, people or alert event. */
 function isWrite(x) { return WRITE_ACTIONS.has(x.action) || (!AUDIT_ACTIONS[x.action] && hasChanges(x)); }
-function clip(t, n) { t = String(t); return t.length > n ? t.slice(0, n - 1) + '…' : t; }
 
 /** Who is looking: administrators and auditors see every entry, anyone else only their own. */
 function auditRole() {

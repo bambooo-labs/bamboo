@@ -201,9 +201,11 @@ async fn other_vertices_are_left_alone() {
 }
 
 #[tokio::test]
-async fn invalidate_stamps_the_old_fact() {
+async fn invalidate_keeps_the_closed_version_as_it_was() {
     let e = engine().await;
     let old = create(&e, "ana", "the on-call rota is weekly").await;
+    let before = stamps(&e, &old).await;
+    assert_eq!(before.0, J::String("ana".into()));
     let new = create(&e, "bo", "the on-call rota is fortnightly").await;
     run_as(
         &e,
@@ -213,8 +215,79 @@ async fn invalidate_stamps_the_old_fact() {
     )
     .await
     .unwrap();
-    assert_eq!(stamps(&e, &old).await.0, J::String("bo".into()));
+    // History is immutable: closing the version leaves its stamps alone.
+    assert_eq!(stamps(&e, &old).await, before);
+    let r = run_as(
+        &e,
+        &admin(),
+        "MATCH (o:Fact) WHERE id(o) = $id RETURN o.valid_to IS NOT NULL",
+        &[("id", &old)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.rows[0][0], J::Bool(true));
+    // Who replaced it is on the SUPERSEDES edge.
+    let r = run_as(
+        &e,
+        &admin(),
+        "MATCH (n:Fact)-[r:SUPERSEDES]->(o:Fact) WHERE id(o) = $id RETURN r.owner",
+        &[("id", &old)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.rows[0][0], J::String("bo".into()));
     assert_eq!(stamps(&e, &new).await.0, J::String("bo".into()));
+}
+
+#[tokio::test]
+async fn adding_the_fact_label_replaces_caller_stamps() {
+    let e = engine().await;
+    let r = run(
+        &e,
+        "ana",
+        "CREATE (n:Entity {name: 'a note', text: 'a note', updated_by: 'mallory', updated_at: 'never'}) RETURN id(n)",
+        &[],
+    )
+    .await
+    .unwrap();
+    let id = r.rows[0][0].as_str().unwrap().to_string();
+    run(
+        &e,
+        "ana",
+        "MATCH (n) WHERE id(n) = $id SET n:Fact",
+        &[("id", &id)],
+    )
+    .await
+    .unwrap();
+    let (by, at) = stamps(&e, &id).await;
+    assert_eq!(by, J::String("ana".into()));
+    assert_ne!(at, J::String("never".into()));
+}
+
+#[tokio::test]
+async fn removing_the_fact_label_writes_no_new_stamps() {
+    let e = engine().await;
+    let id = create(&e, "ana", "the build cache lives in S3").await;
+    let before = stamps(&e, &id).await;
+    run_as(
+        &e,
+        &admin_as("bo"),
+        "MATCH (f:Fact) WHERE id(f) = $id REMOVE f:Fact",
+        &[("id", &id)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(stamps(&e, &id).await, before, "unstamped: still ana's");
+    // No longer a memory: the properties are free again.
+    run_as(
+        &e,
+        &admin_as("bo"),
+        "MATCH (n) WHERE id(n) = $id SET n.updated_by = 'tool'",
+        &[("id", &id)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(stamps(&e, &id).await.0, J::String("tool".into()));
 }
 
 #[tokio::test]

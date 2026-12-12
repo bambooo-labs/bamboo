@@ -1165,6 +1165,23 @@ impl GraphTx {
         Ok(rec)
     }
 
+    /// Persist `new` replacing `old` without touching the change stamps:
+    /// for closing a version (`memory.invalidate`), which history keeps as
+    /// it was last written.
+    pub async fn update_vertex_unstamped(
+        &mut self,
+        old: &VertexRecord,
+        new: &VertexRecord,
+    ) -> Result<()> {
+        if old.id != new.id {
+            return Err(BambooError::ImmutableIdentifier(format!(
+                "cannot change vertex id {} to {}",
+                old.id, new.id
+            )));
+        }
+        self.write_vertex(Some(old), new).await
+    }
+
     /// Persist `new` replacing `old`, diffing every index.
     pub async fn update_vertex(&mut self, old: &VertexRecord, new: &VertexRecord) -> Result<()> {
         if old.id != new.id {
