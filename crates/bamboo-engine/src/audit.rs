@@ -159,7 +159,7 @@ pub fn entries(
     // as updated unless the batch also writes the vertex itself.
     let mut listed: BTreeSet<ObjectId> = BTreeSet::new();
     let mut vectors_only: BTreeSet<ObjectId> = BTreeSet::new();
-    for (k, _) in pending {
+    for k in pending.keys() {
         // A share (`MB/g/`) or restriction (`MB/x/`) changes who can read a
         // memory: the entry lists the memory as updated.
         if k.starts_with(P_MB_GRANT) || k.starts_with(P_MB_RESTRICTED) {

@@ -1372,13 +1372,13 @@ mod tests {
             "MATCH (f) WHERE id(f) = $id RETURN f",
             "MATCH (f) WHERE $id = id(f) AND f.text = $t RETURN f",
         ] {
-            let text = p(q).unwrap().explain();
-            assert!(text.contains("VertexById"), "{q}: {text}");
+            let seek = p(q).unwrap().explain();
+            assert!(seek.contains("VertexById"), "{q}: {seek}");
         }
-        let text = p("MATCH (f), (g) WHERE id(f) = id(g) RETURN f")
+        let joined = p("MATCH (f), (g) WHERE id(f) = id(g) RETURN f")
             .unwrap()
             .explain();
-        assert!(!text.contains("VertexById"), "{text}");
+        assert!(!joined.contains("VertexById"), "{joined}");
         assert!(text.contains("LabelScan(Fact)"), "{text}");
         assert!(
             text.matches("guard=Visible(principal=alice").count() >= 4,

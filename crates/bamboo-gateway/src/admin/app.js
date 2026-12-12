@@ -716,6 +716,7 @@ async function viewMemories(main, params) {
 
   fill(main,
     header('Memories', 'Browse, search and correct what your agents remember.',
+      isAdmin() ? h('button', { onclick: () => restrictedList(run) }, 'Restricted') : null,
       h('button', { class: 'primary', onclick: () => addMemory(run) }, '+ Add memory')),
     h('div', { class: 'card' }, h('div', { class: 'form' }, h('div', { class: 'row' }, modeTabs), form, browseFilters, recallFilters)),
     h('div', { class: 'card pad0 section' }, results),
@@ -840,7 +841,14 @@ async function openFact(id, after) {
       audit({ object: id, limit: 50 }).catch(() => []),
     ]);
     const f = main.objs[0];
-    if (!f) { fill(d.body, h('div', { class: 'empty' }, 'This id is not a memory you can see (it may be a subject, a source or a link).')); return; }
+    const access = await sharesOf(id);
+    if (!f) {
+      // Administrators see that a restricted memory exists and who can read it, never its text.
+      if (access && access.row.restricted) { fill(d.body, restrictedNotice(), whoCanSee(id, access, null, () => openFact(id, after))); return; }
+      fill(d.body, h('div', { class: 'empty' }, 'This id is not a memory you can see (it may be a subject, a source or a link).'));
+      return;
+    }
+    const reopen = () => openFact(id, after);
     const events = factTimeline(id, f, newer.objs, older.objs, sup.objs[0], trail);
     fill(d.body,
       h('p', { class: 'fact-text' }, f.text),
@@ -854,6 +862,7 @@ async function openFact(id, after) {
         h('dt', null, 'Valid to'), h('dd', null, f.valid_to ? timeCell(f.valid_to) : 'still true'),
         h('dt', null, 'About'), h('dd', null, f.about.length ? chips(f.about) : '–'),
         h('dt', null, 'Sources'), h('dd', null, f.sources.length ? f.sources.map(x => h('div', null, h('code', null, x))) : '–')),
+      access ? whoCanSee(id, access, f, reopen) : null,
       h('h3', null, 'History'), timelineList(events, (vid) => openFact(vid, after)),
       conflicts.objs.length ? [h('h3', null, 'Conflicts'), conflicts.objs.map(c => h('div', { class: 'notice warn' },
         h('button', { class: 'link', onclick: () => openFact(c.id, after) }, c.text),
@@ -862,10 +871,137 @@ async function openFact(id, after) {
     const foot = $('.drawer-foot', d.el) || h('div', { class: 'drawer-foot' });
     fill(foot,
       f.valid_to ? null : h('button', { class: 'primary', onclick: () => replaceFact(id, f, after) }, 'Replace with a new version'),
+      access ? h('button', { onclick: () => shareFact(id, access, reopen) }, 'Share') : null,
       h('button', { onclick: () => { location.hash = '#/query?q=' + encodeURIComponent(`MATCH (f:Fact) WHERE id(f) = $id RETURN f, f.visibility, f.owner, f.valid_from, f.valid_to`) + '&p=' + encodeURIComponent(JSON.stringify({ id })); } }, 'Open in Query'),
       h('span', { class: 'spacer' }),
       h('button', { class: 'danger', onclick: () => deleteFact(id, f, d, after) }, 'Delete'));
     if (!foot.parentNode) d.el.append(foot);
+  } catch (e) { fill(d.body, errorBox(e)); }
+}
+
+/* ---------- sharing ---------- */
+
+function myName() { return S.me ? S.me.principal : (S.overview && S.overview.caller ? S.overview.caller.principal : null); }
+function isAdmin() { return !!((S.overview && S.overview.caller && S.overview.caller.admin) || (S.me && S.me.role === 'admin')); }
+
+/** `memory.shares` for `id`, from the partition that holds it: { p, row } or null. */
+async function sharesOf(id) {
+  for (const p of S.partitions) {
+    try {
+      const r = await cypher('CALL memory.shares($id) YIELD owner, visibility, restricted, shares RETURN owner, visibility, restricted, shares', { id }, { partitions: [p] });
+      if (r.objs[0]) return { p, row: r.objs[0] };
+    } catch (e) { if (e.code !== 'NOT_FOUND') throw e; }
+  }
+  return null;
+}
+
+function restrictedNotice() {
+  return h('div', { class: 'notice warn' }, h('b', null, 'Restricted memory. '),
+    'Only its owner and the people named below can read it, by its id. It never appears in lists, recall or search, and every read is recorded in the audit trail.');
+}
+
+const RIGHTS = { read: 'can read', edit: 'can edit' };
+
+/** The "Who can see this" panel: owner, visibility, teams, named people with their rights, restricted flag. */
+function whoCanSee(id, access, f, reload) {
+  const a = access.row;
+  const me = myName();
+  const vis = a.visibility || 'private';
+  const scope = a.restricted ? 'Not used while restricted'
+    : vis === 'company' ? 'Everyone with company access'
+      : vis.startsWith('team:') ? `Members of team ${vis.slice(5)} and its sub-teams`
+        : 'Only the owner';
+  const people = a.shares || [];
+  const canManage = a.owner === me || isAdmin() || people.some(x => x.principal === me && x.right === 'edit');
+  const remove = async (who) => {
+    const ok = await confirmAction({ title: `Stop sharing with ${who}?`, body: h('p', { class: 'muted' }, `${who} loses access from their next request.`), label: 'Remove' });
+    if (!ok) return;
+    try {
+      await cypher('CALL memory.unshare($id, $who) YIELD changed RETURN changed', { id, who }, { partitions: [access.p] });
+      toast(`No longer shared with ${who}`);
+      reload();
+    } catch (e) { fail(e); }
+  };
+  const restrictButton = (a.owner === me || (isAdmin() && !a.restricted))
+    ? h('button', { class: 'sm', onclick: () => toggleRestricted(id, access, reload) }, a.restricted ? 'Unmark restricted' : 'Mark restricted')
+    : null;
+  return h('section', { class: 'who' },
+    h('h3', null, 'Who can see this'),
+    a.restricted && f ? restrictedNotice() : null,
+    h('dl', { class: 'kv' },
+      h('dt', null, 'Owner'), h('dd', null, a.owner || '–'),
+      h('dt', null, 'Visibility'), h('dd', null, visBadge(vis), a.restricted ? [' ', badge('restricted', 'bad')] : null),
+      h('dt', null, 'Teams'), h('dd', null, scope),
+      h('dt', null, 'Named people'), h('dd', null, people.length
+        ? h('ul', { class: 'share-list' }, people.map(x => h('li', null,
+          h('span', null, x.principal), ' ', badge(RIGHTS[x.right] || x.right, x.right === 'edit' ? 'violet' : 'info'),
+          h('span', { class: 'muted small' }, ` shared by ${x.by} `, timeCell(x.at)),
+          canManage || x.principal === me ? h('button', { class: 'sm ghost', 'aria-label': `Remove ${x.principal}`, onclick: () => remove(x.principal) }, 'Remove') : null)))
+        : h('span', { class: 'muted' }, 'Nobody by name'))),
+    h('div', { class: 'row' },
+      canManage && !(a.restricted && a.owner !== me && !people.some(x => x.principal === me)) ? h('button', { class: 'sm', onclick: () => shareFact(id, access, reload) }, 'Share…') : null,
+      restrictButton));
+}
+
+function shareFact(id, access, reload) {
+  modal((close) => {
+    const who = h('input', { placeholder: 'username or principal', 'aria-label': 'Person', autocomplete: 'off' });
+    const right = h('select', { 'aria-label': 'Right' }, h('option', { value: 'read' }, 'Can read'), h('option', { value: 'edit' }, 'Can edit (and share on)'));
+    const save = h('button', { class: 'primary', type: 'submit' }, 'Share');
+    return h('form', {
+      class: 'form',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        const name = who.value.trim();
+        if (!name) return toast('Name the person to share with', true);
+        save.disabled = true;
+        try {
+          await cypher('CALL memory.share($id, $who, $right) YIELD changed RETURN changed', { id, who: name, right: right.value }, { partitions: [access.p] });
+          toast(`Shared with ${name}`);
+          close();
+          reload();
+        } catch (err) { fail(err); save.disabled = false; }
+      },
+    }, h('h2', null, 'Share this memory'),
+    h('p', { class: 'muted' }, 'The person reads it wherever they read their own memories. With “can edit” they may also change its text and share it on; only the owner changes who owns it or deletes it.'),
+    h('label', { class: 'field' }, 'Person', who),
+    h('label', { class: 'field' }, 'Right', right),
+    h('div', { class: 'row end' }, h('button', { type: 'button', onclick: close }, 'Cancel'), save));
+  });
+}
+
+async function toggleRestricted(id, access, reload) {
+  const on = !access.row.restricted;
+  const ok = await confirmAction(on ? {
+    title: 'Mark this memory restricted?',
+    body: [h('p', null, 'Only its owner and the people it is shared with can read it, and only by its id. It leaves lists, recall and search for everyone, its team and administrators included, and every read is recorded.'),
+      access.row.owner === myName() ? null : h('p', { class: 'muted' }, 'Only the owner can unmark it.')],
+    label: 'Mark restricted',
+  } : {
+    title: 'Unmark restricted?',
+    body: h('p', null, 'It becomes visible again by its visibility and shares, in lists, recall and search.'),
+    label: 'Unmark',
+  });
+  if (!ok) return;
+  try {
+    await cypher('CALL memory.restrict($id, $on) YIELD changed RETURN changed', { id, on }, { partitions: [access.p] });
+    toast(on ? 'Marked restricted' : 'No longer restricted');
+    reload();
+  } catch (e) { fail(e); }
+}
+
+/** Administrators: which restricted memories exist and who can read them (never their text). */
+async function restrictedList(after) {
+  const d = drawer(h('div', null, h('div', { class: 'muted small' }, 'Memories'), h('b', null, 'Restricted')), loading());
+  try {
+    const r = await cypher('CALL memory.restricted() YIELD id, owner, visibility, shares RETURN id, owner, visibility, shares');
+    fill(d.body,
+      h('p', { class: 'muted' }, 'Restricted memories are read only by their owner and the people they are shared with. You can see that they exist and who can read them.'),
+      table([
+        { label: 'Id', cell: x => h('code', null, short(x.id)) },
+        { label: 'Owner', cell: x => x.owner },
+        { label: 'Named people', num: true, cell: x => num(x.shares) },
+      ], r.objs, { empty: 'No restricted memories.', onRow: (x) => openFact(x.id, after) }));
   } catch (e) { fill(d.body, errorBox(e)); }
 }
 
@@ -1370,8 +1506,13 @@ const AUDIT_ACTIONS = {
   housekeeping: ['Housekeeping', 'info', 'Server'],
   audit_retention: ['Retention cleanup', 'info', 'Server'],
   internal: ['Server write', 'info', 'Server'],
+  share: ['Shared', 'violet', 'Sharing'],
+  unshare: ['Unshared', 'violet', 'Sharing'],
+  restrict: ['Restricted', 'bad', 'Sharing'],
+  unrestrict: ['Unrestricted', 'violet', 'Sharing'],
+  restricted_view: ['Restricted read', 'warn', 'Sharing'],
 };
-const WRITE_ACTIONS = new Set(['statement', 'admin', 'consolidate', 'reembed', 'vector-index', 'housekeeping', 'internal']);
+const WRITE_ACTIONS = new Set(['statement', 'admin', 'consolidate', 'reembed', 'vector-index', 'housekeeping', 'internal', 'share', 'unshare', 'restrict', 'unrestrict']);
 
 function actionLabel(a) { const k = AUDIT_ACTIONS[a]; return k ? k[0] : String(a || '?').replace(/[_-]+/g, ' '); }
 function actionBadge(a) { const k = AUDIT_ACTIONS[a]; const el = badge(actionLabel(a), k ? k[1] : null); el.title = a; return el; }
