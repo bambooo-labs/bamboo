@@ -1522,9 +1522,15 @@ async function exportPartitions() {
   return (hl && hl.partitions) || [];
 }
 
-/** Download every matching entry (NDJSON, oldest first) from the export endpoint, one file per partition. */
+/**
+ * Download every matching entry (NDJSON, oldest first) from the export
+ * endpoint, one file per partition. Partitions the caller may not read are
+ * skipped and returned.
+ */
 async function exportAll(f) {
   const parts = await exportPartitions();
+  if (!parts.length) throw new Error('Export failed: the server listed no partitions.');
+  const skipped = [];
   const headers = { accept: 'application/x-ndjson' };
   if (S.token) headers.authorization = 'Bearer ' + S.token;
   const day = new Date().toISOString().slice(0, 10);
@@ -1533,6 +1539,7 @@ async function exportAll(f) {
     for (const k of ['since', 'until', 'actor', 'action']) if (f[k]) q.set(k, f[k]);
     q.set('partition', p);
     const r = await fetch('/v1/admin/audit/export?' + q, { headers, credentials: 'same-origin', cache: 'no-store' });
+    if (r.status === 403 && parts.length > 1) { skipped.push(p); continue; }
     if (!r.ok) {
       let msg = `HTTP ${r.status}`;
       try { const j = JSON.parse(await r.text()); if (j && j.error) msg = `${j.error.code}: ${j.error.message}`; } catch (_) { /* not JSON */ }
@@ -1542,6 +1549,8 @@ async function exportAll(f) {
     const blob = await r.blob();
     download(parts.length > 1 ? `bamboo-audit-${p}-${day}.ndjson` : `bamboo-audit-${day}.ndjson`, 'application/x-ndjson', blob);
   }
+  if (skipped.length === parts.length) throw new Error(`Export failed: you may not export any partition (${skipped.join(', ')}).`);
+  return skipped;
 }
 
 /* ----- page ----- */
@@ -1579,7 +1588,10 @@ async function viewAudit(main, params) {
       exportBtn.addEventListener('click', async () => {
         exportBtn.disabled = true;
         fill(note);
-        try { await exportAll(filters()); } catch (e) { fill(note, errorBox(e)); toast(e.message, true); }
+        try {
+          const skipped = await exportAll(filters());
+          if (skipped.length) fill(note, h('div', { class: 'notice warn' }, `Skipped partitions you may not read: ${skipped.join(', ')}.`));
+        } catch (e) { fill(note, errorBox(e)); toast(e.message, true); }
         exportBtn.disabled = false;
       });
       fill(out, h('div', { class: 'card-head' }, h('span', { class: 'muted' }, `${rows.length} entries, newest first`),
