@@ -481,8 +481,11 @@ impl Engine {
         let mut names = Vec::with_capacity(items.len());
         for it in items {
             names.push(it.name.clone());
-            let mark =
-                bamboo_core::IdempotencyKey::new(format!("audit-inbox:{}", it.id.as_string()))?;
+            let mark = bamboo_core::IdempotencyKey::new(format!(
+                "{}{}",
+                crate::audit::INBOX_MARK_PREFIX,
+                it.id.as_string()
+            ))?;
             let key = bamboo_core::keys::Key::Tx(mark.clone()).encode()?;
             if KvRead::get(db.as_ref(), &key).await?.is_some() {
                 continue;
@@ -495,8 +498,8 @@ impl Engine {
             marks.push(mark);
         }
         if !events.is_empty() {
-            w.commit_audit(&[], &marks, |seq, _, head| {
-                crate::audit::event_entries(&events, seq, head)
+            w.commit_audit(&[], &marks, |seq, at, head| {
+                crate::audit::event_entries(&events, seq, at, head)
             })
             .await?;
         }
@@ -540,7 +543,12 @@ impl Engine {
                     )
                     .detail(detail);
                     ev.at = at;
-                    crate::audit::event_entries(&[(bamboo_core::ObjectId::new(), ev)], seq, head)
+                    crate::audit::event_entries(
+                        &[(bamboo_core::ObjectId::new(), ev)],
+                        seq,
+                        at,
+                        head,
+                    )
                 })
                 .await?;
                 removed += n as u64;
@@ -613,6 +621,16 @@ impl Engine {
 
     /// Execute one Cypher statement for `scope`.
     pub async fn execute(&self, scope: &ScopeSet, req: QueryRequest) -> Result<QueryResponse> {
+        if req
+            .idempotency_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with(crate::audit::INBOX_MARK_PREFIX))
+        {
+            return Err(BambooError::InvalidIdempotencyKey(format!(
+                "idempotency keys starting with `{}` are reserved",
+                crate::audit::INBOX_MARK_PREFIX
+            )));
+        }
         let (partition, h) = self.resolve(req.partition.as_deref())?;
         // Teams come from the token and from the partition's `MB/` records,
         // read now, so a move between teams applies to the next statement.

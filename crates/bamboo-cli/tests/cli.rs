@@ -1517,3 +1517,106 @@ fn service_install_writes_a_unit_that_runs() {
     let status = String::from_utf8(run(&["service", "status"]).stdout).unwrap();
     assert!(status.contains("Not installed"), "{status}");
 }
+
+/// `bamboo user` and `bamboo token` record security events; a running
+/// server takes them into the audit trail, which `bamboo audit export`
+/// writes oldest first and `bamboo audit verify` checks.
+#[test]
+fn cli_changes_are_audited_and_the_trail_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = format!("file://{}", dir.path().join("d").display());
+    let exec = |args: &[&str], stdin: &str| {
+        let mut child = clean_cmd(args)
+            .args(["--storage", &storage])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    let run = |args: &[&str], stdin: &str| {
+        let out = exec(args, stdin);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let pw = "correct horse battery\n";
+    run(
+        &["user", "add", "alice", "--team", "ops", "--password-stdin"],
+        pw,
+    );
+    run(&["user", "disable", "alice"], "");
+    run(&["user", "enable", "alice"], "");
+    run(&["user", "reset-password", "alice", "--password-stdin"], pw);
+    run(&["token", "create", "agent-a"], "");
+    run(&["token", "revoke", "agent-a"], "");
+
+    let mut cmd = clean_cmd(&["serve", "--http", "127.0.0.1:0", "--grpc", "127.0.0.1:0"]);
+    cmd.args(["--storage", &storage]);
+    let serve = start_ready(cmd);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let export = loop {
+        let out = run(&["audit", "export", "--action", "token_revoked"], "");
+        if !out.is_empty() || Instant::now() > deadline {
+            break out;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert_eq!(export.lines().count(), 1, "{export}");
+    drop(serve);
+
+    let file = dir.path().join("trail.ndjson");
+    let out = exec(
+        &[
+            "audit",
+            "export",
+            "--actor",
+            "cli",
+            "--out",
+            file.to_str().unwrap(),
+        ],
+        "",
+    );
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Wrote 6 audit entries"));
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let actions: Vec<&str> = lines
+        .iter()
+        .map(|l| l["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "user_added",
+            "user_changed",
+            "user_changed",
+            "password_reset",
+            "token_created",
+            "token_revoked"
+        ]
+    );
+    assert_eq!(
+        lines[1]["detail"].as_str().unwrap().split(';').next(),
+        Some("disabled")
+    );
+    assert!(lines[2]["detail"].as_str().unwrap().starts_with("enabled"));
+    assert_eq!(lines[0]["subject"], "alice");
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("horse"));
+
+    let ok = run(&["audit", "verify"], "");
+    assert!(ok.contains("part-01: ok") || ok.contains(": ok,"), "{ok}");
+    let json: serde_json::Value =
+        serde_json::from_str(&run(&["audit", "verify", "--json"], "")).unwrap();
+    assert_eq!(json[0]["ok"], true);
+    let bad = exec(&["audit", "verify", "--partition", "nope"], "");
+    assert!(!bad.status.success());
+}

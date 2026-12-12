@@ -305,6 +305,9 @@ impl BambooConfig {
         if let Some(v) = take("BAMBOO_OIDC_CLIENT_SECRET") {
             self.gateway.oidc.client_secret = v;
         }
+        if let Some(v) = take("BAMBOO_ALERTS_WEBHOOK_URL") {
+            self.gateway.alerts.webhook_url = v;
+        }
         if let Some(v) = take("BAMBOO_EMBEDDING_URL") {
             self.embedding.url = v;
         }
@@ -461,6 +464,7 @@ impl BambooConfig {
                 )));
             }
         }
+        g.alerts.validate()?;
         if self.engine.partitions.is_empty() {
             return Err(BambooError::Config(
                 "engine.partitions must not be empty".into(),
@@ -1207,6 +1211,67 @@ pub struct GatewayConfig {
     /// belongs to (through its token).
     #[serde(default)]
     pub team_quotas: Vec<TeamQuota>,
+    /// `[gateway.alerts]`: when to raise security alerts, and where to send
+    /// them.
+    #[serde(default)]
+    pub alerts: AlertsConfig,
+}
+
+/// `[gateway.alerts]`: security alerts. Each is logged at warn, recorded in
+/// the audit trail (action `alert`) and, with `webhook_url`, posted as JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AlertsConfig {
+    /// Where to POST each alert (`https://`, or `http://` for a local
+    /// receiver); empty sends none. Also `BAMBOO_ALERTS_WEBHOOK_URL`.
+    pub webhook_url: String,
+    /// Alert when this many sign-ins fail for one account, or from one
+    /// address, within `window_minutes` (0: never).
+    pub failed_sign_ins: u32,
+    /// The window for `failed_sign_ins`, and how long one alert covers.
+    pub window_minutes: u32,
+    /// Alert when one statement deletes at least this many nodes (0: never).
+    pub bulk_delete: u64,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        AlertsConfig {
+            webhook_url: String::new(),
+            failed_sign_ins: 10,
+            window_minutes: 10,
+            bulk_delete: 100,
+        }
+    }
+}
+
+impl AlertsConfig {
+    /// Check the settings: a webhook must be an `http(s)://` URL with a
+    /// host, and the window at least a minute.
+    pub fn validate(&self) -> Result<()> {
+        let w = self.webhook_url.trim();
+        if !w.is_empty() {
+            let rest = w
+                .strip_prefix("https://")
+                .or_else(|| w.strip_prefix("http://"));
+            let host = rest
+                .and_then(|r| r.split(['/', '?', '#']).next())
+                .map(|h| h.rsplit_once('@').map_or(h, |(_, h)| h))
+                .unwrap_or("");
+            if host.is_empty() || w.chars().any(char::is_whitespace) {
+                return Err(BambooError::Config(
+                    "gateway.alerts.webhook_url must be an https:// (or http://) URL with a host"
+                        .into(),
+                ));
+            }
+        }
+        if self.window_minutes == 0 {
+            return Err(BambooError::Config(
+                "gateway.alerts.window_minutes must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `[[gateway.cert_principals]]`: the principal a client certificate acts as.
@@ -1319,6 +1384,7 @@ impl Default for GatewayConfig {
             cert_principals: Vec::new(),
             oidc: OidcConfig::default(),
             team_quotas: Vec::new(),
+            alerts: AlertsConfig::default(),
         }
     }
 }
@@ -1937,6 +2003,35 @@ requests_per_minute = 600
         assert!(config_err(&tok("   ", "a")).contains("empty"));
         assert!(config_err(&tok("t", "")).contains("principal"));
         config_err("[[gateway.tokens]]\nprincipal = 'p'"); // token is required
+    }
+
+    #[test]
+    fn alerts_are_validated() {
+        let c = parse("").unwrap();
+        assert_eq!(c.gateway.alerts, AlertsConfig::default());
+        assert_eq!(
+            (
+                c.gateway.alerts.failed_sign_ins,
+                c.gateway.alerts.window_minutes
+            ),
+            (10, 10)
+        );
+        assert_eq!(c.gateway.alerts.bulk_delete, 100);
+        let ok = parse(
+            "[gateway.alerts]\nwebhook_url = 'https://hooks.example.com/x?y=1'\nfailed_sign_ins = 3\n",
+        )
+        .unwrap();
+        assert_eq!(ok.gateway.alerts.failed_sign_ins, 3);
+        assert!(parse("[gateway.alerts]\nwebhook_url = 'http://127.0.0.1:9/a'\n").is_ok());
+        for bad in ["ftp://x", "https://", "hooks.example.com", "https://a b"] {
+            assert!(
+                config_err(&format!("[gateway.alerts]\nwebhook_url = '{bad}'\n"))
+                    .contains("webhook_url"),
+                "{bad}"
+            );
+        }
+        assert!(config_err("[gateway.alerts]\nwindow_minutes = 0\n").contains("window_minutes"));
+        config_err("[gateway.alerts]\nunknown = 1\n");
     }
 
     #[test]

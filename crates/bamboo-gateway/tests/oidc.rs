@@ -157,6 +157,11 @@ async fn bamboo(idp: &Idp) -> axum::Router {
 }
 
 async fn bamboo_with(oidc: OidcConfig) -> axum::Router {
+    bamboo_and_store(oidc).await.0
+}
+
+/// The app and its bucket (to read the audit inbox).
+async fn bamboo_and_store(oidc: OidcConfig) -> (axum::Router, Arc<dyn ObjectStore>) {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let c = BambooConfig::in_memory();
     let e = Engine::open_writers(
@@ -192,17 +197,44 @@ async fn bamboo_with(oidc: OidcConfig) -> axum::Router {
         vec![],
         String::new(),
     );
-    app(AppState {
+    let app = app(AppState {
         svc: Arc::new(router),
         auth: Arc::new(
             Authenticator::from_config(&gw).with_issued_tokens_ttl(store.clone(), Duration::ZERO),
         ),
         metrics: Arc::new(Metrics::default()),
         embedder: None,
-        oauth: Some(Arc::new(OAuth::new(store, PUBLIC, false))),
+        oauth: Some(Arc::new(OAuth::new(store.clone(), PUBLIC, false))),
         oidc: Some(Arc::new(Oidc::new(oidc).unwrap())),
         info: Default::default(),
-    })
+    });
+    (app, store)
+}
+
+/// Company sign-in events recorded so far (`action`, `subject`), waiting
+/// briefly for the background recordings.
+async fn company_events(store: &Arc<dyn ObjectStore>, want: usize) -> Vec<(String, String)> {
+    let inbox = bamboo_storage::audit_inbox::AuditInbox::new(store.clone());
+    for _ in 0..100 {
+        let got: Vec<(String, String)> = inbox
+            .pending(1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|i| i.event)
+            .filter(|e| {
+                e.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("company sign-in"))
+            })
+            .map(|e| (e.action, e.subject.unwrap_or_default()))
+            .collect();
+        if got.len() >= want {
+            return got;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("company sign-in events not recorded");
 }
 
 struct Resp {
@@ -228,7 +260,7 @@ async fn send(
     auth: Option<&str>,
 ) -> Resp {
     let mut b = axum::http::Request::builder().method(method).uri(uri);
-    if method == "POST" {
+    if method == "POST" || method == "PATCH" {
         b = b.header(
             "content-type",
             if body.starts_with('{') {
@@ -343,7 +375,7 @@ async fn at_provider(app: &axum::Router, idp: &Idp, query: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_signs_in_with_their_company_account() {
     let idp = provider().await;
-    let app = bamboo(&idp).await;
+    let (app, store) = bamboo_and_store(oidc_config(&idp)).await;
     let query = oauth_request(&app).await;
 
     // The sign-in page offers the company account, and may send the
@@ -422,12 +454,16 @@ async fn a_person_signs_in_with_their_company_account() {
     // Not a member of `ops`, and the bad group names were dropped.
     let r = send(&app, "POST", "/v1/cypher", write("team:ops"), Some(&access)).await;
     assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(
+        company_events(&store, 1).await,
+        [("sign_in".to_string(), "dana@acme.example".to_string())]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_provider_saying_no_goes_back_to_the_app() {
     let idp = provider().await;
-    let app = bamboo(&idp).await;
+    let (app, store) = bamboo_and_store(oidc_config(&idp)).await;
     let query = oauth_request(&app).await;
     let callback = at_provider(&app, &idp, &query).await;
     let state = param(&callback, "state").unwrap();
@@ -454,6 +490,10 @@ async fn the_provider_saying_no_goes_back_to_the_app() {
     let r = send(&app, "GET", &callback, String::new(), None).await;
     assert_eq!(r.status, 401, "{}", r.body);
     assert!(r.body.contains("another client"), "{}", r.body);
+    // Both refusals are recorded.
+    let ev = company_events(&store, 2).await;
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    assert!(ev.iter().all(|(a, _)| a == "sign_in_failed"), "{ev:?}");
 
     // An unknown state, and a start request from an unregistered app.
     let r = send(
@@ -500,6 +540,9 @@ async fn id_tokens_are_checked() {
         (with("iat", json!(t + 600)), "n1", false),
         (with("email", json!("a/b")), "n1", false),
         (with("email", json!(null)), "n1", false),
+        (with("email_verified", json!(false)), "n1", false),
+        (with("email_verified", json!("false")), "n1", false),
+        (with("email_verified", json!(true)), "n1", true),
         (idp.id_token(&good), "other-nonce", false),
     ];
     for (i, (tok, nonce, ok)) in cases.iter().enumerate() {
@@ -600,4 +643,72 @@ async fn starting_sign_ins_is_limited_per_address() {
     assert_eq!(start([10, 0, 0, 1]).await, 429);
     // Another address has its own budget.
     assert_eq!(start([10, 0, 0, 2]).await, 303);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_company_account_that_is_a_person_gets_their_limits() {
+    let idp = provider().await;
+    let app = bamboo(&idp).await;
+    let add = json!({"username": "dana@acme.example", "role": "read-only", "password": "correct horse battery"});
+    let r = send(
+        &app,
+        "POST",
+        "/v1/admin/users",
+        add.to_string(),
+        Some("root-token"),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let query = oauth_request(&app).await;
+    let client_id = param(&format!("?{query}"), "client_id").unwrap();
+    let redeem = |code: String| {
+        enc(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", APP_CB),
+            ("client_id", &client_id),
+            ("code_verifier", VERIFIER),
+        ])
+    };
+    let callback = at_provider(&app, &idp, &query).await;
+    let back = send(&app, "GET", &callback, String::new(), None).await;
+    assert_eq!(back.status, 302, "{}", back.body);
+    let code = param(&back.location(), "code").unwrap();
+    let tok = send(&app, "POST", "/oauth/token", redeem(code), None).await;
+    assert_eq!(tok.status, 200, "{}", tok.body);
+    let access = serde_json::from_str::<J>(&tok.body).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Dana is read-only, so her company sign-in cannot write.
+    let write = json!({"query": "CREATE (f:Fact {text: 'x'}) RETURN f"}).to_string();
+    let r = send(&app, "POST", "/v1/cypher", write, Some(&access)).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    // The token is hers: it shows under her name.
+    let list = send(
+        &app,
+        "GET",
+        "/v1/admin/users",
+        String::new(),
+        Some("root-token"),
+    )
+    .await;
+    assert!(list.body.contains("\"tokens\":1"), "{}", list.body);
+
+    // Once she is disabled, company sign-in is refused.
+    let off = json!({"disabled": true}).to_string();
+    let r = send(
+        &app,
+        "PATCH",
+        "/v1/admin/users/dana@acme.example",
+        off,
+        Some("root-token"),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let callback = at_provider(&app, &idp, &oauth_request(&app).await).await;
+    let back = send(&app, "GET", &callback, String::new(), None).await;
+    assert_eq!(back.status, 403, "{}", back.body);
+    assert!(back.body.contains("disabled"), "{}", back.body);
 }

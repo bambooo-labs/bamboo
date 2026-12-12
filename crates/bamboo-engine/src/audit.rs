@@ -9,8 +9,14 @@
 //! * a write retried with the same idempotency key within the idempotency
 //!   window (`tx_ttl_secs`) is answered from `TX/` without a new batch, so
 //!   it leaves exactly one entry (a retry after the window runs again),
-//! * there is no way to edit or delete an entry: no statement, procedure or
-//!   maintenance job writes under `AU/` except the commit itself.
+//! * there is no way to edit an entry: no statement or procedure writes
+//!   under `AU/`; only the writer adds entries (with each commit, and for
+//!   security events taken in from the audit inbox) and removes them, once
+//!   they are older than `[audit] retention_days`, in a commit that itself
+//!   records the removal,
+//! * entries are chained: each carries a SHA-256 over its contents and the
+//!   hash of the entry before it, so `memory.auditVerify()` detects an entry
+//!   changed, removed or inserted in the store.
 //!
 //! Entries live at `AU/t/{!seq}{uuid}`, so a forward scan reads the newest
 //! first; entries made for a principal are also listed under
@@ -133,7 +139,9 @@ impl Touched {
 /// listing which vertices, relationships and suggestions `pending` creates,
 /// updates or deletes (from `objects`, without reading the store), its
 /// `AU/a/` index key when it was made for a principal, and a `system`
-/// entry for objects removed as housekeeping, if any.
+/// entry for objects removed as housekeeping, if any. The entries are
+/// chained onto `head`, which then names the last of them.
+#[allow(clippy::too_many_arguments)]
 pub fn entries(
     pending: &BTreeMap<Vec<u8>, Option<Bytes>>,
     objects: &TxObjects,
@@ -215,6 +223,10 @@ pub fn entries(
     encode_entries(recs)
 }
 
+/// Prefix of the `TX/` records that mark inbox events as taken in;
+/// clients may not use it for their own idempotency keys.
+pub const INBOX_MARK_PREFIX: &str = "audit-inbox:";
+
 /// Action of an alert entry (bulk delete, repeated failed sign-ins, ...).
 pub const ALERT_ACTION: &str = "alert";
 
@@ -279,16 +291,18 @@ fn encode_entries(recs: Vec<AuditRecord>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
 pub fn event_entries(
     events: &[(ObjectId, AuditEvent)],
     seq: u64,
+    at: Micros,
     head: &mut Option<String>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut recs: Vec<AuditRecord> = events
         .iter()
         .map(|(id, e)| {
             let e = e.clone().clipped();
+            let detail = reported(e.detail, e.at, at);
             AuditRecord {
                 id: *id,
                 seq,
-                at: e.at,
+                at,
                 maintenance: e.actor == SYSTEM_ACTOR,
                 actor: e.actor,
                 action: e.action,
@@ -304,7 +318,7 @@ pub fn event_entries(
                 relationships_deleted: 0,
                 properties_set: 0,
                 subject: e.subject,
-                detail: e.detail,
+                detail,
                 prev_hash: None,
                 hash: None,
             }
@@ -312,6 +326,29 @@ pub fn event_entries(
         .collect();
     seal(&mut recs, head)?;
     encode_entries(recs)
+}
+
+/// How far a recorder's clock may differ from the commit before the time
+/// it reported is noted in the detail.
+const REPORTED_SLACK: Micros = 60_000_000;
+
+/// An event's entry is dated when it is committed, so the trail's times
+/// follow its order whatever the recorder's clock says (retention and the
+/// `since`/`until` cut-offs rely on that). A reported time more than a
+/// minute away is kept in the detail, clamped to the commit time (an event
+/// cannot be reported from the future).
+fn reported(detail: Option<String>, reported: Micros, committed: Micros) -> Option<String> {
+    if committed.abs_diff(reported) <= REPORTED_SLACK.unsigned_abs() {
+        return detail;
+    }
+    let note = format!(
+        "reported at {}",
+        bamboo_core::model::format_micros(reported.min(committed))
+    );
+    Some(match detail {
+        Some(d) => format!("{d} ({note})"),
+        None => note,
+    })
 }
 
 /// Order the entries of one commit (all with the same `seq`) along their
@@ -508,10 +545,10 @@ pub async fn verify(kv: &dyn KvRead) -> Result<VerifyReport> {
             true
         };
         for r in recs {
-            if group.first().is_some_and(|g| g.seq != r.seq) {
-                if !flush(std::mem::take(&mut group), &mut rep) {
-                    return Ok(rep);
-                }
+            if group.first().is_some_and(|g| g.seq != r.seq)
+                && !flush(std::mem::take(&mut group), &mut rep)
+            {
+                return Ok(rep);
             }
             group.push(r);
         }
@@ -523,29 +560,31 @@ pub async fn verify(kv: &dyn KvRead) -> Result<VerifyReport> {
     Ok(rep)
 }
 
-/// `AU/t/` key prefix shared by every entry of commit `seq`.
-fn seq_prefix(seq: u64) -> Vec<u8> {
+/// A scan cursor past every `AU/t/` entry of commits newer than `seq`, so
+/// a forward scan from it starts at the newest entry committed at or before
+/// `seq`; `None` (scan from the start) when no commit can be newer.
+fn after_newer_than(seq: u64) -> Option<Vec<u8>> {
+    let newer = seq.checked_add(1)?;
     let mut k = P_AUDIT_TIME.to_vec();
-    k.extend_from_slice(&(!seq).to_be_bytes());
-    k
+    k.extend_from_slice(&(!newer).to_be_bytes());
+    // Past every id of commit `newer` (ids are 16 bytes).
+    k.extend_from_slice(&[0xFF; 17]);
+    Some(k)
 }
 
 /// The newest entry committed at or before `seq`.
 async fn at_or_before(kv: &dyn KvRead, seq: u64) -> Result<Option<AuditRecord>> {
-    let start = match seq.checked_add(1) {
-        Some(s) => seq_prefix(s),
-        None => P_AUDIT_TIME.to_vec(),
-    };
-    let after = (seq != u64::MAX).then_some(start.as_slice());
-    let page = kv.scan_range(P_AUDIT_TIME, after, 1).await?;
+    let start = after_newer_than(seq);
+    let page = kv.scan_range(P_AUDIT_TIME, start.as_deref(), 1).await?;
     page.first().map(|(k, v)| decode(k, v)).transpose()
 }
 
 /// Up to `limit` keys (`AU/t/` and their `AU/a/` index keys) of the oldest
-/// entries made before `cutoff`, for retention. Entries are kept per
-/// commit: a commit is removed only when its newest entry is older than
-/// `cutoff`. The trail is ordered by commit, so the boundary is found by
-/// bisection, without reading the whole trail.
+/// entries made before `cutoff`, oldest first, for retention: a run that
+/// stops partway leaves the trail shortened from its start, never a gap.
+/// A commit expires when its newest entry is older than `cutoff`. The
+/// trail is ordered by commit, so the boundary and the oldest entries are
+/// found by bisection, without reading the whole trail.
 pub async fn expired(
     kv: &dyn KvRead,
     last_seq: u64,
@@ -571,23 +610,59 @@ pub async fn expired(
     if boundary.at >= cutoff {
         return Ok(Vec::new());
     }
-    let start = seq_prefix(boundary.seq.saturating_add(1));
-    let after = (boundary.seq != u64::MAX).then_some(start.as_slice());
     let mut out = Vec::new();
-    for (k, v) in kv.scan_range(P_AUDIT_TIME, after, limit).await? {
-        let rec = decode(&k, &v)?;
-        if !rec.maintenance {
-            out.push(
-                Key::AuditByActor {
-                    actor: rec.actor,
-                    seq: rec.seq,
-                    id: rec.id,
-                }
-                .encode()?,
-            );
+    let mut taken = 0usize;
+    let mut from = 0u64;
+    while taken < limit && from <= boundary.seq {
+        let Some(start) = first_seq_where(kv, from, boundary.seq, |r| r.seq >= from).await? else {
+            break;
+        };
+        let hi = start.saturating_add(WINDOW - 1).min(boundary.seq);
+        for (k, rec) in window(kv, start, hi).await? {
+            if taken >= limit {
+                break;
+            }
+            if !rec.maintenance {
+                out.push(
+                    Key::AuditByActor {
+                        actor: rec.actor,
+                        seq: rec.seq,
+                        id: rec.id,
+                    }
+                    .encode()?,
+                );
+            }
+            out.push(k.to_vec());
+            taken += 1;
         }
-        out.push(k.to_vec());
+        match hi.checked_add(1) {
+            Some(n) => from = n,
+            None => break,
+        }
     }
+    Ok(out)
+}
+
+/// The entries of commits `start..=hi`, oldest first (by commit, then id,
+/// which is the order they were made in).
+async fn window(kv: &dyn KvRead, start: u64, hi: u64) -> Result<Vec<(Bytes, AuditRecord)>> {
+    let mut out = Vec::new();
+    let mut after = after_newer_than(hi).map(Bytes::from);
+    'read: loop {
+        let page = kv.scan_range(P_AUDIT_TIME, after.as_deref(), PAGE).await?;
+        for (k, v) in &page {
+            let rec = decode(k, v)?;
+            if rec.seq < start {
+                break 'read;
+            }
+            out.push((k.clone(), rec));
+        }
+        match page.last() {
+            Some((k, _)) if page.len() == PAGE => after = Some(k.clone()),
+            _ => break,
+        }
+    }
+    out.sort_by_key(|(_, r)| (r.seq, r.id));
     Ok(out)
 }
 
@@ -706,6 +781,99 @@ pub async fn list(kv: &dyn KvRead, scope: &ScopeSet, f: &AuditFilter) -> Result<
             _ => break,
         }
         size = size.saturating_mul(2).min(PAGE);
+    }
+    Ok(out)
+}
+
+/// Commits read per window by [`list_oldest_first`].
+const WINDOW: u64 = 256;
+
+/// The smallest `s` in `lo..=hi` for which `pred(newest entry at or before
+/// s)` holds, where `pred` turns true once and stays true as `s` grows;
+/// `None` when it holds nowhere in the range.
+async fn first_seq_where<F>(kv: &dyn KvRead, lo: u64, hi: u64, pred: F) -> Result<Option<u64>>
+where
+    F: Fn(&AuditRecord) -> bool,
+{
+    if lo > hi || !at_or_before(kv, hi).await?.is_some_and(|r| pred(&r)) {
+        return Ok(None);
+    }
+    let (mut lo, mut hi) = (lo, hi);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if at_or_before(kv, mid).await?.is_some_and(|r| pred(&r)) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Ok(Some(lo))
+}
+
+/// Entries visible to `scope` that match `f`, oldest first, from commits
+/// after `after_seq`: for exports, which continue from the last `seq` they
+/// received. The trail is stored newest first, so it is read in windows of
+/// [`WINDOW`] commits, each read newest first and turned around; gaps left
+/// by retention are skipped by bisection, and so is everything before
+/// `f.since`. Reading stops after `f.limit` matches or at the first entry
+/// at or after `f.until`. Not charged to a scan budget: callers must be
+/// administrators or auditors.
+pub async fn list_oldest_first(
+    kv: &dyn KvRead,
+    scope: &ScopeSet,
+    f: &AuditFilter,
+    after_seq: u64,
+) -> Result<Vec<AuditRecord>> {
+    let mut out = Vec::new();
+    let Some(newest) = kv
+        .scan_range(P_AUDIT_TIME, None, 1)
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(out);
+    };
+    let last = decode(&newest.0, &newest.1)?.seq;
+    let Some(mut lo) = after_seq.checked_add(1) else {
+        return Ok(out);
+    };
+    if let Some(since) = f.since {
+        match first_seq_where(kv, lo, last, |r| r.at >= since).await? {
+            Some(s) => lo = s,
+            None => return Ok(out),
+        }
+    }
+    while lo <= last && out.len() < f.limit {
+        // The first commit at or after `lo` that still has entries.
+        let Some(start) = first_seq_where(kv, lo, last, |r| r.seq >= lo).await? else {
+            break;
+        };
+        let hi = start.saturating_add(WINDOW - 1).min(last);
+        for (_, rec) in window(kv, start, hi).await? {
+            if f.until.is_some_and(|t| rec.at >= t) {
+                return Ok(out);
+            }
+            if !can_read(scope, &rec)
+                || f.since.is_some_and(|t| rec.at < t)
+                || f.actor.as_ref().is_some_and(|a| *a != rec.actor)
+                || f.action.as_ref().is_some_and(|a| *a != rec.action)
+                || f.object.is_some_and(|o| {
+                    !(rec.created.contains(&o)
+                        || rec.updated.contains(&o)
+                        || rec.deleted.contains(&o))
+                })
+            {
+                continue;
+            }
+            out.push(rec);
+            if out.len() >= f.limit {
+                return Ok(out);
+            }
+        }
+        match hi.checked_add(1) {
+            Some(n) => lo = n,
+            None => break,
+        }
     }
     Ok(out)
 }

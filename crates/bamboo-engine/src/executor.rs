@@ -1797,7 +1797,7 @@ impl<'a> Executor<'a> {
         a: &[RtValue],
         guard: &Guard,
     ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
-        use crate::audit::{list, AuditFilter};
+        use crate::audit::{list, list_oldest_first, AuditFilter};
         let m = match a.first() {
             None | Some(RtValue::Null) => BTreeMap::new(),
             Some(v) => match v.to_value() {
@@ -1805,7 +1805,15 @@ impl<'a> Executor<'a> {
                 _ => return Err(type_err("memory.audit options must be a map")),
             },
         };
-        const KNOWN: [&str; 6] = ["since", "until", "actor", "object", "action", "limit"];
+        const KNOWN: [&str; 7] = [
+            "since",
+            "until",
+            "actor",
+            "object",
+            "action",
+            "limit",
+            "after_seq",
+        ];
         if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
             return Err(BambooError::InvalidArgument(format!(
                 "unknown memory.audit option `{bad}`"
@@ -1842,12 +1850,30 @@ impl<'a> Executor<'a> {
             Some(Value::Int(i)) if *i > 0 => f.limit = usize::try_from(*i).unwrap_or(usize::MAX),
             Some(_) => return Err(type_err("memory.audit limit must be a positive integer")),
         }
-        let kv = self.kv();
+        // `after_seq`: oldest first, continuing after a commit (exports).
+        let after_seq = match m.get("after_seq") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(i)) if *i >= 0 => Some(u64::try_from(*i).unwrap_or(0)),
+            Some(_) => {
+                return Err(type_err(
+                    "memory.audit after_seq must be a non-negative integer",
+                ))
+            }
+        };
         let ids = |v: Vec<ObjectId>| {
             RtValue::List(v.iter().map(|i| RtValue::Str(i.as_string())).collect())
         };
-        Ok(list(&kv, &guard.scope, &f)
-            .await?
+        let found = match after_seq {
+            None => list(&self.kv(), &guard.scope, &f).await?,
+            Some(_) if !(guard.scope.admin || guard.scope.auditor) => {
+                return Err(BambooError::Forbidden(
+                    "reading the audit trail oldest first (after_seq) is for administrators and auditors"
+                        .into(),
+                ))
+            }
+            Some(s) => list_oldest_first(self.raw(), &guard.scope, &f, s).await?,
+        };
+        Ok(found
             .into_iter()
             .map(|r| {
                 let mut m = BTreeMap::new();
