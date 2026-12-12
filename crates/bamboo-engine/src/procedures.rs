@@ -71,7 +71,7 @@ pub async fn invalidate(
     }
     let mut closed = old.clone();
     closed.valid_to = Some(at);
-    tx.update_vertex(&old, &closed).await?;
+    tx.update_vertex_unstamped(&old, &closed).await?;
     tx.stats.properties_set += 1;
 
     for h in hops(tx, &old_id, Direction::Out, &[], NO_LIMIT).await? {

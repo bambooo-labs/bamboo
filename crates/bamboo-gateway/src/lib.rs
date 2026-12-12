@@ -13,6 +13,7 @@
 //! * [`tls`]    — built-in HTTPS
 //! * [`oauth`]  — OAuth 2.1 sign-in for remote MCP clients
 //! * [`users`]  — people, password sign-in and console sessions
+//! * [`audit`]  — security events for the audit trail, and alerts
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -22,6 +23,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod admin;
+pub mod audit;
 pub mod auth;
 pub mod context;
 pub mod grpc;

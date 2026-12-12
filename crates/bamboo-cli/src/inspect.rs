@@ -3,7 +3,7 @@
 
 use bamboo_core::keys::{render_key, Key};
 use bamboo_core::model::{
-    decode_doc_freq, decode_record, decode_seq, decode_token_version, AuditRecord, EdgeHopHeader,
+    decode_audit, decode_doc_freq, decode_record, decode_seq, decode_token_version, EdgeHopHeader,
     EdgeRecord, FtPosting, FtsStats, IvfMeta, PartitionMeta, SchemaEntry, SuggestionRecord,
     TxOutcomeRecord, VertexRecord,
 };
@@ -47,7 +47,7 @@ pub fn describe(key: &[u8], value: &[u8]) -> String {
         Ok(Key::CatalogMeta) => decode_record::<PartitionMeta>(value).map(|r| json(&r)),
         Ok(Key::CatalogSeq) => decode_seq(value).map(|s| format!("seq = {s}")),
         Ok(Key::Suggestion(_)) => decode_record::<SuggestionRecord>(value).map(|r| json(&r)),
-        Ok(Key::Audit { .. }) => decode_record::<AuditRecord>(value).map(|r| json(&r)),
+        Ok(Key::Audit { .. }) => decode_audit(value).map(|r| json(&r)),
         Ok(Key::AuditByActor { seq, .. }) => Ok(format!("index of audit entry seq = {seq}")),
         Ok(Key::IvfMeta) => decode_record::<IvfMeta>(value).map(|r| json(&r)),
         Ok(Key::IvfCentroid { .. }) => Ok(format!("centre ({} dims)", value.len() / 4)),
@@ -211,7 +211,7 @@ mod tests {
             ),
             (
                 key(Key::Audit { seq: 4, id }),
-                encode_record(&bamboo_core::model::AuditRecord {
+                bamboo_core::model::encode_audit(&bamboo_core::model::AuditRecord {
                     id,
                     seq: 4,
                     at: 0,
@@ -229,6 +229,10 @@ mod tests {
                     relationships_created: 0,
                     relationships_deleted: 0,
                     properties_set: 0,
+                    subject: None,
+                    detail: None,
+                    prev_hash: None,
+                    hash: Some("ab".into()),
                 })
                 .unwrap(),
                 "\"actor\":\"alice\"",

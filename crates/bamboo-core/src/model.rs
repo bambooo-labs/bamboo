@@ -730,6 +730,87 @@ pub struct AuditRecord {
     pub relationships_created: u64,
     pub relationships_deleted: u64,
     pub properties_set: u64,
+    /// Who or what a security event is about (a username, a token id).
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// A short description of a security event or alert. Never a secret.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// [`hash`](Self::hash) of the entry before this one in the partition's
+    /// trail (`None` for the first entry, and for entries written before
+    /// the trail was chained).
+    #[serde(default)]
+    pub prev_hash: Option<String>,
+    /// SHA-256 (hex) of `prev_hash` and this entry, so changing, removing
+    /// or inserting an entry breaks the chain (`memory.audit_verify`).
+    /// `None` for entries written before the trail was chained.
+    #[serde(default)]
+    pub hash: Option<String>,
+}
+
+/// Marker byte in front of an [`AuditRecord`] stored with the chain fields.
+/// Older entries start with the length of their id string (36), so the two
+/// encodings cannot be confused.
+pub const AUDIT_FORMAT_CHAINED: u8 = 0xA2;
+
+/// The [`AuditRecord`] layout before security events and the hash chain.
+#[derive(Deserialize)]
+struct AuditRecordV1 {
+    id: crate::ObjectId,
+    seq: u64,
+    at: Micros,
+    actor: String,
+    action: String,
+    maintenance: bool,
+    statement_sha256: Option<String>,
+    idempotency_key: Option<String>,
+    created: Vec<crate::ObjectId>,
+    updated: Vec<crate::ObjectId>,
+    deleted: Vec<crate::ObjectId>,
+    ids_omitted: u64,
+    nodes_created: u64,
+    nodes_deleted: u64,
+    relationships_created: u64,
+    relationships_deleted: u64,
+    properties_set: u64,
+}
+
+/// Encode an [`AuditRecord`] for `AU/t/` (current layout, with its marker).
+pub fn encode_audit(r: &AuditRecord) -> Result<Vec<u8>> {
+    let mut out = vec![AUDIT_FORMAT_CHAINED];
+    out.extend(bincode::serialize(r)?);
+    Ok(out)
+}
+
+/// Decode an `AU/t/` value in either layout.
+pub fn decode_audit(b: &[u8]) -> Result<AuditRecord> {
+    if let Some((&AUDIT_FORMAT_CHAINED, rest)) = b.split_first() {
+        return Ok(bincode::deserialize(rest)?);
+    }
+    let v: AuditRecordV1 = bincode::deserialize(b)?;
+    Ok(AuditRecord {
+        id: v.id,
+        seq: v.seq,
+        at: v.at,
+        actor: v.actor,
+        action: v.action,
+        maintenance: v.maintenance,
+        statement_sha256: v.statement_sha256,
+        idempotency_key: v.idempotency_key,
+        created: v.created,
+        updated: v.updated,
+        deleted: v.deleted,
+        ids_omitted: v.ids_omitted,
+        nodes_created: v.nodes_created,
+        nodes_deleted: v.nodes_deleted,
+        relationships_created: v.relationships_created,
+        relationships_deleted: v.relationships_deleted,
+        properties_set: v.properties_set,
+        subject: None,
+        detail: None,
+        prev_hash: None,
+        hash: None,
+    })
 }
 
 /// Most object ids listed in one [`AuditRecord`].
@@ -1011,6 +1092,65 @@ mod tests {
     fn rfc3339_round_trip() {
         let m = parse_rfc3339("2026-11-19T14:30:00Z").unwrap();
         assert_eq!(format_micros(m), "2026-11-19T14:30:00Z");
+    }
+
+    #[test]
+    fn audit_records_old_and_new_layouts() {
+        #[derive(Serialize)]
+        struct V1<'a> {
+            id: crate::ObjectId,
+            seq: u64,
+            at: Micros,
+            actor: &'a str,
+            action: &'a str,
+            maintenance: bool,
+            statement_sha256: Option<String>,
+            idempotency_key: Option<String>,
+            created: Vec<crate::ObjectId>,
+            updated: Vec<crate::ObjectId>,
+            deleted: Vec<crate::ObjectId>,
+            ids_omitted: u64,
+            nodes_created: u64,
+            nodes_deleted: u64,
+            relationships_created: u64,
+            relationships_deleted: u64,
+            properties_set: u64,
+        }
+        let id = crate::ObjectId::new();
+        let old = bincode::serialize(&V1 {
+            id,
+            seq: 7,
+            at: 5,
+            actor: "ana",
+            action: "statement",
+            maintenance: false,
+            statement_sha256: None,
+            idempotency_key: Some("k".into()),
+            created: vec![id],
+            updated: vec![],
+            deleted: vec![],
+            ids_omitted: 0,
+            nodes_created: 1,
+            nodes_deleted: 0,
+            relationships_created: 0,
+            relationships_deleted: 0,
+            properties_set: 2,
+        })
+        .unwrap();
+        assert_ne!(old[0], AUDIT_FORMAT_CHAINED);
+        let r = decode_audit(&old).unwrap();
+        assert_eq!(
+            (r.seq, r.actor.as_str(), r.created.clone()),
+            (7, "ana", vec![id])
+        );
+        assert_eq!((r.hash.clone(), r.subject.clone()), (None, None));
+        let mut n = r.clone();
+        n.subject = Some("ben".into());
+        n.hash = Some("ab".into());
+        let enc = encode_audit(&n).unwrap();
+        assert_eq!(enc[0], AUDIT_FORMAT_CHAINED);
+        assert_eq!(decode_audit(&enc).unwrap(), n);
+        assert!(decode_audit(&[AUDIT_FORMAT_CHAINED, 1]).is_err());
     }
 
     #[test]
