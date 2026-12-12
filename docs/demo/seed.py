@@ -219,6 +219,34 @@ REVIEW: list[tuple[str, str, list[str], str, str, str]] = [
      "Staging never uses anonymised copies of production data.", "conflict"),
 ]
 
+# Shares of private notes: (owner, note, shared with, "read" | "edit").
+SHARES = [
+    ("lena", "Use make dev-up in the service template repository to start everything locally.", "sam", "read"),
+    ("lena", "TODO: write the ADR for replacing ingress-nginx with the Gateway API.", "maya", "edit"),
+    ("maya", "Draft agenda for the platform offsite: mesh rollout, on-call load, Gateway API.", "lena", "edit"),
+    ("omar", "Prepare the payouts latency numbers for the next merchant review.", "sam", "read"),
+]
+
+# A restricted memory: found by no search, read by id only, every read logged.
+RESTRICTED = ("omar", "Merchant 4471 is under a fraud investigation; hold their payouts and do not contact them.",
+              ["fraud", "payouts"], "notes://omar", "sam")
+
+# Company facts that other people confirm are still true.
+CONFIRMATIONS = {
+    "Production deploys are frozen from 20 December to 3 January; only incident fixes ship in that window.":
+        ["omar", "lena", "sam"],
+    "Incidents are declared in the #incident channel and get a commander within 10 minutes.":
+        ["lena", "sam"],
+    "Secrets are stored in Vault; services read them at start-up through the sidecar.":
+        ["maya", "omar"],
+}
+
+# Written without a visibility: company-wide when organisation mode is on.
+ORG_DEFAULT = [
+    ("maya", "The company holiday calendar is in the HR portal under Time off.", ["holidays"], "https://wiki.example.com/company/holidays"),
+    ("omar", "Expense reports are due by the fifth working day of each month.", ["expenses"], "https://wiki.example.com/company/expenses"),
+]
+
 # Held for a person to approve (shown under Review in the console).
 SUGGESTIONS = {
     "maya": [
@@ -397,16 +425,18 @@ class Writer:
         self.clients = {u: Client(base, p.agent_token) for u, p in people.items()
                         if p.role in ("admin", "member")}
         self.count = 0
+        self.ids: dict[str, str] = {}
         self.vectors_needed: bool | None = None
 
-    def remember(self, author: str, vis: str, text: str, about: list[str], source: str,
+    def remember(self, author: str, vis: str | None, text: str, about: list[str], source: str,
                  valid_from: str | None = None, supersedes: str | None = None,
                  vector: bool = False) -> str:
         p = self.people[author]
         body = {"text": text, "about": about, "source": source,
-                "visibility": visibility(p, vis),
                 "idempotency_key": "demo-" + hashlib.sha256(
                     f"{author}|{vis}|{text}".encode()).hexdigest()[:32]}
+        if vis is not None:
+            body["visibility"] = visibility(p, vis)
         if valid_from:
             body["valid_from"] = valid_from
         if supersedes:
@@ -415,6 +445,7 @@ class Writer:
         r = c.post("/v1/remember", body)
         self.count += 1
         fid = r["id"]  # type: ignore[index]
+        self.ids[text] = fid
         if vector and not r.get("embedded"):  # type: ignore[union-attr]
             self.vectors_needed = True
             c.cypher("MATCH (f:Fact) WHERE id(f) = $id SET f.embedding = $v",
@@ -477,16 +508,49 @@ def seed_suggestions(base: str, people: dict[str, Person]) -> None:
         step(f"{len(texts)} suggested memories waiting for {author} to approve")
 
 
-def seed_sharing(_admin: Client, _people: dict[str, Person]) -> None:
-    """Placeholder: sharing memories between people. Currently does nothing."""
+def seed_sharing(w: Writer) -> None:
+    """Shares private notes with named people, and marks one memory restricted."""
+    for owner, text, who, right in SHARES:
+        w.clients[owner].cypher("CALL memory.share($id, $p, $r) YIELD changed RETURN changed",
+                                {"id": w.ids[text], "p": who, "r": right})
+    owner, text, about, source, reader = RESTRICTED
+    fid = w.remember(owner, "private", text, about, source)
+    c = w.clients[owner]
+    c.cypher("CALL memory.share($id, $p, 'read') YIELD changed RETURN changed", {"id": fid, "p": reader})
+    c.cypher("CALL memory.restrict($id, true) YIELD restricted RETURN restricted", {"id": fid})
+    # The reader opens it by id: that read is logged as `restricted_view`.
+    w.clients[reader].cypher("MATCH (f:Fact) WHERE id(f) = $id RETURN f.text", {"id": fid})
+    step(f"{len(SHARES)} shares ({sum(r == 'edit' for *_, r in SHARES)} can edit), "
+         f"1 restricted memory shared with {reader}")
 
 
-def seed_organisation(_admin: Client, _people: dict[str, Person]) -> None:
-    """Placeholder: organisation mode settings. Currently does nothing."""
+def seed_confirmations(w: Writer) -> None:
+    """Other people confirm that some company facts are still true."""
+    for text, people in CONFIRMATIONS.items():
+        for who in people:
+            w.clients[who].cypher("CALL memory.confirm($id) YIELD confirmations RETURN confirmations",
+                                  {"id": w.ids[text]})
+    step(f"{len(CONFIRMATIONS)} company facts confirmed by several people")
 
 
-def seed_audit_events(_admin: Client, _people: dict[str, Person]) -> None:
-    """Placeholder: extra audit events (sign-ins, access changes). Currently does nothing."""
+def seed_organisation(w: Writer) -> None:
+    """Memories written without a visibility: company-wide in organisation mode."""
+    vis = set()
+    for author, text, about, source in ORG_DEFAULT:
+        fid = w.remember(author, None, text, about, source)
+        r = w.clients[author].cypher("MATCH (f:Fact) WHERE id(f) = $id RETURN f.visibility", {"id": fid})
+        vis.add(r["rows"][0][0])
+    step(f"{len(ORG_DEFAULT)} memories with no visibility given: stored as {', '.join(sorted(vis))}")
+
+
+def seed_audit_events(base: str) -> None:
+    """A mistyped password, so the Audit dashboard has a failed sign-in."""
+    try:
+        login(base, "riya", "not-the-right-password")
+    except ApiError as e:
+        if e.status != 401:
+            raise
+    step("audit: sign-ins, token and people changes, shares, one failed sign-in")
 
 
 # ---------------------------------------------------------------------------
@@ -530,9 +594,10 @@ def main() -> None:
         if w.vectors_needed:
             print("    no embedding model on the server: the review memories got word-count vectors")
         seed_suggestions(a.url, people)
-        seed_sharing(admin, people)
-        seed_organisation(admin, people)
-        seed_audit_events(admin, people)
+        seed_sharing(w)
+        seed_confirmations(w)
+        seed_organisation(w)
+        seed_audit_events(a.url)
         if not a.no_consolidate:
             consolidate(admin)
     except ApiError as e:

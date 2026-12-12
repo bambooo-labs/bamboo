@@ -120,7 +120,7 @@ jobs:
           for _ in $(seq 50); do curl -s -o /dev/null localhost:8081/v1/health && break; sleep 0.2; done
           python docs/demo/seed.py --url http://127.0.0.1:8081 --token "$token" > "$RUNNER_TEMP/seed.out"
           grep -E '^(==>|    |Done)' "$RUNNER_TEMP/seed.out"
-          grep -q '^Done: 100 memories written' "$RUNNER_TEMP/seed.out"
+          grep -q '^Done: 103 memories written' "$RUNNER_TEMP/seed.out"
           grep -q '2 conflict, 2 same_as, 1 supersede' "$RUNNER_TEMP/seed.out"
           if python docs/demo/seed.py --url http://127.0.0.1:8081 --token "$token"; then
             echo "a second run should be refused"; exit 1

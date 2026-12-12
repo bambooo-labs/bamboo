@@ -4,6 +4,9 @@
 [gateway]
 allow_anonymous = false     # everyone signs in or uses a token
 
+[engine]
+organisation_mode = true    # memories with no visibility given are company-wide
+
 [engine.consolidation]
 enabled = true              # near-duplicates and contradictions for Review
 
