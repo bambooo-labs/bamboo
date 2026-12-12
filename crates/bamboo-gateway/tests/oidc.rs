@@ -500,6 +500,9 @@ async fn id_tokens_are_checked() {
         (with("iat", json!(t + 600)), "n1", false),
         (with("email", json!("a/b")), "n1", false),
         (with("email", json!(null)), "n1", false),
+        (with("email_verified", json!(false)), "n1", false),
+        (with("email_verified", json!("false")), "n1", false),
+        (with("email_verified", json!(true)), "n1", true),
         (idp.id_token(&good), "other-nonce", false),
     ];
     for (i, (tok, nonce, ok)) in cases.iter().enumerate() {

@@ -462,6 +462,14 @@ impl Oidc {
                 ))
             })?
             .to_string();
+        // An address the provider says it has not verified could be anyone's.
+        // Providers that do not send `email_verified` are trusted as configured.
+        if self.cfg.principal_claim == "email"
+            && matches!(&claims["email_verified"], J::Bool(false))
+                | matches!(&claims["email_verified"], J::String(s) if s == "false")
+        {
+            return Err(err("the provider has not verified this email address"));
+        }
         let names: Vec<&str> = match &claims[self.cfg.teams_claim.as_str()] {
             J::String(t) => vec![t.as_str()],
             J::Array(a) => a.iter().filter_map(J::as_str).collect(),
