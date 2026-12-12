@@ -1301,7 +1301,14 @@ impl<'a> Executor<'a> {
         if !is_node {
             return Err(type_err("labels can only be set on nodes"));
         }
-        let Some(old) = self.load_modifiable_vertex(&id, guard, Need::Edit).await? else {
+        // Removing `:Fact` takes a memory out of sharing: only those who
+        // may delete it may do that.
+        let need = if !add && labels.iter().any(|l| l == crate::share::MEMORY_LABEL) {
+            Need::Manage
+        } else {
+            Need::Edit
+        };
+        let Some(old) = self.load_modifiable_vertex(&id, guard, need).await? else {
             return Ok(());
         };
         let mut new = old.clone();
@@ -1868,10 +1875,16 @@ impl<'a> Executor<'a> {
             Procedure::Shares => {
                 let id = id()?;
                 let kv = self.kv();
-                let v = share::memory(&kv, &scope, &id, true).await?;
+                let v = share::memory(&kv, &scope, &id, false).await?;
+                // The full list is for the owner, editors and administrators;
+                // anyone else it is shared with sees their own share.
+                let all = scope.admin
+                    || v.owner == scope.principal
+                    || scope.share_right(&v.id) == Some(ShareRight::Edit);
                 let people = share::grants(&kv, &id).await?;
                 let list = people
                     .into_iter()
+                    .filter(|(p, _)| all || *p == scope.principal)
                     .map(|(p, rec)| {
                         RtValue::Map(BTreeMap::from([
                             ("principal".to_string(), RtValue::Str(p)),

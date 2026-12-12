@@ -77,18 +77,21 @@ pub async fn grants(kv: &dyn KvRead, id: &ObjectId) -> Result<Vec<(String, Share
     Ok(out)
 }
 
-/// The memory `id`, if it exists and is a `:Fact`. A caller who may not
-/// open it gets the same `NOT_FOUND` as for a memory that does not exist.
+/// The memory `id`, if it exists and the caller may open it (or is an
+/// administrator). A caller who may not gets the same `NOT_FOUND` as for
+/// a memory that does not exist. With `fact_only` it must be a `:Fact`
+/// (to share or restrict it); without, any vertex will do, so a share or
+/// marker can always be listed and removed.
 pub async fn memory(
     kv: &dyn KvRead,
     scope: &ScopeSet,
     id: &ObjectId,
-    admin_view: bool,
+    fact_only: bool,
 ) -> Result<VertexRecord> {
     get_vertex(kv, id)
         .await?
-        .filter(|v| v.has_label(MEMORY_LABEL))
-        .filter(|v| scope.can_open(v) || (admin_view && scope.admin))
+        .filter(|v| !fact_only || v.has_label(MEMORY_LABEL))
+        .filter(|v| scope.can_open(v) || scope.admin)
         .ok_or_else(|| BambooError::NotFound(format!("memory {id}")))
 }
 
@@ -152,7 +155,7 @@ pub async fn unshare(
     principal: &str,
 ) -> Result<bool> {
     validate_token("principal", principal)?;
-    let v = memory(&*tx, scope, id, true).await?;
+    let v = memory(&*tx, scope, id, false).await?;
     if !scope.can_unshare(&v, principal) {
         return Err(BambooError::Forbidden(format!(
             "`{}` may not remove shares of {id}",
@@ -172,7 +175,7 @@ pub async fn unshare(
 /// do either; an administrator may only mark (restricting removes access,
 /// unmarking would give it to them). Returns `false` when nothing changed.
 pub async fn restrict(tx: &mut GraphTx, scope: &ScopeSet, id: &ObjectId, on: bool) -> Result<bool> {
-    let old = memory(&*tx, scope, id, true).await?;
+    let old = memory(&*tx, scope, id, on).await?;
     let owner = old.owner == scope.principal;
     if !(owner || (on && scope.admin)) {
         return Err(BambooError::Forbidden(format!(

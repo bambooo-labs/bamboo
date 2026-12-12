@@ -282,7 +282,7 @@ async fn shares_grant_read_and_edit_and_unshare_applies_at_once() {
     // memory.shares lists them; strangers get NOT_FOUND.
     let r = run(
         &e,
-        &cy,
+        &ana,
         "CALL memory.shares($id) YIELD owner, visibility, restricted, shares \
          RETURN owner, visibility, restricted, shares",
         &[("id", s(&id))],
@@ -449,25 +449,37 @@ async fn restricted_memories_are_read_only_by_id() {
     .await
     .unwrap();
     assert!(has(&found(&e, &ana, "atlas").await, &secret).is_empty());
+    let mut m = std::collections::BTreeMap::new();
+    m.insert("bamboo:restricted".to_string(), Value::Bool(false));
     for q in [
-        "MATCH (f) WHERE id(f) = $id SET f.restricted = false",
-        "MATCH (f) WHERE id(f) = $id REMOVE f.restricted",
-        "MATCH (f) WHERE id(f) = $id SET f += {restricted: false}",
+        "MATCH (f) WHERE id(f) = $id SET f.`bamboo:restricted` = false",
+        "MATCH (f) WHERE id(f) = $id REMOVE f.`bamboo:restricted`",
+        "MATCH (f) WHERE id(f) = $id SET f += $m",
+        "CREATE (f:Fact $m)",
     ] {
-        let r = run(&e, &ana, q, &[("id", s(&secret))]).await;
+        let r = run(
+            &e,
+            &ana,
+            q,
+            &[("id", s(&secret)), ("m", Value::Map(m.clone()))],
+        )
+        .await;
         assert!(
             matches!(r, Err(BambooError::InvalidArgument(_))),
             "{q}: {r:?}"
         );
     }
-    let r = run(
+    // An ordinary property called `restricted` (as old data may have)
+    // restricts nothing.
+    run(
         &e,
         &ana,
-        "CREATE (f:Fact {text: 'x', restricted: true})",
-        &[],
+        "MATCH (f) WHERE id(f) = $id SET f.restricted = true",
+        &[("id", s(&open))],
     )
-    .await;
-    assert!(matches!(r, Err(BambooError::InvalidArgument(_))), "{r:?}");
+    .await
+    .unwrap();
+    assert!(!has(&found(&e, &who("tim"), "atlas").await, &open).is_empty());
 
     // Administrators: see that it exists and who can see it, nothing more.
     let r = run(
@@ -640,4 +652,149 @@ async fn memories_without_shares_behave_as_before() {
         )
         .await,
     );
+}
+
+async fn write_with_key(
+    e: &Engine,
+    as_: &ScopeSet,
+    q: &str,
+    id: &str,
+    key: &str,
+) -> Result<QueryResponse> {
+    e.execute(
+        as_,
+        QueryRequest {
+            query: q.into(),
+            params: [("id".to_string(), s(id))].into_iter().collect(),
+            idempotency_key: Some(key.into()),
+            ..QueryRequest::default()
+        },
+    )
+    .await
+}
+
+/// An idempotent retry returns the stored result only to the principal who
+/// ran it, only while they may still read the restricted memories in it,
+/// and reports those reads again.
+#[tokio::test]
+async fn replays_cannot_bypass_restriction_or_unshare() {
+    let e = engine().await;
+    let (ana, bo) = (ScopeSet::new("ana"), ScopeSet::new("bo"));
+    let id = fact(&e, "ana", "orion salary bands", "private").await;
+    share(&e, &ana, &id, "bo", "edit").await.unwrap();
+    restrict(&e, &ana, &id, true).await.unwrap();
+    let q = "MATCH (f) WHERE id(f) = $id SET f.seen = true RETURN f.text";
+    let first = write_with_key(&e, &bo, q, &id, "k-1").await.unwrap();
+    assert_eq!(first.rows[0][0], J::from("orion salary bands"));
+    assert_eq!(first.restricted, vec![id.clone()]);
+    // The same principal replays: same rows, the read reported again.
+    let again = write_with_key(&e, &bo, q, &id, "k-1").await.unwrap();
+    assert!(again.deduplicated);
+    assert_eq!(again.rows, first.rows);
+    assert_eq!(again.restricted, vec![id.clone()]);
+    // Anyone else reusing the key is refused, administrators included.
+    for other in [ScopeSet::admin("root"), ScopeSet::new("cy")] {
+        forbidden(write_with_key(&e, &other, q, &id, "k-1").await);
+    }
+    // Once the share is gone, bo's own replay is refused too.
+    unshare(&e, &ana, &id, "bo").await.unwrap();
+    forbidden(write_with_key(&e, &bo, q, &id, "k-1").await);
+    // The owner's own replays keep working.
+    write_with_key(&e, &ana, q, &id, "k-2").await.unwrap();
+    let r = write_with_key(&e, &ana, q, &id, "k-2").await.unwrap();
+    assert!(r.deduplicated);
+    assert_eq!(r.restricted, vec![id.clone()]);
+}
+
+/// An editor cannot take a memory out of sharing by removing its label,
+/// and a share or marker on a vertex without it can still be removed.
+#[tokio::test]
+async fn editors_cannot_lock_in_their_share() {
+    let e = engine().await;
+    let (ana, bo) = (ScopeSet::new("ana"), ScopeSet::new("bo"));
+    let id = fact(&e, "ana", "roadmap draft", "private").await;
+    share(&e, &ana, &id, "bo", "edit").await.unwrap();
+    forbidden(
+        run(
+            &e,
+            &bo,
+            "MATCH (f) WHERE id(f) = $id REMOVE f:Fact",
+            &[("id", s(&id))],
+        )
+        .await,
+    );
+    // Other label changes are content edits.
+    run(
+        &e,
+        &bo,
+        "MATCH (f) WHERE id(f) = $id SET f:Draft",
+        &[("id", s(&id))],
+    )
+    .await
+    .unwrap();
+    // The owner may drop the label; shares and markers stay manageable.
+    restrict(&e, &ana, &id, true).await.unwrap();
+    run(
+        &e,
+        &ana,
+        "MATCH (f) WHERE id(f) = $id REMOVE f:Fact",
+        &[("id", s(&id))],
+    )
+    .await
+    .unwrap();
+    let r = run(
+        &e,
+        &ScopeSet::admin("root"),
+        "CALL memory.shares($id) YIELD shares RETURN size(shares)",
+        &[("id", s(&id))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.rows[0][0], J::from(1));
+    assert!(unshare(&e, &ScopeSet::admin("root"), &id, "bo")
+        .await
+        .unwrap());
+    assert_eq!(by_id(&e, &bo, &id).await, None);
+    assert!(restrict(&e, &ana, &id, false).await.unwrap());
+    // But a vertex without `:Fact` cannot be newly shared or restricted.
+    not_found(share(&e, &ana, &id, "cy", "read").await);
+    not_found(restrict(&e, &ana, &id, true).await);
+}
+
+/// The full list of named people is for the owner, editors and
+/// administrators; someone with read access sees only their own share.
+#[tokio::test]
+async fn read_only_people_see_only_their_own_share() {
+    let e = engine().await;
+    let ana = ScopeSet::new("ana");
+    let id = fact(&e, "ana", "offsite plan", "team:eng").await;
+    share(&e, &ana, &id, "bo", "read").await.unwrap();
+    share(&e, &ana, &id, "cy", "edit").await.unwrap();
+    let names = |as_: ScopeSet| {
+        let e = &e;
+        let id = id.clone();
+        async move {
+            let r = run(
+                e,
+                &as_,
+                "CALL memory.shares($id) YIELD shares RETURN shares",
+                &[("id", s(&id))],
+            )
+            .await
+            .unwrap();
+            J::from(
+                r.rows[0][0]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["principal"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+    assert_eq!(names(ScopeSet::new("bo")).await, J::from(vec!["bo"]));
+    assert_eq!(names(who("tim")).await, J::from(Vec::<String>::new()));
+    for full in [ana.clone(), ScopeSet::new("cy"), ScopeSet::admin("root")] {
+        assert_eq!(names(full).await, J::from(vec!["bo", "cy"]));
+    }
 }

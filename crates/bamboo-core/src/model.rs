@@ -371,8 +371,10 @@ pub struct ShareRecord {
 }
 
 /// Reserved property marking a restricted memory (`true`). Set only by
-/// `memory.restrict`; Cypher writes to it are refused.
-pub const RESTRICTED_PROPERTY: &str = "restricted";
+/// `memory.restrict`; Cypher writes to it are refused. The `:` keeps it
+/// apart from ordinary property names (it is not a bare identifier), so
+/// data written before restriction existed never carries it.
+pub const RESTRICTED_PROPERTY: &str = "bamboo:restricted";
 
 /// A person's role, mapped onto a [`ScopeSet`] by [`Role::apply`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
