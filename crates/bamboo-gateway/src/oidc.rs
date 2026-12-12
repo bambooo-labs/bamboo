@@ -529,8 +529,10 @@ pub async fn start(
 pub async fn callback(
     State(st): State<AppState>,
     headers: HeaderMap,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     Query(p): Query<HashMap<String, String>>,
 ) -> Response {
+    let ip = crate::http::ip(&peer);
     let (Some(o), Some(oidc)) = (st.oauth.as_ref(), st.oidc.as_ref()) else {
         return page_error(StatusCode::NOT_FOUND, "company sign-in is not configured");
     };
@@ -551,6 +553,7 @@ pub async fn callback(
         Err(r) => return *r,
     };
     if let Some(e) = p.get("error") {
+        record_failure(&st, "", ip);
         let redirect = request
             .get("redirect_uri")
             .map(String::as_str)
@@ -570,7 +573,10 @@ pub async fn callback(
     let callback = callback_url(&o.base(&headers));
     let who = match oidc.finish(code, &login, &callback).await {
         Ok(w) => w,
-        Err(e) => return page_error(StatusCode::UNAUTHORIZED, &e.to_string()),
+        Err(e) => {
+            record_failure(&st, "", ip);
+            return page_error(StatusCode::UNAUTHORIZED, &e.to_string());
+        }
     };
     // A company account whose principal is a person's username is that
     // person: their role limits carry over and the token is theirs.
@@ -582,12 +588,17 @@ pub async fn callback(
         None => None,
     };
     if person.as_ref().is_some_and(|u| u.disabled) {
+        record_failure(&st, &who.principal, ip);
         return page_error(
             StatusCode::FORBIDDEN,
             "this account is disabled; ask an administrator",
         );
     }
     let limits = person.as_ref().map(|u| u.scope());
+    let signed_in = person
+        .as_ref()
+        .map_or(who.principal.as_str(), |u| u.username.as_str());
+    st.auth.audit().sign_in(signed_in, "company sign-in", ip);
     crate::oauth::grant(
         o,
         &client,
@@ -606,6 +617,11 @@ pub async fn callback(
         },
     )
     .await
+}
+
+/// Record a refused company sign-in (`who`: the principal, when known).
+fn record_failure(st: &AppState, who: &str, ip: Option<std::net::IpAddr>) {
+    st.auth.audit().sign_in_failed(who, "company sign-in", ip);
 }
 
 /// The person a company principal belongs to: the username equal to it,

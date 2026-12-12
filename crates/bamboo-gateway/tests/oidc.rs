@@ -157,6 +157,11 @@ async fn bamboo(idp: &Idp) -> axum::Router {
 }
 
 async fn bamboo_with(oidc: OidcConfig) -> axum::Router {
+    bamboo_and_store(oidc).await.0
+}
+
+/// The app and its bucket (to read the audit inbox).
+async fn bamboo_and_store(oidc: OidcConfig) -> (axum::Router, Arc<dyn ObjectStore>) {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let c = BambooConfig::in_memory();
     let e = Engine::open_writers(
@@ -192,17 +197,44 @@ async fn bamboo_with(oidc: OidcConfig) -> axum::Router {
         vec![],
         String::new(),
     );
-    app(AppState {
+    let app = app(AppState {
         svc: Arc::new(router),
         auth: Arc::new(
             Authenticator::from_config(&gw).with_issued_tokens_ttl(store.clone(), Duration::ZERO),
         ),
         metrics: Arc::new(Metrics::default()),
         embedder: None,
-        oauth: Some(Arc::new(OAuth::new(store, PUBLIC, false))),
+        oauth: Some(Arc::new(OAuth::new(store.clone(), PUBLIC, false))),
         oidc: Some(Arc::new(Oidc::new(oidc).unwrap())),
         info: Default::default(),
-    })
+    });
+    (app, store)
+}
+
+/// Company sign-in events recorded so far (`action`, `subject`), waiting
+/// briefly for the background recordings.
+async fn company_events(store: &Arc<dyn ObjectStore>, want: usize) -> Vec<(String, String)> {
+    let inbox = bamboo_storage::audit_inbox::AuditInbox::new(store.clone());
+    for _ in 0..100 {
+        let got: Vec<(String, String)> = inbox
+            .pending(1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|i| i.event)
+            .filter(|e| {
+                e.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("company sign-in"))
+            })
+            .map(|e| (e.action, e.subject.unwrap_or_default()))
+            .collect();
+        if got.len() >= want {
+            return got;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("company sign-in events not recorded");
 }
 
 struct Resp {
@@ -343,7 +375,7 @@ async fn at_provider(app: &axum::Router, idp: &Idp, query: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_signs_in_with_their_company_account() {
     let idp = provider().await;
-    let app = bamboo(&idp).await;
+    let (app, store) = bamboo_and_store(oidc_config(&idp)).await;
     let query = oauth_request(&app).await;
 
     // The sign-in page offers the company account, and may send the
@@ -422,12 +454,16 @@ async fn a_person_signs_in_with_their_company_account() {
     // Not a member of `ops`, and the bad group names were dropped.
     let r = send(&app, "POST", "/v1/cypher", write("team:ops"), Some(&access)).await;
     assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!(
+        company_events(&store, 1).await,
+        [("sign_in".to_string(), "dana@acme.example".to_string())]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_provider_saying_no_goes_back_to_the_app() {
     let idp = provider().await;
-    let app = bamboo(&idp).await;
+    let (app, store) = bamboo_and_store(oidc_config(&idp)).await;
     let query = oauth_request(&app).await;
     let callback = at_provider(&app, &idp, &query).await;
     let state = param(&callback, "state").unwrap();
@@ -454,6 +490,10 @@ async fn the_provider_saying_no_goes_back_to_the_app() {
     let r = send(&app, "GET", &callback, String::new(), None).await;
     assert_eq!(r.status, 401, "{}", r.body);
     assert!(r.body.contains("another client"), "{}", r.body);
+    // Both refusals are recorded.
+    let ev = company_events(&store, 2).await;
+    assert_eq!(ev.len(), 2, "{ev:?}");
+    assert!(ev.iter().all(|(a, _)| a == "sign_in_failed"), "{ev:?}");
 
     // An unknown state, and a start request from an unregistered app.
     let r = send(

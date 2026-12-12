@@ -733,15 +733,23 @@ pub async fn authorize_post(
                 "too many sign-in attempts from this address; try again shortly",
             );
         }
-        let u = match users.login(username, get("password")).await {
-            Ok(Some(u)) => u,
-            Ok(None) => {
+        let ip = crate::http::ip(&peer);
+        let u = match users.login_checked(username, get("password")).await {
+            Ok(bamboo_storage::users::LoginOutcome::SignedIn(u)) => u,
+            Ok(bamboo_storage::users::LoginOutcome::Refused { locked }) => {
                 tracing::info!(username = %username, "password sign-in for an agent refused");
+                st.auth
+                    .audit()
+                    .sign_in_failed(username, "oauth password", ip);
+                if locked {
+                    st.auth.audit().lockout(username, ip);
+                }
                 return refused(crate::users::LOGIN_REFUSED).await;
             }
             Err(e) => return error_page(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
         };
         tracing::info!(username = %u.username, client = %client.client_name, "agent connected with a password");
+        st.auth.audit().sign_in(&u.username, "oauth password", ip);
         let scope = u.scope();
         return grant(
             o,
@@ -777,8 +785,15 @@ pub async fn authorize_post(
         }
     };
     let Some(caller) = caller else {
+        let tried = bamboo_storage::tokens::parse_token(token).map_or("", |(id, _)| id);
+        st.auth
+            .audit()
+            .sign_in_failed(tried, "oauth", crate::http::ip(&peer));
         return refused("That token was not accepted. Check it and try again.").await;
     };
+    st.auth
+        .audit()
+        .sign_in(&caller.scope.principal, "oauth", crate::http::ip(&peer));
     // A person (signed in, or with one of their own tokens) keeps the new
     // token under their account, so they can see and revoke it.
     let owner = match st.auth.user_store() {
@@ -922,6 +937,9 @@ pub async fn token(State(st): State<AppState>, Form(p): Form<HashMap<String, Str
             owner: grant.owner,
         })
         .await;
+    if let Ok(t) = &issued {
+        crate::users::token_event(&st, &t.record.principal, "token_created", &t.record);
+    }
     match issued {
         Ok(t) => (
             StatusCode::OK,
