@@ -296,6 +296,7 @@ async function signOut() {
     try { await api('/v1/auth/logout', { method: 'POST' }); } catch (e) { console.error(e); }
   }
   S.session = null;
+  S.auditVerify = null;
   forgetToken();
   boot();
 }
@@ -356,17 +357,20 @@ async function boot() {
   fill($('#app'), loading('Connecting to Bamboo…'));
   let me = null;
   try { me = await api('/v1/auth/me'); } catch (e) { if (e.status === 401) return signIn(S.token ? 'That token was not accepted.' : null); }
-  // Auditors and other people who are not administrators get the Audit page only.
-  if (me && me.principal && !me.admin) return bootLimited(me);
+  // Auditors and other people who are not administrators get the Audit page
+  // only, once they have signed in or given a token; an anonymous caller who
+  // is not an administrator is asked to sign in.
+  const known = me && me.principal && (S.token || me.session);
+  if (known && !me.admin) return bootLimited(me);
   try {
     S.overview = await api('/v1/admin/overview');
   } catch (e) {
     if (e.status === 401) return signIn(S.token ? 'That token was not accepted.' : null);
     if (e.status === 403) {
-      if (me && me.principal) return bootLimited(me);
+      if (known) return bootLimited(me);
       if (S.token) return signIn('That token is not an administrator token.');
       try { await api('/v1/auth/logout', { method: 'POST' }); } catch (_) { /* already gone */ }
-      return signIn('This console is for administrators. Ask an administrator if you need access.');
+      return signIn('Sign in to use the console.');
     }
     fill($('#app'), h('div', { class: 'signin' }, h('div', { class: 'card' },
       h('h2', null, 'Bamboo is not answering'), errorBox(e), h('button', { onclick: boot }, 'Try again'))));
@@ -376,7 +380,7 @@ async function boot() {
   S.me = null;
   S.session = null;
   if (!S.token) {
-    try { S.session = (await api('/v1/auth/me')).session || null; } catch (_) { S.session = null; }
+    S.session = (me && me.session) || null;
   }
   renderShell();
   route();
@@ -1297,11 +1301,14 @@ function auditRole() {
 }
 function seesAll() { const r = auditRole(); return r === 'admin' || r === 'auditor'; }
 
+/** Newest first by time (the number of fraction digits varies), then by commit. */
+function newestFirst(a, b) { return (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0) || (b.seq || 0) - (a.seq || 0); }
+
 async function audit(opts) {
   const o = {};
   for (const [k, v] of Object.entries(opts)) if (v !== undefined && v !== '' && v !== null) o[k] = v;
   const r = await cypher(`CALL memory.audit($opts) YIELD ${AUDIT_FIELDS} RETURN ${AUDIT_FIELDS}`, { opts: o });
-  return r.objs.sort((a, b) => String(b.at).localeCompare(String(a.at)) || (b.seq || 0) - (a.seq || 0)).slice(0, opts.limit || 100);
+  return r.objs.sort(newestFirst).slice(0, opts.limit || 100);
 }
 
 /**
@@ -1314,7 +1321,7 @@ async function auditWindow(opts) {
   const o = {};
   for (const [k, v] of Object.entries(opts)) if (v !== undefined && v !== '' && v !== null) o[k] = v;
   const r = await cypher(`CALL memory.audit($opts) YIELD ${AUDIT_FIELDS} RETURN ${AUDIT_FIELDS}`, { opts: o });
-  const rows = r.objs.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  const rows = r.objs.sort(newestFirst);
   return { rows, cutoff: rows.length >= opts.limit ? rows[opts.limit - 1].at : null };
 }
 
@@ -1402,7 +1409,7 @@ function chainStatus(v, run) {
   return h('div', null,
     h('div', { class: 'au-big ' + (broken.length ? 'bad' : 'ok') }, broken.length ? 'Broken' : 'Intact'),
     h('div', { class: 'muted small' }, broken.length
-      ? `First break at #${broken[0].broken_seq} (${broken[0].partition})`
+      ? `First break at ${broken[0].broken_seq === null ? 'an unknown commit' : '#' + broken[0].broken_seq} (${broken[0].partition})`
       : `${num(v.rows.reduce((a, p) => a + (p.entries || 0), 0))} entries · ${ago(v.at)}`),
     h('button', { class: 'sm section', onclick: run }, 'Verify again'));
 }
@@ -1508,21 +1515,33 @@ function auditDashboard(onPick, onVerify) {
 
 /* ----- export ----- */
 
-/** Download every matching entry (NDJSON, oldest first) from the export endpoint. */
+/** Partitions to export: the console's list, or the server's when it is `*`. */
+async function exportPartitions() {
+  if (S.partitions.length && !S.partitions.includes('*')) return S.partitions;
+  const hl = await api('/v1/health');
+  return (hl && hl.partitions) || [];
+}
+
+/** Download every matching entry (NDJSON, oldest first) from the export endpoint, one file per partition. */
 async function exportAll(f) {
-  const q = new URLSearchParams();
-  for (const k of ['since', 'until', 'actor', 'action']) if (f[k]) q.set(k, f[k]);
+  const parts = await exportPartitions();
   const headers = { accept: 'application/x-ndjson' };
   if (S.token) headers.authorization = 'Bearer ' + S.token;
-  const r = await fetch('/v1/admin/audit/export' + (q.toString() ? '?' + q : ''), { headers, credentials: 'same-origin', cache: 'no-store' });
-  if (!r.ok) {
-    let msg = `HTTP ${r.status}`;
-    try { const j = JSON.parse(await r.text()); if (j && j.error) msg = `${j.error.code}: ${j.error.message}`; } catch (_) { /* not JSON */ }
-    if (r.status === 404) msg += ' (this server has no audit export endpoint)';
-    throw new Error('Export failed: ' + msg);
+  const day = new Date().toISOString().slice(0, 10);
+  for (const p of parts) {
+    const q = new URLSearchParams();
+    for (const k of ['since', 'until', 'actor', 'action']) if (f[k]) q.set(k, f[k]);
+    q.set('partition', p);
+    const r = await fetch('/v1/admin/audit/export?' + q, { headers, credentials: 'same-origin', cache: 'no-store' });
+    if (!r.ok) {
+      let msg = `HTTP ${r.status}`;
+      try { const j = JSON.parse(await r.text()); if (j && j.error) msg = `${j.error.code}: ${j.error.message}`; } catch (_) { /* not JSON */ }
+      if (r.status === 404) msg += ' (this server has no audit export endpoint)';
+      throw new Error(`Export of ${p} failed: ${msg}`);
+    }
+    const blob = await r.blob();
+    download(parts.length > 1 ? `bamboo-audit-${p}-${day}.ndjson` : `bamboo-audit-${day}.ndjson`, 'application/x-ndjson', blob);
   }
-  const blob = await r.blob();
-  download(`bamboo-audit-${new Date().toISOString().slice(0, 10)}.ndjson`, 'application/x-ndjson', blob);
 }
 
 /* ----- page ----- */
@@ -1556,7 +1575,7 @@ async function viewAudit(main, params) {
       rows = await audit({ ...filters(), limit: Number(limit.value) });
       if (!serverToo.checked) rows = rows.filter(x => !x.maintenance);
       const note = h('div', { class: 'au-note' });
-      const exportBtn = h('button', { class: 'sm', title: object.value.trim() ? 'Exports by time, who and action; the object filter is not applied' : 'Every matching entry, oldest first' }, 'Export all (NDJSON)');
+      const exportBtn = h('button', { class: 'sm', title: 'Every entry matching the time, who and action filters, oldest first, one file per partition. The object filter and the server-maintenance setting are not applied.' }, 'Export all (NDJSON)');
       exportBtn.addEventListener('click', async () => {
         exportBtn.disabled = true;
         fill(note);
@@ -1608,7 +1627,12 @@ async function viewAudit(main, params) {
 
 function toCsv(rows) {
   const cols = ['at', 'seq', 'actor', 'action', 'maintenance', 'id', 'subject', 'detail', 'created', 'updated', 'deleted', 'hash'];
-  const cell = (v) => { const t = Array.isArray(v) ? v.join(' ') : v === null || v === undefined ? '' : String(v); return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+  const cell = (v) => {
+    let t = Array.isArray(v) ? v.join(' ') : v === null || v === undefined ? '' : String(v);
+    // A cell starting like a formula is run by spreadsheets: keep it as text.
+    if (/^[=+\-@\t\r]/.test(t)) t = "'" + t;
+    return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+  };
   return [cols.join(','), ...rows.map(r => cols.map(c => cell(r[c])).join(','))].join('\n') + '\n';
 }
 
