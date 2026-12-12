@@ -12,7 +12,7 @@
  * Uses the global `fetch` (Node 18+, Bun, Deno). No dependencies.
  */
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.6.0";
 export const DEFAULT_URL = "http://127.0.0.1:8080";
 
 /** An error returned by Bamboo, or a failure to reach it. */

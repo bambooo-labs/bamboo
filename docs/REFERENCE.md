@@ -413,7 +413,7 @@ Both exit non-zero with the server's error code and message (for example `UNAUTH
 | `.deb` | Built with `cargo deb -p bamboo-cli`. Installs `/usr/bin/bamboo`, the `bamboo` system user, `/etc/bamboo/bamboo.env` (mode 0640) and `bamboo.service` (hardened: `ProtectSystem=strict`, `ProtectHome`, `NoNewPrivileges`; data in `/var/lib/bamboo`). Not enabled by default: `sudo systemctl enable --now bamboo`. |
 | Source | `cargo install --path crates/bamboo-cli`. |
 
-Pushing a tag that matches the workspace version (`v0.4.0`) runs `.github/workflows/release.yml`: archives for `x86_64`/`aarch64` Linux (built on Ubuntu 22.04 for an older glibc) and macOS, `.deb` packages (installed and checked on the runner), the Homebrew formula, `SHA256SUMS` and `install.sh`, published as a GitHub release.
+Pushing a tag that matches the workspace version (`v0.6.0`) runs `.github/workflows/release.yml`: archives for `x86_64`/`aarch64` Linux (built on Ubuntu 22.04 for an older glibc) and macOS, `.deb` packages (installed and checked on the runner), the Homebrew formula, `SHA256SUMS` and `install.sh`, published as a GitHub release.
 
 **`bamboo service`** runs `bamboo serve` for the current user, started at login:
 
@@ -868,19 +868,19 @@ Beyond the gates:
 
 ### Coverage
 
-Line coverage is **92.9%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov); other Rust versions can differ by a few tenths):
+Line coverage is **93.2%** (measured with [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov); other Rust versions can differ by a few tenths):
 
 | Crate | Line coverage |
 |---|---|
-| `bamboo-core` | 95.8% |
+| `bamboo-core` | 96.0% |
 | `bamboo-index` | 98.4% |
-| `bamboo-storage` | 93.2% |
-| `bamboo-cypher` | 93.4% |
-| `bamboo-engine` | 91.6% |
-| `bamboo-gateway` | 94.5% |
-| `bamboo-cli` | 86.5% |
+| `bamboo-storage` | 93.4% |
+| `bamboo-cypher` | 93.5% |
+| `bamboo-engine` | 92.1% |
+| `bamboo-gateway` | 94.9% |
+| `bamboo-cli` | 86.8% |
 | `bamboo-bench` | 96.1% |
-| **Total** | **92.9%** |
+| **Total** | **93.2%** |
 
 `bamboo-cli` is lower because most of it is `main` and its role loops, which `crates/bamboo-cli/tests/cli.rs` runs as a separate process. To reproduce the numbers:
 
