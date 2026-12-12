@@ -661,7 +661,8 @@ async function viewMemories(main, params) {
     if (subject) p.subject = subject;
     if (conds.length) q += (subject ? ' AND ' : ' WHERE ') + conds.join(' AND ');
     q += ' WITH DISTINCT f OPTIONAL MATCH (f)-[:ABOUT]->(e:Entity) WITH f, collect(DISTINCT e.name) AS about' +
-      ' RETURN id(f) AS id, f.text AS text, f.visibility AS visibility, f.owner AS owner, f.valid_from AS valid_from, f.valid_to AS valid_to, about' +
+      ' RETURN id(f) AS id, f.text AS text, f.visibility AS visibility, f.owner AS owner, f.valid_from AS valid_from, f.valid_to AS valid_to, about,' +
+      ' coalesce(f.updated_by, f.owner) AS changed_by, coalesce(f.updated_at, f.created_at) AS changed_at' +
       ' ORDER BY valid_from DESC SKIP $skip LIMIT $limit';
     const opts = { temporal: hist.checked ? 'all' : 'current' };
     if (asOf.value) opts.as_of = toIso(asOf.value);
@@ -673,6 +674,7 @@ async function viewMemories(main, params) {
       { label: 'Visibility', cell: f => visBadge(f.visibility) },
       { label: 'Owner', cell: f => f.owner || '–' },
       { label: 'Saved', cell: f => timeCell(f.valid_from) },
+      { label: 'Last changed by', cell: f => h('span', { class: 'nowrap', title: f.changed_at || '' }, f.changed_by || '–', f.changed_at ? h('span', { class: 'muted' }, ' · ' + ago(f.changed_at)) : null) },
       { label: 'Status', cell: statusOf },
     ], rows, { onRow: f => openFact(f.id, run), empty: 'No memories match.' });
     if (appendRows && rows.length) {
@@ -768,25 +770,78 @@ function addMemory(after) {
   });
 }
 
+/* For a write action (WRITE_ACTIONS), what it did to one object comes from
+   the created / updated / deleted lists. Any other action (sign_in,
+   token_created, share, ...) is shown by its label, in plain words. */
+function cap(t) { return t ? t[0].toUpperCase() + t.slice(1) : t; }
+
+/* One list for a memory: its audit entries and its versions (the
+   SUPERSEDES chain), newest first. Each event: { at, what, who, owner, link, now }.
+   `sup` is the SUPERSEDES edge that closed this version, if any: its owner
+   replaced it, and the audit entry that created it is that replacement. */
+function factTimeline(id, f, newer, older, sup, trail) {
+  const ev = [];
+  const byTime = (a, b) => String(a.valid_from).localeCompare(String(b.valid_from));
+  newer = newer.filter(x => x.id !== id).sort(byTime);
+  older = older.filter(x => x.id !== id).sort(byTime).reverse();
+  let created = false;
+  let replacedBy = null;
+  for (const x of trail) {
+    const has = (k) => (x[k] || []).includes(id);
+    if (!WRITE_ACTIONS.has(x.action)) { ev.push({ at: x.at, what: actionLabel(x.action), who: x.actor }); continue; }
+    if (has('created')) {
+      created = true;
+      ev.push({ at: x.at, what: older.length ? 'replaced an older version' : 'created', who: x.actor, link: older[0] });
+    } else if (has('deleted')) {
+      ev.push({ at: x.at, what: 'deleted', who: x.actor });
+    } else if (has('updated') && sup && (x.created || []).includes(sup.edge)) {
+      replacedBy = x.actor;
+    } else if (has('updated')) {
+      ev.push({ at: x.at, what: x.action === 'consolidate' ? 'edited by consolidation' : 'edited', who: x.actor });
+    }
+  }
+  // Without the creating audit entry the creator is unknown: show the owner.
+  if (!created) ev.push({ at: f.created_at || f.valid_from, what: older.length ? 'replaced an older version' : 'created', owner: f.owner, link: older[0] });
+  if (f.valid_to) {
+    const next = (sup && newer.find(n => n.id === sup.id)) || newer[0];
+    ev.push(next
+      ? { at: f.valid_to, what: 'replaced by a newer version', who: replacedBy || (sup && sup.by) || null, link: next }
+      : { at: f.valid_to, what: 'stopped being true', who: replacedBy });
+  }
+  // The direct neighbours are linked from the replace events above.
+  newer.forEach((n, i) => { if (i > 0 || !f.valid_to) ev.push({ at: n.valid_from, what: 'newer version', who: n.owner, link: n, now: i === newer.length - 1 && !n.valid_to }); });
+  older.forEach((o, i) => { if (i > 0) ev.push({ at: o.valid_from, what: 'earlier version', who: o.owner, link: o }); });
+  const t = (x) => Date.parse(x) || 0;
+  ev.sort((a, b) => t(b.at) - t(a.at));
+  if (!f.valid_to && ev.length) ev[0].now = true;
+  return ev;
+}
+
+function timelineList(events, open) {
+  if (!events.length) return h('div', { class: 'muted small' }, 'Nothing recorded yet.');
+  return h('ul', { class: 'timeline' }, events.map(e => h('li', { class: e.now ? 'now' : null },
+    h('div', null, h('b', null, cap(e.what)), e.who ? h('span', null, ' by ', e.who) : null, e.owner ? h('span', { class: 'muted' }, ' · owner ', e.owner) : null),
+    h('div', { class: 'small muted', title: e.at || '' }, e.at ? when(e.at) : 'time not recorded'),
+    e.link ? h('button', { class: 'link', onclick: () => open(e.link.id) }, clip(e.link.text, 140)) : null)));
+}
+
 async function openFact(id, after) {
   const d = drawer(h('div', null, h('div', { class: 'muted small' }, 'Memory'), h('code', null, id)), loading());
   try {
-    const [main, newer, older, conflicts, trail] = await Promise.all([
+    const [main, newer, older, sup, conflicts, trail] = await Promise.all([
       cypher('MATCH (f:Fact) WHERE id(f) = $id OPTIONAL MATCH (f)-[:ABOUT]->(e:Entity) OPTIONAL MATCH (f)-[:FROM]->(s:Episode) ' +
         'RETURN f.text AS text, f.visibility AS visibility, f.owner AS owner, f.valid_from AS valid_from, f.valid_to AS valid_to, f.confidence AS confidence, ' +
+        'f.created_at AS created_at, f.updated_by AS updated_by, f.updated_at AS updated_at, ' +
         'collect(DISTINCT e.name) AS about, collect(DISTINCT s.source_uri) AS sources', { id }, { temporal: 'all' }),
-      cypher('MATCH (n:Fact)-[:SUPERSEDES*1..3]->(f:Fact) WHERE id(f) = $id RETURN id(n) AS id, n.text AS text, n.valid_from AS valid_from', { id }, { temporal: 'all' }),
-      cypher('MATCH (f:Fact)-[:SUPERSEDES*1..3]->(o:Fact) WHERE id(f) = $id RETURN id(o) AS id, o.text AS text, o.valid_from AS valid_from', { id }, { temporal: 'all' }),
+      cypher('MATCH (n:Fact)-[:SUPERSEDES*1..3]->(f:Fact) WHERE id(f) = $id RETURN DISTINCT id(n) AS id, n.text AS text, n.owner AS owner, n.valid_from AS valid_from, n.valid_to AS valid_to', { id }, { temporal: 'all' }),
+      cypher('MATCH (f:Fact)-[:SUPERSEDES*1..3]->(o:Fact) WHERE id(f) = $id RETURN DISTINCT id(o) AS id, o.text AS text, o.owner AS owner, o.valid_from AS valid_from, o.valid_to AS valid_to', { id }, { temporal: 'all' }),
+      cypher('MATCH (n:Fact)-[r:SUPERSEDES]->(f:Fact) WHERE id(f) = $id RETURN id(n) AS id, id(r) AS edge, r.owner AS by', { id }, { temporal: 'all' }),
       cypher('MATCH (f:Fact)-[r:CONFLICTS_WITH]-(o:Fact) WHERE id(f) = $id RETURN id(o) AS id, o.text AS text, r.similarity AS similarity, r.reason AS reason', { id }, { temporal: 'all' }),
-      audit({ object: id, limit: 20 }).catch(() => []),
+      audit({ object: id, limit: 50 }).catch(() => []),
     ]);
     const f = main.objs[0];
     if (!f) { fill(d.body, h('div', { class: 'empty' }, 'This id is not a memory you can see (it may be a subject, a source or a link).')); return; }
-    const history = [
-      ...newer.objs.map(x => Object.assign(x, { rel: 'newer' })),
-      Object.assign({ id, text: f.text, valid_from: f.valid_from, rel: 'this' }),
-      ...older.objs.map(x => Object.assign(x, { rel: 'older' })),
-    ].sort((a, b) => String(b.valid_from).localeCompare(String(a.valid_from)));
+    const events = factTimeline(id, f, newer.objs, older.objs, sup.objs[0], trail);
     fill(d.body,
       h('p', { class: 'fact-text' }, f.text),
       h('div', { class: 'row' }, statusOf(f), visBadge(f.visibility), f.confidence !== null && f.confidence < 1 ? badge(`confidence ${f.confidence}`, 'warn') : null),
@@ -794,17 +849,16 @@ async function openFact(id, after) {
       h('dl', { class: 'kv' },
         h('dt', null, 'Id'), h('dd', null, copyLine(id)),
         h('dt', null, 'Owner'), h('dd', null, f.owner || '–'),
+        h('dt', null, 'Last changed'), h('dd', null, f.updated_by || f.owner || '–', ' · ', timeCell(f.updated_at || f.created_at)),
         h('dt', null, 'Valid from'), h('dd', null, timeCell(f.valid_from)),
         h('dt', null, 'Valid to'), h('dd', null, f.valid_to ? timeCell(f.valid_to) : 'still true'),
         h('dt', null, 'About'), h('dd', null, f.about.length ? chips(f.about) : '–'),
         h('dt', null, 'Sources'), h('dd', null, f.sources.length ? f.sources.map(x => h('div', null, h('code', null, x))) : '–')),
-      history.length > 1 ? [h('h3', null, 'History'), h('ul', { class: 'timeline' }, history.map(x => h('li', { class: x.rel === 'this' && !f.valid_to ? 'now' : null },
-        h('div', { class: 'small muted' }, when(x.valid_from), x.rel === 'this' ? ' · this version' : ''),
-        x.rel === 'this' ? h('div', null, x.text) : h('button', { class: 'link', onclick: () => openFact(x.id, after) }, x.text))))] : null,
+      h('h3', null, 'History'), timelineList(events, (vid) => openFact(vid, after)),
       conflicts.objs.length ? [h('h3', null, 'Conflicts'), conflicts.objs.map(c => h('div', { class: 'notice warn' },
         h('button', { class: 'link', onclick: () => openFact(c.id, after) }, c.text),
         h('div', { class: 'small muted' }, `${c.reason || ''}${c.similarity ? ' · similarity ' + Number(c.similarity).toFixed(2) : ''}`)))] : null,
-      h('h3', null, 'Audit trail'), trail.length ? auditTable(trail, true) : h('div', { class: 'muted small' }, 'No writes recorded for this id.'));
+      trail.length ? null : h('p', { class: 'muted small' }, 'No audit entries you can see for this memory; the history above comes from its stored versions.'));
     const foot = $('.drawer-foot', d.el) || h('div', { class: 'drawer-foot' });
     fill(foot,
       f.valid_to ? null : h('button', { class: 'primary', onclick: () => replaceFact(id, f, after) }, 'Replace with a new version'),
@@ -1167,12 +1221,19 @@ async function viewPeople(main) {
     const teams = h('input', { value: (u.teams || []).join(', ') });
     const company = h('input', { type: 'checkbox', checked: !!u.company });
     const save = h('button', { class: 'primary', type: 'submit' }, 'Save changes');
+    const owned = h('span', { class: 'muted' }, '…');
+    const tokenList = h('div', null, loading('Loading tokens…'));
+    const activity = h('div', null, loading('Loading activity…'));
     const d = drawer(h('div', null, h('div', { class: 'muted small' }, 'Person'), h('b', null, u.username)), [
       h('dl', { class: 'kv' },
         h('dt', null, 'Status'), h('dd', null, personStatus(u)),
         h('dt', null, 'Active tokens'), h('dd', null, num(u.tokens)),
+        h('dt', null, 'Memories owned'), h('dd', null, owned),
         h('dt', null, 'Added'), h('dd', null, when(u.created_at)),
         h('dt', null, 'Changed'), h('dd', null, when(u.updated_at))),
+      h('h3', null, 'Tokens'), tokenList,
+      h('h3', null, 'Recent activity'), activity,
+      h('h3', null, 'Profile'),
       h('form', {
         class: 'form section',
         onsubmit: async (e) => {
@@ -1201,6 +1262,7 @@ async function viewPeople(main) {
       self ? null : u.disabled
         ? h('button', { onclick: () => setDisabled(u, false, d) }, 'Enable')
         : h('button', { class: 'danger', onclick: () => setDisabled(u, true, d) }, 'Disable')));
+    personDetails(u.username, owned, tokenList, activity);
   }
 
   async function setDisabled(u, disabled, d) {
@@ -1259,6 +1321,30 @@ async function viewPeople(main) {
   load();
 }
 
+/* What a person can use, owns and did: their tokens, how many current
+   memories they own and their latest audit entries (any action name). */
+async function personDetails(name, owned, tokenList, activity) {
+  const [tokens, count, trail] = await Promise.all([
+    api('/v1/admin/tokens').then(r => r.tokens || [], e => e),
+    cypher('MATCH (f:Fact) WHERE f.owner = $name RETURN count(f) AS n', { name }).then(r => r.objs[0] ? r.objs[0].n : 0, e => e),
+    audit({ actor: name, limit: 20 }).catch(e => e),
+  ]);
+  fill(owned, count instanceof Error ? '–' : h('a', { href: '#/memories?owner=' + encodeURIComponent(name) }, num(count)));
+  if (tokens instanceof Error) fill(tokenList, h('div', { class: 'muted small' }, tokens.status === 409 ? tokens.message : 'Tokens could not be listed.'));
+  else {
+    const mine = tokens.filter(t => t.principal === name || t.owner === name)
+      .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    fill(tokenList, mine.length ? h('ul', { class: 'plain' }, mine.map(t => h('li', null,
+      h('b', null, t.name), t.principal !== name ? h('span', { class: 'muted' }, ' acts as ' + t.principal) : null,
+      h('span', { class: 'muted small' }, ' · created ' + when(t.created_at)),
+      t.admin ? [' ', badge('admin', 'bad')] : null))) : h('div', { class: 'muted small' }, 'No active tokens.'));
+  }
+  if (trail instanceof Error) { fill(activity, errorBox(trail)); return; }
+  fill(activity, trail.length ? h('ul', { class: 'timeline' }, trail.map(x => h('li', null,
+    h('div', null, h('b', null, cap(isWrite(x) ? 'wrote' : actionLabel(x.action))), ' ', auditDetails(x)),
+    h('button', { class: 'link small', title: x.at, onclick: () => openAudit(x) }, when(x.at))))) : h('div', { class: 'muted small' }, 'Nothing recorded for this person yet.'));
+}
+
 /* ---------- Audit ---------- */
 
 const AUDIT_FIELDS = 'id, at, seq, actor, action, maintenance, statement_sha256, idempotency_key, created, updated, deleted, ids_omitted, subject, detail, prev_hash, hash';
@@ -1292,7 +1378,6 @@ function actionBadge(a) { const k = AUDIT_ACTIONS[a]; const el = badge(actionLab
 function hasChanges(x) { return (x.created || []).length + (x.updated || []).length + (x.deleted || []).length > 0 || !!x.ids_omitted; }
 /** A write (it changed stored objects), as opposed to a sign-in, people or alert event. */
 function isWrite(x) { return WRITE_ACTIONS.has(x.action) || (!AUDIT_ACTIONS[x.action] && hasChanges(x)); }
-function clip(t, n) { t = String(t); return t.length > n ? t.slice(0, n - 1) + '…' : t; }
 
 /** Who is looking: administrators and auditors see every entry, anyone else only their own. */
 function auditRole() {
