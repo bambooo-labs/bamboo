@@ -12,6 +12,7 @@
 //! * [`compactor`]  — standalone compactor/GC role
 //! * [`procedures`] — `memory.invalidate`
 //! * [`recall`]     — `memory.recall`, `memory.keyword`, `memory.vector`
+//! * [`whoknows`]   — `org.whoKnows`
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -36,6 +37,7 @@ pub mod recall;
 pub mod reembed;
 pub mod suggest;
 pub mod value;
+pub mod whoknows;
 pub mod writer;
 
 pub use engine::{classify, Engine, QueryRequest, QueryResponse};

@@ -95,6 +95,7 @@ pub enum Procedure {
     OrgRemoveMember,
     OrgTeams,
     OrgMembers,
+    OrgWhoKnows,
 }
 
 impl Procedure {
@@ -115,6 +116,7 @@ impl Procedure {
             "org.removemember" => Some(Procedure::OrgRemoveMember),
             "org.teams" => Some(Procedure::OrgTeams),
             "org.members" => Some(Procedure::OrgMembers),
+            "org.whoknows" => Some(Procedure::OrgWhoKnows),
             _ => None,
         }
     }
@@ -136,6 +138,7 @@ impl Procedure {
             Procedure::OrgRemoveMember => "org.removeMember",
             Procedure::OrgTeams => "org.teams",
             Procedure::OrgMembers => "org.members",
+            Procedure::OrgWhoKnows => "org.whoKnows",
         }
     }
 
@@ -170,6 +173,7 @@ impl Procedure {
             Procedure::OrgRemoveMember => "org.removeMember(principal :: STRING, team :: STRING)",
             Procedure::OrgTeams => "org.teams()",
             Procedure::OrgMembers => "org.members(team = null :: STRING?)",
+            Procedure::OrgWhoKnows => "org.whoKnows(options = {} :: MAP)",
         }
     }
 
@@ -187,6 +191,8 @@ impl Procedure {
                 "valid_from",
                 "valid_to",
                 "confidence",
+                "owner",
+                "created_at",
             ],
             Procedure::Keyword | Procedure::Vector => &["node", "id", "score"],
             Procedure::Invalidate => &["edge", "old", "new", "at"],
@@ -222,6 +228,7 @@ impl Procedure {
                 &["principal", "team", "changed"]
             }
             Procedure::OrgMembers => &["principal", "team"],
+            Procedure::OrgWhoKnows => &["subject", "holder", "kind", "facts", "latest"],
         }
     }
 
@@ -240,10 +247,11 @@ impl Procedure {
             Procedure::OrgAddMember | Procedure::OrgRemoveMember => (2, 2),
             Procedure::OrgTeams => (0, 0),
             Procedure::OrgMembers => (0, 1),
+            Procedure::OrgWhoKnows => (0, 1),
         }
     }
 
-    pub fn all() -> [Procedure; 15] {
+    pub fn all() -> [Procedure; 16] {
         [
             Procedure::Recall,
             Procedure::Keyword,
@@ -260,6 +268,7 @@ impl Procedure {
             Procedure::OrgRemoveMember,
             Procedure::OrgTeams,
             Procedure::OrgMembers,
+            Procedure::OrgWhoKnows,
         ]
     }
 }

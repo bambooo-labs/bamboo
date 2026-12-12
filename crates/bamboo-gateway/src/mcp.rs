@@ -10,12 +10,13 @@
 //! behave the same. The server is stateless: no session id, no server-sent
 //! events.
 
-use crate::context::{recall, RecallCall};
+use crate::context::{recall_named, RecallCall};
 use crate::remember::{remember, RememberCall};
 use crate::service::{Caller, QueryService};
 use crate::suggest::{SuggestItem, MAX_SUGGESTIONS_PER_CALL};
 use bamboo_core::error::BambooError;
 use bamboo_engine::embed::Embedder;
+use bamboo_storage::users::UserStore;
 use serde_json::{json, Value as J};
 
 /// Protocol versions this server speaks, newest first.
@@ -205,9 +206,13 @@ pub fn tools() -> J {
 
 /// Handle one JSON-RPC message (or a batch). Returns `None` when nothing
 /// is to be sent back (notifications and responses).
+///
+/// `people` names the owners of recalled facts (see
+/// [`crate::context::recall_named`]).
 pub async fn handle(
     svc: &dyn QueryService,
     embedder: Option<&dyn Embedder>,
+    people: Option<&UserStore>,
     caller: &Caller,
     msg: J,
 ) -> Option<J> {
@@ -217,7 +222,7 @@ pub async fn handle(
         }
         let mut out = Vec::new();
         for m in items {
-            if let Some(r) = Box::pin(handle(svc, embedder, caller, m)).await {
+            if let Some(r) = Box::pin(handle(svc, embedder, people, caller, m)).await {
                 out.push(r);
             }
         }
@@ -269,7 +274,7 @@ pub async fn handle(
         "tools/call" => {
             let name = params.get("name").and_then(J::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match call_tool(svc, embedder, caller, name, &args).await {
+            match call_tool(svc, embedder, people, caller, name, &args).await {
                 Ok(r) => rpc_result(id, r),
                 Err(ToolError::Protocol(m)) => rpc_error(id, INVALID_PARAMS, m),
                 Err(ToolError::Failed(m)) => rpc_result(
@@ -311,6 +316,7 @@ fn str_arg(args: &J, k: &str) -> Result<Option<String>, ToolError> {
 async fn call_tool(
     svc: &dyn QueryService,
     embedder: Option<&dyn Embedder>,
+    people: Option<&UserStore>,
     caller: &Caller,
     name: &str,
     args: &J,
@@ -422,7 +428,7 @@ async fn call_tool(
                     }
                 },
             };
-            let r = recall(
+            let r = recall_named(
                 svc,
                 caller,
                 RecallCall {
@@ -431,6 +437,7 @@ async fn call_tool(
                     as_of: str_arg(args, "as_of")?,
                     ..RecallCall::default()
                 },
+                people,
             )
             .await?;
             let mut text = r.context.clone();
@@ -542,7 +549,7 @@ mod tests {
     }
 
     async fn ask(msg: J) -> Option<J> {
-        handle(&Down, None, &caller(), msg).await
+        handle(&Down, None, None, &caller(), msg).await
     }
 
     async fn call(name: &str, args: J) -> J {

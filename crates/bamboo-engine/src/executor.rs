@@ -1388,6 +1388,7 @@ impl<'a> Executor<'a> {
                 | Procedure::OrgRemoveMember
                 | Procedure::OrgTeams
                 | Procedure::OrgMembers => self.call_org(proc, &a, guard).await?,
+                Procedure::OrgWhoKnows => self.call_who_knows(&a, guard).await?,
             };
             for res in results {
                 let mut nr = r.clone();
@@ -1518,6 +1519,11 @@ impl<'a> Executor<'a> {
                         .unwrap_or(RtValue::Null),
                 );
                 m.insert("confidence", RtValue::Float(h.record.confidence));
+                m.insert("owner", RtValue::Str(h.record.owner.clone()));
+                m.insert(
+                    "created_at",
+                    RtValue::Str(format_micros(h.record.created_at)),
+                );
                 m.insert("fact", RtValue::Node(Arc::new(h.record)));
                 m
             })
@@ -1789,6 +1795,38 @@ impl<'a> Executor<'a> {
 
     /// `memory.audit(options)`: committed writes visible to the caller
     /// (every write for an administrator, otherwise their own), newest first.
+    /// `org.whoKnows`: people and teams against subjects, over what the
+    /// caller can see (see [`crate::whoknows`]).
+    async fn call_who_knows(
+        &mut self,
+        a: &[RtValue],
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        use crate::whoknows::{who_knows, WhoKnowsOptions};
+        let val = match a.first() {
+            None => Value::Null,
+            Some(v) => v
+                .to_value()
+                .ok_or_else(|| type_err("org.whoKnows options must be a map"))?,
+        };
+        let opts = WhoKnowsOptions::from_value(&val)?;
+        let temporal = self.temporal_for(guard, opts.as_of);
+        let kv = self.kv();
+        Ok(who_knows(&kv, &guard.scope, temporal, &opts)
+            .await?
+            .into_iter()
+            .map(|r| {
+                BTreeMap::from([
+                    ("subject", RtValue::Str(r.subject)),
+                    ("holder", RtValue::Str(r.holder)),
+                    ("kind", RtValue::Str(r.kind.as_str().into())),
+                    ("facts", RtValue::Int(i64::try_from(r.facts).unwrap_or(i64::MAX))),
+                    ("latest", RtValue::Str(format_micros(r.latest))),
+                ])
+            })
+            .collect())
+    }
+
     async fn call_audit(
         &mut self,
         a: &[RtValue],

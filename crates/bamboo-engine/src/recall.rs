@@ -366,6 +366,11 @@ impl RecallHit {
             Value::List(self.sources.iter().cloned().map(Value::String).collect()),
         );
         m.insert("tokens".into(), Value::Int(self.tokens as i64));
+        m.insert("owner".into(), Value::String(self.record.owner.clone()));
+        m.insert(
+            "created_at".into(),
+            Value::String(format_micros(self.record.created_at)),
+        );
         Value::Map(m)
     }
 }

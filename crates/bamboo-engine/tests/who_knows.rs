@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: Elastic-2.0
+//! Attribution and the who-knows-what map: `memory.recall` yields each
+//! fact's owner and write time, and `org.whoKnows` counts, per subject, the
+//! memories each person and team holds, over what the caller can see only.
+
+use bamboo_core::config::BambooConfig;
+use bamboo_core::error::{BambooError, Result};
+use bamboo_core::model::Value;
+use bamboo_core::{Role, ScopeSet};
+use bamboo_engine::writer::WriterIdentity;
+use bamboo_engine::{Engine, QueryRequest, QueryResponse};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+async fn engine() -> Engine {
+    let cfg = BambooConfig::in_memory();
+    Engine::open_writers(
+        Arc::new(slatedb::object_store::memory::InMemory::new()),
+        &cfg,
+        None,
+        WriterIdentity {
+            holder: "w".into(),
+            endpoint: String::new(),
+            lease_wait: Duration::from_secs(5),
+        },
+        &cfg.engine.partitions,
+    )
+    .await
+    .unwrap()
+}
+
+async fn run(e: &Engine, who: &ScopeSet, q: &str, params: &[(&str, Value)]) -> Result<QueryResponse> {
+    e.execute(
+        who,
+        QueryRequest {
+            query: q.into(),
+            params: params
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            ..QueryRequest::default()
+        },
+    )
+    .await
+}
+
+fn s(v: &str) -> Value {
+    Value::String(v.into())
+}
+
+/// Write one fact about `subjects` as `who`, the way `/v1/remember` does.
+async fn remember(e: &Engine, who: &ScopeSet, text: &str, vis: &str, subjects: &[&str]) {
+    let mut q = String::new();
+    let mut p = vec![("t", s(text)), ("v", s(vis))];
+    let names: Vec<String> = (0..subjects.len()).map(|i| format!("a{i}")).collect();
+    for n in &names {
+        q.push_str(&format!(
+            "MERGE ({n}:Entity {{name: ${n}}}) ON CREATE SET {n}.visibility = $v "
+        ));
+    }
+    q.push_str("CREATE (f:Fact {text: $t, visibility: $v})");
+    for n in &names {
+        q.push_str(&format!(", (f)-[:ABOUT]->({n})"));
+    }
+    q.push_str(" RETURN id(f)");
+    for (n, sub) in names.iter().zip(subjects) {
+        p.push((n.as_str(), s(sub)));
+    }
+    run(e, who, &q, &p).await.unwrap();
+}
+
+fn ana() -> ScopeSet {
+    ScopeSet::new("ana").with_team("ops").with_company()
+}
+fn ben() -> ScopeSet {
+    ScopeSet::new("ben").with_company()
+}
+fn cara() -> ScopeSet {
+    ScopeSet::new("cara").with_team("ops").with_company()
+}
+
+/// ana, ben and cara write; see the module docs for who can see what.
+async fn seeded() -> Engine {
+    let e = engine().await;
+    remember(&e, &ana(), "vault rotates keys nightly", "company", &["vault", "checkout-api"]).await;
+    remember(&e, &ben(), "vault tokens last one hour", "company", &["vault"]).await;
+    remember(&e, &ana(), "vault unseal keys sit with ops", "team:ops", &["vault"]).await;
+    remember(&e, &cara(), "checkout-api pages ops on 504s", "team:ops", &["checkout-api"]).await;
+    remember(&e, &ana(), "vault root token is in my drawer", "private", &["vault"]).await;
+    remember(&e, &ana(), "payroll runs on the 25th", "private", &["payroll"]).await;
+    e
+}
+
+/// `(subject, kind, holder, facts)` rows of `org.whoKnows(opts)`.
+async fn who_knows(
+    e: &Engine,
+    who: &ScopeSet,
+    opts: &str,
+    p: &[(&str, Value)],
+) -> Result<Vec<(String, String, String, i64)>> {
+    let r = run(
+        e,
+        who,
+        &format!("CALL org.whoKnows({opts}) YIELD subject, kind, holder, facts, latest RETURN subject, kind, holder, facts, latest"),
+        p,
+    )
+    .await?;
+    let mut out: Vec<_> = r
+        .rows
+        .iter()
+        .map(|row| {
+            assert!(row[4].as_str().is_some_and(|t| t.ends_with('Z')), "{row:?}");
+            (
+                row[0].as_str().unwrap().to_string(),
+                row[1].as_str().unwrap().to_string(),
+                row[2].as_str().unwrap().to_string(),
+                row[3].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
+fn rows(list: &[(&str, &str, &str, i64)]) -> Vec<(String, String, String, i64)> {
+    let mut v: Vec<_> = list
+        .iter()
+        .map(|(a, b, c, d)| (a.to_string(), b.to_string(), c.to_string(), *d))
+        .collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn who_knows_counts_only_what_the_caller_can_see() {
+    let e = seeded().await;
+    // ben sees the two company facts and nothing of ana's private or team
+    // memories: no `payroll` row, and ana counts once for vault.
+    assert_eq!(
+        who_knows(&e, &ben(), "", &[]).await.unwrap(),
+        rows(&[
+            ("checkout-api", "person", "ana", 1),
+            ("vault", "person", "ana", 1),
+            ("vault", "person", "ben", 1),
+        ])
+    );
+    // cara also sees what was shared with ops.
+    assert_eq!(
+        who_knows(&e, &cara(), "", &[]).await.unwrap(),
+        rows(&[
+            ("checkout-api", "person", "ana", 1),
+            ("checkout-api", "person", "cara", 1),
+            ("checkout-api", "team", "ops", 1),
+            ("vault", "person", "ana", 2),
+            ("vault", "person", "ben", 1),
+            ("vault", "team", "ops", 1),
+        ])
+    );
+    // ana sees her own private memories too.
+    assert_eq!(
+        who_knows(&e, &ana(), "", &[]).await.unwrap(),
+        rows(&[
+            ("checkout-api", "person", "ana", 1),
+            ("checkout-api", "person", "cara", 1),
+            ("checkout-api", "team", "ops", 1),
+            ("payroll", "person", "ana", 1),
+            ("vault", "person", "ana", 3),
+            ("vault", "person", "ben", 1),
+            ("vault", "team", "ops", 1),
+        ])
+    );
+    // An administrator sees everything, like any other read.
+    let all = who_knows(&e, &ScopeSet::admin("root"), "", &[]).await.unwrap();
+    assert_eq!(all, who_knows(&e, &ana(), "", &[]).await.unwrap());
+}
+
+#[tokio::test]
+async fn who_knows_filters_and_limits() {
+    let e = seeded().await;
+    let m = |pairs: &[(&str, Value)]| {
+        Value::Map(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect::<BTreeMap<_, _>>(),
+        )
+    };
+    let by_subject = who_knows(&e, &ana(), "$o", &[("o", m(&[("subject", s("VAU"))]))])
+        .await
+        .unwrap();
+    assert!(by_subject.iter().all(|r| r.0 == "vault") && by_subject.len() == 3);
+    assert_eq!(
+        who_knows(&e, &ana(), "$o", &[("o", m(&[("team", s("ops"))]))])
+            .await
+            .unwrap(),
+        rows(&[
+            ("checkout-api", "person", "cara", 1),
+            ("checkout-api", "team", "ops", 1),
+            ("vault", "person", "ana", 1),
+            ("vault", "team", "ops", 1),
+        ])
+    );
+    // ben cannot reach the ops team's memories by naming the team.
+    assert!(who_knows(&e, &ben(), "$o", &[("o", m(&[("team", s("ops"))]))])
+        .await
+        .unwrap()
+        .is_empty());
+    // Nor ana's private subject by naming it.
+    assert!(who_knows(&e, &ben(), "$o", &[("o", m(&[("subject", s("payroll"))]))])
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        who_knows(&e, &ana(), "$o", &[("o", m(&[("person", s("ben"))]))])
+            .await
+            .unwrap(),
+        rows(&[("vault", "person", "ben", 1)])
+    );
+    // Rows come most facts first; `limit` keeps the top ones.
+    let top = run(
+        &e,
+        &ana(),
+        "CALL org.whoKnows({limit: 1}) YIELD subject, holder, facts RETURN subject, holder, facts",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(top.rows, vec![vec![json!("vault"), json!("ana"), json!(3)]]);
+    for bad in ["{limit: 0}", "{limit: 5000}", "{colour: 'red'}", "'vault'"] {
+        let r = run(&e, &ana(), &format!("CALL org.whoKnows({bad}) YIELD subject RETURN subject"), &[]).await;
+        assert!(matches!(r, Err(BambooError::InvalidArgument(_))), "{bad}: {r:?}");
+    }
+}
+
+#[tokio::test]
+async fn who_knows_skips_closed_memories() {
+    let e = seeded().await;
+    // ben's vault fact is replaced: it no longer counts as current knowledge.
+    let old = run(
+        &e,
+        &ben(),
+        "MATCH (f:Fact) WHERE f.owner = 'ben' RETURN id(f)",
+        &[],
+    )
+    .await
+    .unwrap();
+    let old = old.rows[0][0].as_str().unwrap().to_string();
+    run(
+        &e,
+        &ben(),
+        "CREATE (f:Fact {text: 'vault tokens last two hours', visibility: 'company'}) WITH f CALL memory.invalidate($old, f) YIELD edge RETURN id(f)",
+        &[("old", s(&old))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        who_knows(&e, &ben(), "", &[]).await.unwrap(),
+        rows(&[
+            ("checkout-api", "person", "ana", 1),
+            ("vault", "person", "ana", 1),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn who_knows_follows_roles() {
+    let e = seeded().await;
+    let mut ro = ScopeSet::new("rex").with_company();
+    Role::ReadOnly.apply(&mut ro);
+    assert_eq!(
+        who_knows(&e, &ro, "", &[]).await.unwrap(),
+        who_knows(&e, &ben(), "", &[]).await.unwrap(),
+        "read-only callers see what their scopes allow"
+    );
+    let mut member = ScopeSet::new("mo").with_company();
+    Role::Member.apply(&mut member);
+    assert_eq!(
+        who_knows(&e, &member, "", &[]).await.unwrap(),
+        who_knows(&e, &ben(), "", &[]).await.unwrap(),
+    );
+    let mut auditor = ScopeSet::new("aud").with_company();
+    Role::Auditor.apply(&mut auditor);
+    let r = who_knows(&e, &auditor, "", &[]).await;
+    assert!(matches!(r, Err(BambooError::Forbidden(_))), "{r:?}");
+    // As for every other memory read.
+    let r = run(&e, &auditor, "CALL memory.recall('vault') YIELD id RETURN id", &[]).await;
+    assert!(matches!(r, Err(BambooError::Forbidden(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn recall_names_the_owner_and_time() {
+    let e = seeded().await;
+    let q = "CALL memory.recall('vault keys token', null, {}) YIELD text, owner, created_at, valid_from RETURN text, owner, created_at, valid_from";
+    let r = run(&e, &ben(), q, &[]).await.unwrap();
+    let got: Vec<(&str, &str)> = r
+        .rows
+        .iter()
+        .map(|row| (row[0].as_str().unwrap(), row[1].as_str().unwrap()))
+        .collect();
+    assert!(got.contains(&("vault rotates keys nightly", "ana")), "{got:?}");
+    assert!(got.contains(&("vault tokens last one hour", "ben")), "{got:?}");
+    // ana's private and team memories never reach ben.
+    assert!(got.iter().all(|(t, _)| !t.contains("drawer") && !t.contains("unseal")), "{got:?}");
+    for row in &r.rows {
+        let created = row[2].as_str().unwrap();
+        let from = row[3].as_str().unwrap();
+        assert!(created.ends_with('Z') && from.ends_with('Z'), "{row:?}");
+        assert_eq!(created.get(..10), from.get(..10));
+    }
+    // ana gets her own private fact, attributed to her.
+    let r = run(&e, &ana(), q, &[]).await.unwrap();
+    assert!(r
+        .rows
+        .iter()
+        .any(|row| row[0] == json!("vault root token is in my drawer") && row[1] == json!("ana")));
+    // Existing columns are unchanged and still come first in the signature.
+    let cols = bamboo_cypher::Procedure::Recall.columns();
+    assert_eq!(&cols[..4], &["fact", "id", "text", "score"]);
+    assert_eq!(&cols[cols.len() - 2..], &["owner", "created_at"]);
+}

@@ -152,6 +152,9 @@ fn recall_response(r: crate::context::RecallContext) -> pb::RecallResponse {
                 sources: f.sources,
                 via: f.via,
                 tokens: n32(f.tokens),
+                owner: f.owner,
+                owner_name: f.owner_name.unwrap_or_default(),
+                created_at: f.created_at,
             })
             .collect(),
         partitions: r
@@ -287,7 +290,11 @@ impl Bamboo for GrpcService {
                 as_of: (!req.as_of.is_empty()).then_some(req.as_of),
                 min_seq: req.min_seq,
             };
-            crate::context::recall(self.svc.as_ref(), &caller, call).await
+            let people = match &self.auth {
+                GrpcAuth::Users(a) => a.user_store(),
+                GrpcAuth::Internal { .. } => None,
+            };
+            crate::context::recall_named(self.svc.as_ref(), &caller, call, people).await
         }
         .await;
         self.metrics.record(
