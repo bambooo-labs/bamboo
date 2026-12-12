@@ -39,13 +39,20 @@ pub async fn invalidate(
     let at = at.unwrap_or(tx.now);
     let old = get_vertex(tx, &old_id)
         .await?
-        .filter(|v| scope.can_read(&v.visibility, &v.owner))
+        .filter(|v| scope.can_open(v))
         .ok_or_else(|| BambooError::NotFound(format!("vertex {old_id}")))?;
     let new = get_vertex(tx, &new_id)
         .await?
-        .filter(|v| scope.can_read(&v.visibility, &v.owner))
+        .filter(|v| scope.can_open(v))
         .ok_or_else(|| BambooError::NotFound(format!("vertex {new_id}")))?;
-    if !scope.can_supersede(&old.visibility, &old.owner) {
+    // A restricted memory is superseded only by those who may edit it; a
+    // shared one also by people it is shared with for editing.
+    let allowed = if old.is_restricted() {
+        scope.can_edit(&old)
+    } else {
+        scope.can_supersede(&old.visibility, &old.owner) || scope.can_edit(&old)
+    };
+    if !allowed {
         return Err(BambooError::Forbidden(format!(
             "`{}` may not invalidate {old_id}",
             scope.principal
@@ -64,7 +71,7 @@ pub async fn invalidate(
     }
     let mut closed = old.clone();
     closed.valid_to = Some(at);
-    tx.update_vertex(&old, &closed).await?;
+    tx.update_vertex_unstamped(&old, &closed).await?;
     tx.stats.properties_set += 1;
 
     for h in hops(tx, &old_id, Direction::Out, &[], NO_LIMIT).await? {

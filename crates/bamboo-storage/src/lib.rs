@@ -3,6 +3,7 @@
 //! writer leases and the storage conformance suite.
 //!
 //! * [`backend`]     — `file://`, `s3://`, `memory://` object stores
+//! * [`audit_inbox`] — security events waiting for the audit trail
 //! * [`cache`]       — foyer L1 RAM / L2 NVMe `DbCache`
 //! * [`db`]          — SlateDB writer, reader, compactor, GC wrappers
 //! * [`tokens`]      — issued access tokens in `_catalog/tokens/`
@@ -18,6 +19,7 @@
 )]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod audit_inbox;
 pub mod backend;
 pub mod cache;
 pub mod conformance;

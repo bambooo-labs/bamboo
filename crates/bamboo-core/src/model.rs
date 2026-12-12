@@ -180,6 +180,11 @@ pub struct ScopeSet {
     /// Auditors may read the audit trail (every entry) and nothing else.
     #[serde(default)]
     pub auditor: bool,
+    /// Memories shared with this principal by name, and the right each
+    /// share grants. Loaded from the partition for every statement (see
+    /// `bamboo_engine::share`); never taken from a token or a request.
+    #[serde(skip)]
+    pub shared: BTreeMap<ObjectId, ShareRight>,
 }
 
 impl ScopeSet {
@@ -192,6 +197,7 @@ impl ScopeSet {
             inherited: BTreeSet::new(),
             read_only: false,
             auditor: false,
+            shared: BTreeMap::new(),
         }
     }
 
@@ -214,6 +220,7 @@ impl ScopeSet {
             inherited: BTreeSet::new(),
             read_only: false,
             auditor: false,
+            shared: BTreeMap::new(),
         }
     }
 
@@ -254,7 +261,120 @@ impl ScopeSet {
         self.can_modify(visibility, owner)
             || (self.can_read(visibility, owner) && self.can_publish(visibility))
     }
+
+    /// The right a share gives this caller on `id`, if it is shared with them.
+    pub fn share_right(&self, id: &ObjectId) -> Option<ShareRight> {
+        self.shared.get(id).copied()
+    }
+
+    /// May this caller *find* `v` (scans, traversals, recall, keyword and
+    /// vector search, expansion)? Restricted memories are never found,
+    /// whoever asks: they are read only by id ([`Self::can_open`]).
+    pub fn can_find(&self, v: &VertexRecord) -> bool {
+        !v.is_restricted()
+            && (self.can_read(&v.visibility, &v.owner) || self.shared.contains_key(&v.id))
+    }
+
+    /// May this caller read `v` when they name it by id? A restricted
+    /// memory is readable only by its owner and the people it is shared
+    /// with; its visibility and administrator rights do not apply.
+    pub fn can_open(&self, v: &VertexRecord) -> bool {
+        if v.is_restricted() {
+            v.owner == self.principal || self.shared.contains_key(&v.id)
+        } else {
+            self.can_find(v)
+        }
+    }
+
+    /// May this caller change `v`'s content (SET / REMOVE properties and
+    /// labels, `memory.invalidate`)? Its owner, an administrator (not on a
+    /// restricted memory), or someone it is shared with for editing.
+    pub fn can_edit(&self, v: &VertexRecord) -> bool {
+        let edit_share = self.share_right(&v.id) == Some(ShareRight::Edit);
+        if v.is_restricted() {
+            v.owner == self.principal || edit_share
+        } else {
+            self.can_modify(&v.visibility, &v.owner) || edit_share
+        }
+    }
+
+    /// May this caller delete `v` or change its owner or visibility? Its
+    /// owner, or an administrator unless it is restricted.
+    pub fn can_manage(&self, v: &VertexRecord) -> bool {
+        if v.is_restricted() {
+            v.owner == self.principal
+        } else {
+            self.can_modify(&v.visibility, &v.owner)
+        }
+    }
+
+    /// May this caller share `v` with someone? Its owner, someone it is
+    /// shared with for editing, or an administrator unless it is
+    /// restricted (an administrator could otherwise grant themselves a
+    /// restricted memory).
+    pub fn can_share(&self, v: &VertexRecord) -> bool {
+        v.owner == self.principal
+            || self.share_right(&v.id) == Some(ShareRight::Edit)
+            || (self.admin && !v.is_restricted())
+    }
+
+    /// May this caller remove `principal`'s share of `v`? Removing access
+    /// never reveals anything, so administrators may on any memory, and
+    /// anyone may give up their own share.
+    pub fn can_unshare(&self, v: &VertexRecord, principal: &str) -> bool {
+        self.admin
+            || principal == self.principal
+            || v.owner == self.principal
+            || self.share_right(&v.id) == Some(ShareRight::Edit)
+    }
 }
+
+/// What a share lets its named person do with a memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareRight {
+    /// Read it (wherever the caller could read a memory of their own).
+    Read,
+    /// Read it, change its content, and share it on.
+    Edit,
+}
+
+impl ShareRight {
+    /// `read` or `edit`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShareRight::Read => "read",
+            ShareRight::Edit => "edit",
+        }
+    }
+
+    /// Parse `read` / `edit` (case-insensitive).
+    pub fn parse(s: &str) -> Result<ShareRight> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read" => Ok(ShareRight::Read),
+            "edit" => Ok(ShareRight::Edit),
+            _ => Err(BambooError::InvalidArgument(format!(
+                "share right must be `read` or `edit`, got `{s}`"
+            ))),
+        }
+    }
+}
+
+/// Value stored for a share (`MB/s/{principal}/{uuid}` and
+/// `MB/g/{uuid}/{principal}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareRecord {
+    pub right: ShareRight,
+    /// Who shared it.
+    pub by: String,
+    pub at: Micros,
+}
+
+/// Reserved property marking a restricted memory (`true`). Set only by
+/// `memory.restrict`; Cypher writes to it are refused. The `:` keeps it
+/// apart from ordinary property names (it is not a bare identifier), so
+/// data written before restriction existed never carries it.
+pub const RESTRICTED_PROPERTY: &str = "bamboo:restricted";
 
 /// A person's role, mapped onto a [`ScopeSet`] by [`Role::apply`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -355,6 +475,15 @@ impl VertexRecord {
 
     pub fn text(&self) -> Option<&str> {
         self.properties.get("text").and_then(Value::as_str)
+    }
+
+    /// Is this a restricted memory (readable only by id, by its owner and
+    /// the people it is shared with)?
+    pub fn is_restricted(&self) -> bool {
+        matches!(
+            self.properties.get(RESTRICTED_PROPERTY),
+            Some(Value::Bool(true))
+        )
     }
 }
 
@@ -616,10 +745,167 @@ pub struct AuditRecord {
     pub relationships_created: u64,
     pub relationships_deleted: u64,
     pub properties_set: u64,
+    /// Who or what a security event is about (a username, a token id).
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// A short description of a security event or alert. Never a secret.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// [`hash`](Self::hash) of the entry before this one in the partition's
+    /// trail (`None` for the first entry, and for entries written before
+    /// the trail was chained).
+    #[serde(default)]
+    pub prev_hash: Option<String>,
+    /// SHA-256 (hex) of `prev_hash` and this entry, so changing, removing
+    /// or inserting an entry breaks the chain (`memory.audit_verify`).
+    /// `None` for entries written before the trail was chained.
+    #[serde(default)]
+    pub hash: Option<String>,
+}
+
+/// Marker byte in front of an [`AuditRecord`] stored with the chain fields.
+/// Older entries start with the length of their id string (36), so the two
+/// encodings cannot be confused.
+pub const AUDIT_FORMAT_CHAINED: u8 = 0xA2;
+
+/// The [`AuditRecord`] layout before security events and the hash chain.
+#[derive(Deserialize)]
+struct AuditRecordV1 {
+    id: crate::ObjectId,
+    seq: u64,
+    at: Micros,
+    actor: String,
+    action: String,
+    maintenance: bool,
+    statement_sha256: Option<String>,
+    idempotency_key: Option<String>,
+    created: Vec<crate::ObjectId>,
+    updated: Vec<crate::ObjectId>,
+    deleted: Vec<crate::ObjectId>,
+    ids_omitted: u64,
+    nodes_created: u64,
+    nodes_deleted: u64,
+    relationships_created: u64,
+    relationships_deleted: u64,
+    properties_set: u64,
+}
+
+/// Encode an [`AuditRecord`] for `AU/t/` (current layout, with its marker).
+pub fn encode_audit(r: &AuditRecord) -> Result<Vec<u8>> {
+    let mut out = vec![AUDIT_FORMAT_CHAINED];
+    out.extend(bincode::serialize(r)?);
+    Ok(out)
+}
+
+/// Decode an `AU/t/` value in either layout.
+pub fn decode_audit(b: &[u8]) -> Result<AuditRecord> {
+    if let Some((&AUDIT_FORMAT_CHAINED, rest)) = b.split_first() {
+        return Ok(bincode::deserialize(rest)?);
+    }
+    let v: AuditRecordV1 = bincode::deserialize(b)?;
+    Ok(AuditRecord {
+        id: v.id,
+        seq: v.seq,
+        at: v.at,
+        actor: v.actor,
+        action: v.action,
+        maintenance: v.maintenance,
+        statement_sha256: v.statement_sha256,
+        idempotency_key: v.idempotency_key,
+        created: v.created,
+        updated: v.updated,
+        deleted: v.deleted,
+        ids_omitted: v.ids_omitted,
+        nodes_created: v.nodes_created,
+        nodes_deleted: v.nodes_deleted,
+        relationships_created: v.relationships_created,
+        relationships_deleted: v.relationships_deleted,
+        properties_set: v.properties_set,
+        subject: None,
+        detail: None,
+        prev_hash: None,
+        hash: None,
+    })
 }
 
 /// Most object ids listed in one [`AuditRecord`].
 pub const AUDIT_MAX_IDS: usize = 10_000;
+
+/// A security event (sign-in, account or token change, alert) reported by
+/// a gateway, reader or the CLI. Events are dropped into the bucket's audit
+/// inbox (`_catalog/audit-inbox/`) without the writer lease, and the writer
+/// of the home partition folds them into its audit trail as ordinary
+/// entries (`maintenance` false).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEvent {
+    /// Who did it: a username, a token's principal, or `system`.
+    pub actor: String,
+    /// What happened: `sign_in`, `sign_in_failed`, `lockout`, `user_added`,
+    /// `token_created`, `alert`, ...
+    pub action: String,
+    /// Who or what it is about: a username, a token id, an address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// A short, human-readable description. Never a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// When it happened.
+    pub at: Micros,
+}
+
+/// Longest `actor`, `action` and `subject` kept in an [`AuditEvent`].
+pub const AUDIT_EVENT_MAX_NAME: usize = 256;
+/// Longest `detail` kept in an [`AuditEvent`].
+pub const AUDIT_EVENT_MAX_DETAIL: usize = 1024;
+
+fn clip(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+}
+
+impl AuditEvent {
+    /// An event that happened now.
+    pub fn new(actor: impl Into<String>, action: impl Into<String>) -> Self {
+        AuditEvent {
+            actor: actor.into(),
+            action: action.into(),
+            subject: None,
+            detail: None,
+            at: now_micros(),
+        }
+    }
+
+    /// Set the subject.
+    pub fn subject(mut self, s: impl Into<String>) -> Self {
+        self.subject = Some(s.into());
+        self
+    }
+
+    /// Set the detail.
+    pub fn detail(mut self, d: impl Into<String>) -> Self {
+        self.detail = Some(d.into());
+        self
+    }
+
+    /// Cut over-long fields to [`AUDIT_EVENT_MAX_NAME`] and
+    /// [`AUDIT_EVENT_MAX_DETAIL`] bytes (at a character boundary).
+    pub fn clipped(mut self) -> Self {
+        clip(&mut self.actor, AUDIT_EVENT_MAX_NAME);
+        clip(&mut self.action, AUDIT_EVENT_MAX_NAME);
+        if let Some(s) = &mut self.subject {
+            clip(s, AUDIT_EVENT_MAX_NAME);
+        }
+        if let Some(d) = &mut self.detail {
+            clip(d, AUDIT_EVENT_MAX_DETAIL);
+        }
+        self
+    }
+}
 
 /// One trained version of the IVF vector index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -821,5 +1107,76 @@ mod tests {
     fn rfc3339_round_trip() {
         let m = parse_rfc3339("2026-11-19T14:30:00Z").unwrap();
         assert_eq!(format_micros(m), "2026-11-19T14:30:00Z");
+    }
+
+    #[test]
+    fn audit_records_old_and_new_layouts() {
+        #[derive(Serialize)]
+        struct V1<'a> {
+            id: crate::ObjectId,
+            seq: u64,
+            at: Micros,
+            actor: &'a str,
+            action: &'a str,
+            maintenance: bool,
+            statement_sha256: Option<String>,
+            idempotency_key: Option<String>,
+            created: Vec<crate::ObjectId>,
+            updated: Vec<crate::ObjectId>,
+            deleted: Vec<crate::ObjectId>,
+            ids_omitted: u64,
+            nodes_created: u64,
+            nodes_deleted: u64,
+            relationships_created: u64,
+            relationships_deleted: u64,
+            properties_set: u64,
+        }
+        let id = crate::ObjectId::new();
+        let old = bincode::serialize(&V1 {
+            id,
+            seq: 7,
+            at: 5,
+            actor: "ana",
+            action: "statement",
+            maintenance: false,
+            statement_sha256: None,
+            idempotency_key: Some("k".into()),
+            created: vec![id],
+            updated: vec![],
+            deleted: vec![],
+            ids_omitted: 0,
+            nodes_created: 1,
+            nodes_deleted: 0,
+            relationships_created: 0,
+            relationships_deleted: 0,
+            properties_set: 2,
+        })
+        .unwrap();
+        assert_ne!(old[0], AUDIT_FORMAT_CHAINED);
+        let r = decode_audit(&old).unwrap();
+        assert_eq!(
+            (r.seq, r.actor.as_str(), r.created.clone()),
+            (7, "ana", vec![id])
+        );
+        assert_eq!((r.hash.clone(), r.subject.clone()), (None, None));
+        let mut n = r.clone();
+        n.subject = Some("ben".into());
+        n.hash = Some("ab".into());
+        let enc = encode_audit(&n).unwrap();
+        assert_eq!(enc[0], AUDIT_FORMAT_CHAINED);
+        assert_eq!(decode_audit(&enc).unwrap(), n);
+        assert!(decode_audit(&[AUDIT_FORMAT_CHAINED, 1]).is_err());
+    }
+
+    #[test]
+    fn audit_events_as_json() {
+        let e = AuditEvent::new("ana", "sign_in");
+        let j = serde_json::to_value(&e).unwrap();
+        assert!(j.get("subject").is_none() && j.get("detail").is_none());
+        let e = e.subject("ana").detail("console");
+        let back: AuditEvent = serde_json::from_str(&serde_json::to_string(&e).unwrap()).unwrap();
+        assert_eq!(back, e);
+        let c = AuditEvent::new("x", "y").subject("ü".repeat(200)).clipped();
+        assert!(c.subject.unwrap().len() <= AUDIT_EVENT_MAX_NAME);
     }
 }

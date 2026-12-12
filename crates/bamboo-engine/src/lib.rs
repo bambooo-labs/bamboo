@@ -12,6 +12,7 @@
 //! * [`compactor`]  — standalone compactor/GC role
 //! * [`procedures`] — `memory.invalidate`
 //! * [`recall`]     — `memory.recall`, `memory.keyword`, `memory.vector`
+//! * [`share`]      — sharing with named people, restricted memories
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -35,6 +36,7 @@ pub mod procedures;
 pub mod reader;
 pub mod recall;
 pub mod reembed;
+pub mod share;
 pub mod suggest;
 pub mod value;
 pub mod writer;

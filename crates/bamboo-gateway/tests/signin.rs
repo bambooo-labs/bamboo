@@ -714,3 +714,252 @@ async fn registrations_are_rate_limited_per_address() {
     );
     engine.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_person_connects_an_agent_with_a_password() {
+    use bamboo_storage::users::{NewUser, UserChange, UserStore};
+    const FORM: Option<&str> = Some("application/x-www-form-urlencoded");
+    const JSON: Option<&str> = Some("application/json");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (engine, c) = engine(&store).await;
+    let app = app(state(&store, engine.clone(), &c, true));
+    let users = UserStore::new(store.clone());
+    users
+        .create(NewUser {
+            username: "ana".into(),
+            role: bamboo_core::Role::ReadOnly,
+            teams: vec!["sre".into()],
+            password: "correct horse battery".into(),
+            ..NewUser::default()
+        })
+        .await
+        .unwrap();
+
+    let cb = "https://chatgpt.com/connector/oauth/cb";
+    let reg = send(
+        &app,
+        "POST",
+        "/oauth/register",
+        JSON,
+        json!({"client_name": "ChatGPT", "redirect_uris": [cb]}).to_string(),
+        None,
+    )
+    .await;
+    let client_id = reg.json()["client_id"].as_str().unwrap().to_string();
+    let challenge = pkce_challenge(VERIFIER);
+    let base = [
+        ("response_type", "code"),
+        ("client_id", client_id.as_str()),
+        ("redirect_uri", cb),
+        ("state", "xyz"),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("scope", "memory"),
+    ];
+    let page = send(
+        &app,
+        "GET",
+        &format!("/oauth/authorize?{}", form(&base)),
+        None,
+        String::new(),
+        None,
+    )
+    .await;
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body.contains("name=\"username\"") && page.body.contains("name=\"password\""),
+        "the page offers password sign-in"
+    );
+    assert!(page.body.contains("name=\"token\""), "tokens still work");
+
+    let submit = |username: &str, password: &str| {
+        let mut pairs = base.to_vec();
+        pairs.extend([
+            ("username", username),
+            ("password", password),
+            ("action", "allow"),
+        ]);
+        form(&pairs)
+    };
+    for (who, pw) in [
+        ("ana", "wrong password!!"),
+        ("nobody", "correct horse battery"),
+    ] {
+        let r = send(
+            &app,
+            "POST",
+            "/oauth/authorize",
+            FORM,
+            submit(who, pw),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 401, "{who}");
+        assert!(r.body.contains("wrong username or password"), "{}", r.body);
+        assert!(!r.body.contains(pw), "the password is never echoed");
+    }
+
+    let ok = send(
+        &app,
+        "POST",
+        "/oauth/authorize",
+        FORM,
+        submit("ana", "correct horse battery"),
+        None,
+    )
+    .await;
+    assert_eq!(ok.status, 302, "{}", ok.body);
+    let code = query_param(&ok.location(), "code").unwrap();
+    let t = send(
+        &app,
+        "POST",
+        "/oauth/token",
+        FORM,
+        form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", &client_id),
+            ("redirect_uri", cb),
+            ("code_verifier", VERIFIER),
+        ]),
+        None,
+    )
+    .await;
+    assert_eq!(t.status, 200, "{}", t.body);
+    let access = t.json()["access_token"].as_str().unwrap().to_string();
+
+    // The token is Ana's: her principal, teams and read-only role.
+    let me = send(
+        &app,
+        "GET",
+        "/v1/auth/me",
+        None,
+        String::new(),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(me.status, 200, "{}", me.body);
+    assert_eq!(me.json()["principal"], "ana");
+    assert_eq!(me.json()["teams"], json!(["sre"]));
+    assert_eq!(me.json()["role"], "read-only");
+    let rec = TokenStore::new(store.clone())
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.principal == "ana")
+        .unwrap();
+    assert_eq!(rec.owner.as_deref(), Some("ana"));
+
+    // Disabling Ana stops the agent's token.
+    users
+        .change(
+            "ana",
+            &UserChange {
+                disabled: Some(true),
+                ..UserChange::default()
+            },
+        )
+        .await
+        .unwrap();
+    let me = send(
+        &app,
+        "GET",
+        "/v1/auth/me",
+        None,
+        String::new(),
+        Some(&access),
+    )
+    .await;
+    assert_eq!(me.status, 401, "{}", me.body);
+    // …and so does connecting another agent with her password.
+    let r = send(
+        &app,
+        "POST",
+        "/oauth/authorize",
+        FORM,
+        submit("ana", "correct horse battery"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 401, "{}", r.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_password_sign_in_locks_out_and_limits_each_address() {
+    use bamboo_storage::users::{NewUser, UserStore};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (engine, c) = engine(&store).await;
+    let app = app(state(&store, engine.clone(), &c, true));
+    for name in ["ana", "ben"] {
+        UserStore::new(store.clone())
+            .create(NewUser {
+                username: name.into(),
+                password: "correct horse battery".into(),
+                ..NewUser::default()
+            })
+            .await
+            .unwrap();
+    }
+    let cb = "https://app.example/cb";
+    let reg = send(
+        &app,
+        "POST",
+        "/oauth/register",
+        Some("application/json"),
+        json!({"client_name": "App", "redirect_uris": [cb]}).to_string(),
+        None,
+    )
+    .await;
+    let client_id = reg.json()["client_id"].as_str().unwrap().to_string();
+    let challenge = pkce_challenge(VERIFIER);
+    let attempt = |ip: &str, user: &str, password: &str| {
+        let body = form(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", cb),
+            ("state", "s"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("username", user),
+            ("password", password),
+            ("action", "allow"),
+        ]);
+        let mut req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/oauth/authorize")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+            .unwrap();
+        let addr: std::net::SocketAddr = format!("{ip}:5000").parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(addr));
+        let app = app.clone();
+        async move { app.oneshot(req).await.unwrap().status().as_u16() }
+    };
+    // Five failed attempts lock Ana's account: then even her password is
+    // refused, with the same answer.
+    for i in 0..5 {
+        let ip = format!("198.51.100.{i}");
+        assert_eq!(attempt(&ip, "ana", "not her password").await, 401);
+    }
+    assert_eq!(
+        attempt("198.51.100.9", "ana", "correct horse battery").await,
+        401,
+        "locked"
+    );
+    // One address gets a burst of attempts, then 429, whoever they are for.
+    let mut codes = Vec::new();
+    for _ in 0..12 {
+        codes.push(attempt("203.0.113.5", "nobody", "x").await);
+    }
+    assert!(codes.contains(&429), "{codes:?}");
+    assert_eq!(codes[0], 401);
+    // Another address and account are unaffected.
+    assert_eq!(
+        attempt("192.0.2.7", "ben", "correct horse battery").await,
+        302,
+        "ben signs in"
+    );
+    engine.close().await.unwrap();
+}

@@ -76,6 +76,8 @@ pub struct CommitOutcome {
 struct WriterState {
     schema: Schema,
     last_seq: u64,
+    /// Hash of the newest audit entry, which the next one points back to.
+    audit_head: Option<String>,
 }
 
 /// An open statement holding the writer mutex.
@@ -248,6 +250,7 @@ impl PartitionWriter {
             .await
             .map_err(map_slate_err)?;
         handle.await_durable().await.map_err(map_slate_err)?;
+        let audit_head = crate::audit::head(db.as_ref()).await?;
         Ok(Arc::new(PartitionWriter {
             partition: partition.to_string(),
             db,
@@ -255,6 +258,7 @@ impl PartitionWriter {
             state: Arc::new(Mutex::new(WriterState {
                 schema,
                 last_seq: handle.seqnum(),
+                audit_head,
             })),
             cfg: cfg.clone(),
             epoch,
@@ -382,6 +386,7 @@ impl PartitionWriter {
         // Visible-commit marker for readers' `min_seq` barrier (same batch, same seq).
         batch.put(Key::CatalogSeq.encode()?, encode_seq(seq));
         let (pending, objects) = tx.into_parts();
+        let mut audit_head = guard.audit_head.clone();
         let audit_entries = crate::audit::entries(
             &pending,
             &objects,
@@ -396,6 +401,7 @@ impl PartitionWriter {
                 relationships_deleted: stats.relationships_deleted,
                 properties_set: stats.properties_set,
             },
+            &mut audit_head,
         )?;
         for (k, v) in &audit_entries {
             batch.put(k, v);
@@ -428,6 +434,7 @@ impl PartitionWriter {
             .map_err(map_slate_err)?;
         guard.last_seq = handle.seqnum();
         guard.schema = schema;
+        guard.audit_head = audit_head;
         drop(guard);
         self.vectors_written
             .fetch_add(vectors_written, std::sync::atomic::Ordering::Relaxed);
@@ -447,6 +454,84 @@ impl PartitionWriter {
             }),
             Err(_) => Err(BambooError::OutcomeUnknown(format!(
                 "commit seq {seq} not durable within {} ms",
+                timeout.as_millis()
+            ))),
+        }
+    }
+
+    /// Commit a batch that only changes the audit trail: the entries
+    /// `build(seq, head)` makes (chained onto the trail's head), deletion
+    /// of `deletes` (retention), and a `TX/` record for each of `marks`, so
+    /// the same inbox event is never taken in twice. Waits for durability.
+    /// Returns the commit's sequence number, or `None` when there was
+    /// nothing to write.
+    pub async fn commit_audit<F>(
+        &self,
+        deletes: &[Vec<u8>],
+        marks: &[IdempotencyKey],
+        build: F,
+    ) -> Result<Option<u64>>
+    where
+        F: FnOnce(u64, Micros, &mut Option<String>) -> Result<Vec<(Vec<u8>, Vec<u8>)>>,
+    {
+        let mut guard = self.state.clone().lock_owned().await;
+        self.check_lease()?;
+        let seq = guard.last_seq + 1;
+        let now = now_micros();
+        let mut head = guard.audit_head.clone();
+        let entries = build(seq, now, &mut head)?;
+        if entries.is_empty() && deletes.is_empty() && marks.is_empty() {
+            return Ok(None);
+        }
+        for k in deletes {
+            if !k.starts_with(bamboo_core::keys::P_AUDIT_TIME)
+                && !k.starts_with(bamboo_core::keys::P_AUDIT_ACTOR)
+            {
+                return Err(BambooError::Internal(
+                    "commit_audit may only delete audit entries".into(),
+                ));
+            }
+        }
+        let mut batch = WriteBatch::new();
+        batch.put(Key::CatalogSeq.encode()?, encode_seq(seq));
+        for (k, v) in &entries {
+            batch.put(k, v);
+        }
+        for k in deletes {
+            batch.delete(k);
+        }
+        let expires_at = now.saturating_add(
+            i64::try_from(self.cfg.tx_ttl_secs)
+                .unwrap_or(i64::MAX / 2_000_000)
+                .saturating_mul(1_000_000),
+        );
+        for k in marks {
+            let rec = TxOutcomeRecord {
+                status: TxStatus::Committed,
+                seq,
+                committed_at: now,
+                expires_at,
+                result_json: "{}".into(),
+            };
+            batch.put(Key::Tx(k.clone()).encode()?, encode_record(&rec)?);
+        }
+        let handle = self
+            .db
+            .write_with_options(batch, &WriteOptions { seqnum: seq })
+            .await
+            .map_err(map_slate_err)?;
+        guard.last_seq = handle.seqnum();
+        guard.audit_head = head;
+        drop(guard);
+        let timeout = Duration::from_millis(self.cfg.durability_timeout_ms.max(1));
+        match tokio::time::timeout(timeout, handle.await_durable()).await {
+            Ok(Ok(())) => Ok(Some(seq)),
+            Ok(Err(e)) => Err(match map_slate_err(e) {
+                BambooError::Fenced(m) => BambooError::Fenced(m),
+                other => BambooError::OutcomeUnknown(other.to_string()),
+            }),
+            Err(_) => Err(BambooError::OutcomeUnknown(format!(
+                "audit commit seq {seq} not durable within {} ms",
                 timeout.as_millis()
             ))),
         }
@@ -486,4 +571,34 @@ pub struct StoredResult {
     pub rows: Vec<Vec<serde_json::Value>>,
     #[serde(default)]
     pub stats: WriteStats,
+    /// Who ran the statement: a replay by anyone else is refused. Absent
+    /// in results stored before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// Restricted memories the statement read: re-checked and reported
+    /// again when the result is replayed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restricted: Vec<String>,
+}
+
+#[cfg(test)]
+mod stored_result_tests {
+    use super::StoredResult;
+
+    #[test]
+    fn results_stored_before_actor_and_restricted_still_decode() {
+        let stats = crate::graph::WriteStats {
+            nodes_created: 1,
+            ..Default::default()
+        };
+        let old =
+            serde_json::json!({"columns": ["id"], "rows": [["x"]], "stats": stats}).to_string();
+        let r: StoredResult = serde_json::from_str(&old).unwrap();
+        assert_eq!(r.columns, vec!["id".to_string()]);
+        assert_eq!(r.stats.nodes_created, 1);
+        assert_eq!(r.actor, None);
+        assert!(r.restricted.is_empty());
+        let j = serde_json::to_string(&r).unwrap();
+        assert!(!j.contains("actor") && !j.contains("restricted"), "{j}");
+    }
 }

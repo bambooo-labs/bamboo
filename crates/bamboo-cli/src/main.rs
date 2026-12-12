@@ -29,6 +29,7 @@ mod settings;
 use anyhow::{bail, Context, Result};
 use bamboo_core::config::{BambooConfig, Exposure};
 use bamboo_core::error::BambooError;
+use bamboo_core::model::AuditEvent;
 use bamboo_engine::writer::WriterIdentity;
 use bamboo_engine::Engine;
 use bamboo_gateway::auth::Authenticator;
@@ -37,6 +38,7 @@ use bamboo_gateway::http::{serve_http, AppState};
 use bamboo_gateway::metrics::Metrics;
 use bamboo_gateway::router::Router;
 use bamboo_gateway::service::EngineService;
+use bamboo_storage::audit_inbox::AuditInbox;
 use bamboo_storage::backend::{build_object_store, StorageBackend};
 use bamboo_storage::cache::{build_db_cache, BuiltCache};
 use clap::{Parser, Subcommand};
@@ -323,6 +325,49 @@ enum Cmd {
     User {
         #[command(subcommand)]
         cmd: UserCmd,
+    },
+    /// Export the audit trail or check its hash chain.
+    Audit {
+        #[command(subcommand)]
+        cmd: AuditCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AuditCmd {
+    /// Write the audit trail as NDJSON (one entry per line, oldest first).
+    Export {
+        #[command(flatten)]
+        src: Source,
+        /// Only entries at or after this time (RFC 3339).
+        #[arg(long)]
+        since: Option<String>,
+        /// Only entries before this time (RFC 3339).
+        #[arg(long)]
+        until: Option<String>,
+        /// Only entries by this principal.
+        #[arg(long)]
+        actor: Option<String>,
+        /// Only entries with this action (statement, sign_in, alert, ...).
+        #[arg(long)]
+        action: Option<String>,
+        /// The partition whose trail to export (default: the first).
+        #[arg(long)]
+        partition: Option<String>,
+        /// Write to this file instead of stdout.
+        #[arg(long, value_name = "FILE")]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Check the hash chain of every partition's trail; fails if one is broken.
+    Verify {
+        #[command(flatten)]
+        src: Source,
+        /// Check only this partition.
+        #[arg(long)]
+        partition: Option<String>,
+        /// Print JSON instead of text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -678,6 +723,11 @@ async fn run_front_ends(
     rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let auth = Arc::new(Authenticator::from_config(&cfg.gateway).with_issued_tokens(store.clone()));
+    // Every front end reports each statement's effect, for bulk-delete alerts.
+    let svc: Arc<dyn bamboo_gateway::QueryService> = Arc::new(bamboo_gateway::audit::Watched::new(
+        svc,
+        auth.audit().clone(),
+    ));
     // Sign-in for remote MCP clients only matters when tokens are required.
     let oauth = (!cfg.gateway.allow_anonymous).then(|| {
         Arc::new(bamboo_gateway::oauth::OAuth::new(
@@ -801,6 +851,7 @@ async fn run(cli: Cli) -> Result<()> {
             );
             let index = engine.spawn_vector_index();
             let consolidation = engine.spawn_consolidation();
+            let audit = engine.spawn_audit(Some(AuditInbox::new(backend.store.clone())));
             let rx = shutdown_channel();
             let res = run_front_ends(
                 &cfg,
@@ -812,7 +863,7 @@ async fn run(cli: Cli) -> Result<()> {
                 rx,
             )
             .await;
-            for t in [index, consolidation].into_iter().flatten() {
+            for t in [index, consolidation, audit].into_iter().flatten() {
                 t.abort();
             }
             engine.close().await?;
@@ -873,8 +924,9 @@ async fn run(cli: Cli) -> Result<()> {
             ));
             let index = engine.spawn_vector_index();
             let consolidation = engine.spawn_consolidation();
+            let audit = engine.spawn_audit(Some(AuditInbox::new(backend.store.clone())));
             let res = serve_engine(&cfg, engine.clone(), "writer", listener, started).await;
-            for t in [index, consolidation].into_iter().flatten() {
+            for t in [index, consolidation, audit].into_iter().flatten() {
                 t.abort();
             }
             res?;
@@ -992,6 +1044,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Token { cmd } => token(cmd).await,
         Cmd::User { cmd } => user(cmd).await,
+        Cmd::Audit { cmd } => audit(cmd).await,
         Cmd::Reembed {
             src,
             partition,
@@ -1646,7 +1699,8 @@ async fn token(cmd: TokenCmd) -> Result<()> {
         | TokenCmd::Revoke { src, .. } => src,
     };
     let cfg = load(src, &Listen::default())?;
-    let store = TokenStore::new(build_object_store(&cfg.storage)?.store);
+    let os = build_object_store(&cfg.storage)?.store;
+    let store = TokenStore::new(os.clone());
     match cmd {
         TokenCmd::Create {
             name,
@@ -1677,6 +1731,13 @@ async fn token(cmd: TokenCmd) -> Result<()> {
                 })
                 .await?;
             let r = &issued.record;
+            record(
+                &os,
+                AuditEvent::new(CLI_ACTOR, "token_created")
+                    .subject(&r.id)
+                    .detail(cli_detail(bamboo_gateway::users::token_detail(r))),
+            )
+            .await;
             eprintln!(
                 "Created token `{}` (id {}) for principal `{}`. It is shown only once; send it as `Authorization: Bearer <token>`.",
                 r.name, r.id, r.principal
@@ -1737,10 +1798,176 @@ async fn token(cmd: TokenCmd) -> Result<()> {
         }
         TokenCmd::Revoke { id_or_name, .. } => {
             let r = store.revoke(&id_or_name).await?;
+            record(
+                &os,
+                AuditEvent::new(CLI_ACTOR, "token_revoked")
+                    .subject(&r.id)
+                    .detail(cli_detail(bamboo_gateway::users::token_detail(&r))),
+            )
+            .await;
             eprintln!(
                 "Revoked token `{}` (id {}); gateways stop accepting it within 30 seconds.",
                 r.name, r.id
             );
+            Ok(())
+        }
+    }
+}
+
+/// Actor of security events recorded by `bamboo token` and `bamboo user`.
+const CLI_ACTOR: &str = "cli";
+
+/// `text`, saying it was done with the CLI and by which local account.
+fn cli_detail(text: String) -> String {
+    match std::env::var("USER").or_else(|_| std::env::var("USERNAME")) {
+        Ok(u) if !u.is_empty() => format!("{text} (bamboo CLI, local user {u})"),
+        _ => format!("{text} (bamboo CLI)"),
+    }
+}
+
+/// Put a security event in the bucket's audit inbox; a failure is a
+/// warning, since the change itself is already made.
+async fn record(os: &Arc<dyn bamboo_storage::object_store::ObjectStore>, ev: AuditEvent) {
+    if let Err(e) = AuditInbox::new(os.clone()).record(&ev).await {
+        warn(format!(
+            "the change was made, but it could not be added to the audit trail: {e}"
+        ));
+    }
+}
+
+/// `bamboo audit export` and `bamboo audit verify`: read the trail through
+/// readers of the bucket (no writer lease needed), as an administrator.
+async fn audit(cmd: AuditCmd) -> Result<()> {
+    use bamboo_gateway::audit::{export_page, ExportQuery};
+    use std::io::Write;
+    let (src, partition) = match &cmd {
+        AuditCmd::Export { src, partition, .. } | AuditCmd::Verify { src, partition, .. } => {
+            (src, partition.clone())
+        }
+    };
+    let cfg = load(src, &Listen::default())?;
+    let parts = match &partition {
+        Some(p) if !cfg.engine.partitions.contains(p) => {
+            bail!("partition `{p}` is not configured in engine.partitions")
+        }
+        Some(p) => vec![p.clone()],
+        None => cfg.engine.partitions.clone(),
+    };
+    let backend = build_object_store(&cfg.storage)?;
+    let engine = Engine::open_readers(
+        backend.store.clone(),
+        &cfg,
+        None,
+        &parts,
+        Duration::from_secs(5),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("cannot open the audit trail: {e}"))?;
+    let svc = EngineService::new(Arc::new(engine), "cli");
+    let caller = bamboo_gateway::Caller {
+        scope: bamboo_core::ScopeSet::admin(CLI_ACTOR),
+        partitions: None,
+    };
+    match cmd {
+        AuditCmd::Export {
+            since,
+            until,
+            actor,
+            action,
+            out,
+            ..
+        } => {
+            let q = ExportQuery {
+                since,
+                until,
+                actor,
+                action,
+                partition: None,
+            };
+            let home = parts.first().cloned().unwrap_or_default();
+            let mut w: Box<dyn Write> = match &out {
+                Some(path) => Box::new(std::io::BufWriter::new(
+                    std::fs::File::create(path)
+                        .with_context(|| format!("cannot create {}", path.display()))?,
+                )),
+                None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
+            };
+            let (mut after, mut n) = (Some(0u64), 0usize);
+            while let Some(a) = after {
+                let (rows, next) = export_page(&svc, &caller, &home, &q, a).await?;
+                for r in rows {
+                    serde_json::to_writer(&mut w, &serde_json::Value::Object(r))?;
+                    w.write_all(b"\n")?;
+                    n += 1;
+                }
+                after = next;
+            }
+            w.flush()?;
+            if let Some(path) = out {
+                eprintln!("Wrote {n} audit entries to {}.", path.display());
+            }
+            Ok(())
+        }
+        AuditCmd::Verify { json, .. } => {
+            let mut reports = Vec::new();
+            let mut broken = false;
+            for p in &parts {
+                let r = bamboo_gateway::QueryService::execute(
+                    &svc,
+                    &caller,
+                    bamboo_gateway::CypherCall {
+                        query: "CALL memory.auditVerify()".into(),
+                        partitions: vec![p.clone()],
+                        ..bamboo_gateway::CypherCall::default()
+                    },
+                )
+                .await?;
+                for row in r.rows {
+                    let m: serde_json::Map<String, serde_json::Value> =
+                        r.columns.iter().cloned().zip(row).collect();
+                    broken |= m.get("ok") != Some(&serde_json::Value::Bool(true));
+                    reports.push(m);
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reports)?);
+            } else {
+                for m in &reports {
+                    let get = |k: &str| m.get(k).cloned().unwrap_or(serde_json::Value::Null);
+                    let text = |k: &str| match get(k) {
+                        serde_json::Value::String(s) => s,
+                        serde_json::Value::Null => "-".into(),
+                        v => v.to_string(),
+                    };
+                    if get("ok") == serde_json::Value::Bool(true) {
+                        println!(
+                            "{}: ok, {} entries ({} chained, {} from before chaining){}; head {}",
+                            text("partition"),
+                            text("entries"),
+                            text("verified"),
+                            text("unchained"),
+                            if get("starts_after_removed") == serde_json::Value::Bool(true) {
+                                ", older entries removed by retention"
+                            } else {
+                                ""
+                            },
+                            text("head"),
+                        );
+                    } else {
+                        println!(
+                            "{}: BROKEN at seq {} (entry {}, {}): {}",
+                            text("partition"),
+                            text("broken_seq"),
+                            text("broken_id"),
+                            text("broken_at"),
+                            text("reason"),
+                        );
+                    }
+                }
+            }
+            if broken {
+                bail!("the audit trail's hash chain is broken");
+            }
             Ok(())
         }
     }
@@ -1780,7 +2007,12 @@ async fn user(cmd: UserCmd) -> Result<()> {
     let os = build_object_store(&cfg.storage)?.store;
     let users = UserStore::new(os.clone());
     let sessions = SessionStore::new(os.clone());
-    let tokens = TokenStore::new(os);
+    let tokens = TokenStore::new(os.clone());
+    let event = |action: &str, subject: &str, detail: String| {
+        AuditEvent::new(CLI_ACTOR, action)
+            .subject(subject)
+            .detail(cli_detail(detail))
+    };
     let switch = |disabled: bool| UserChange {
         disabled: Some(disabled),
         ..UserChange::default()
@@ -1810,6 +2042,15 @@ async fn user(cmd: UserCmd) -> Result<()> {
                     password,
                 })
                 .await?;
+            record(
+                &os,
+                event(
+                    "user_added",
+                    &u.username,
+                    bamboo_gateway::users::user_detail(&u),
+                ),
+            )
+            .await;
             eprintln!(
                 "Added `{}` ({}). They can sign in to the admin console with their username and password.",
                 u.username, u.role
@@ -1856,14 +2097,28 @@ async fn user(cmd: UserCmd) -> Result<()> {
             }
         }
         UserCmd::Disable { name, .. } => {
+            let before = users.get(&name).await?;
             users.change(&name, &switch(true)).await?;
             let ended = sessions.end_all(&name).await?.len();
+            let what = bamboo_gateway::audit::describe_change(before.as_ref(), &switch(true));
+            record(
+                &os,
+                event(
+                    "user_changed",
+                    &name,
+                    format!("{what}; {ended} sessions ended"),
+                ),
+            )
+            .await;
             eprintln!(
                 "Disabled `{name}` and ended {ended} session(s). Their tokens stop working within 30 seconds."
             );
         }
         UserCmd::Enable { name, .. } => {
+            let before = users.get(&name).await?;
             users.change(&name, &switch(false)).await?;
+            let what = bamboo_gateway::audit::describe_change(before.as_ref(), &switch(false));
+            record(&os, event("user_changed", &name, what)).await;
             eprintln!("Enabled `{name}`.");
         }
         UserCmd::ResetPassword {
@@ -1877,6 +2132,15 @@ async fn user(cmd: UserCmd) -> Result<()> {
             let password = read_password(password_stdin)?;
             users.set_password(&name, &password).await?;
             let ended = sessions.end_all(&name).await?.len();
+            record(
+                &os,
+                event(
+                    "password_reset",
+                    &name,
+                    format!("password set, lockout cleared, {ended} sessions ended"),
+                ),
+            )
+            .await;
             eprintln!("Set a new password for `{name}` and ended {ended} session(s).");
         }
         UserCmd::RevokeTokens { name, .. } => {
@@ -1885,7 +2149,14 @@ async fn user(cmd: UserCmd) -> Result<()> {
                 if t.is_active()
                     && (t.owner.as_deref() == Some(name.as_str()) || t.principal == name)
                 {
-                    tokens.revoke(&t.id).await?;
+                    let r = tokens.revoke(&t.id).await?;
+                    record(
+                        &os,
+                        AuditEvent::new(CLI_ACTOR, "token_revoked")
+                            .subject(&r.id)
+                            .detail(cli_detail(bamboo_gateway::users::token_detail(&r))),
+                    )
+                    .await;
                     n += 1;
                 }
             }

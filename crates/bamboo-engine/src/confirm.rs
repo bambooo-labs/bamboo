@@ -16,6 +16,10 @@
 //! `first_at`. Entries live under the memory's id, so a property edit keeps
 //! them; deleting the memory deletes them.
 //!
+//! Restricted memories take no part: they are never compared, confirmed
+//! or listed, and a confirmation that came from a copy which has since been
+//! restricted is left out of the contributors.
+//!
 //! A memory is **stale** when nobody has written or confirmed it within
 //! `[engine.consolidation] stale_after_days`.
 
@@ -62,6 +66,14 @@ pub async fn contributors(kv: &dyn KvRead, v: &VertexRecord) -> Result<Vec<Contr
     {
         let (_, who) = parse_confirm_key(&k)?;
         let r: ConfirmationRecord = decode_record(&val)?;
+        // A confirmation that came from a copy which is now restricted (or
+        // gone) is not shown: it would reveal that the copy exists.
+        if let Some(via) = r.via {
+            match get_vertex(kv, &via).await? {
+                Some(c) if !c.is_restricted() => {}
+                _ => continue,
+            }
+        }
         by.entry(who.clone())
             .and_modify(|c| {
                 c.first_at = c.first_at.min(r.first_at);
@@ -177,10 +189,8 @@ pub struct Confirmed {
 
 /// The current fact `id` if `scope` can read it, with who confirmed it.
 pub async fn of(kv: &dyn KvRead, scope: &ScopeSet, id: &ObjectId) -> Result<Option<Confirmed>> {
-    let Some(v) = get_vertex(kv, id)
-        .await?
-        .filter(|v| scope.can_read(&v.visibility, &v.owner))
-    else {
+    // Restricted memories are never found this way, whoever asks.
+    let Some(v) = get_vertex(kv, id).await?.filter(|v| scope.can_find(v)) else {
         return Ok(None);
     };
     let contributors = contributors(kv, &v).await?;
@@ -218,7 +228,7 @@ pub async fn stale(
         if v.created_at >= cutoff {
             break;
         }
-        if v.valid_to.is_some() || !scope.can_read(&v.visibility, &v.owner) {
+        if v.valid_to.is_some() || !scope.can_find(&v) {
             continue;
         }
         let contributors = contributors(kv, &v).await?;

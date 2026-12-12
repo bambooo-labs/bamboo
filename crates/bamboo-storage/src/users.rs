@@ -466,13 +466,36 @@ impl UserStore {
         self.login_at(username, password, now_micros()).await
     }
 
-    /// [`UserStore::login`] at a given time (tests).
+    /// [`UserStore::login_at`], mapped to the old answer.
     pub async fn login_at(
         &self,
         username: &str,
         password: &str,
         now: Micros,
     ) -> Result<Option<UserRecord>> {
+        Ok(
+            match self.login_checked_at(username, password, now).await? {
+                LoginOutcome::SignedIn(u) => Some(u),
+                LoginOutcome::Refused { .. } => None,
+            },
+        )
+    }
+
+    /// [`UserStore::login`], also saying whether a refused attempt is the
+    /// one that locked the account (for the audit trail and alerts). The
+    /// caller still answers every refusal the same way.
+    pub async fn login_checked(&self, username: &str, password: &str) -> Result<LoginOutcome> {
+        self.login_checked_at(username, password, now_micros())
+            .await
+    }
+
+    /// [`UserStore::login_checked`] at a given time (tests).
+    pub async fn login_checked_at(
+        &self,
+        username: &str,
+        password: &str,
+        now: Micros,
+    ) -> Result<LoginOutcome> {
         let current = if name_shape_ok(username) {
             get_json::<UserRecord>(self.store.as_ref(), &user_path(username)).await?
         } else {
@@ -491,7 +514,9 @@ impl UserStore {
             .as_ref()
             .map_or(decoy_hash(), |r| r.password_hash.as_str());
         if !verify_password(password, phc) || taken.is_none() {
-            return Ok(None);
+            return Ok(LoginOutcome::Refused {
+                locked: taken.is_some_and(|r| r.locked_at(now)),
+            });
         }
         // Right password: start the count again. Re-read inside the
         // conditional update, so a person disabled meanwhile is refused.
@@ -506,8 +531,10 @@ impl UserStore {
             })
             .await
         {
-            Ok(r) => Ok(Some(r)),
-            Err(BambooError::Unauthenticated(_) | BambooError::NotFound(_)) => Ok(None),
+            Ok(r) => Ok(LoginOutcome::SignedIn(r)),
+            Err(BambooError::Unauthenticated(_) | BambooError::NotFound(_)) => {
+                Ok(LoginOutcome::Refused { locked: false })
+            }
             Err(e) => Err(e),
         }
     }
@@ -546,6 +573,16 @@ impl UserStore {
             .map(|_| ())
             .map_err(map_os_err)
     }
+}
+
+/// What [`UserStore::login_checked`] decided.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginOutcome {
+    /// The password was right; the record as it is now.
+    SignedIn(UserRecord),
+    /// Refused (unknown person, wrong password, disabled or locked).
+    /// `locked`: this attempt used the last try and locked the account.
+    Refused { locked: bool },
 }
 
 /// A console session.
@@ -831,6 +868,45 @@ mod tests {
             })
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_attempt_that_locks_an_account_says_so() {
+        let (u, _) = stores();
+        u.create(ana()).await.unwrap();
+        let t0 = now_micros();
+        let refused = |locked| LoginOutcome::Refused { locked };
+        for _ in 1..MAX_FAILED_LOGINS {
+            assert_eq!(
+                u.login_checked_at("ana", "wrong password!", t0)
+                    .await
+                    .unwrap(),
+                refused(false)
+            );
+        }
+        assert_eq!(
+            u.login_checked_at("ana", "wrong password!", t0)
+                .await
+                .unwrap(),
+            refused(true)
+        );
+        // Later attempts on the locked account, and unknown people, do not.
+        assert_eq!(
+            u.login_checked_at("ana", "wrong password!", t0)
+                .await
+                .unwrap(),
+            refused(false)
+        );
+        assert_eq!(
+            u.login_checked_at("ana", PW, t0).await.unwrap(),
+            refused(false)
+        );
+        assert_eq!(u.login_checked("nobody", PW).await.unwrap(), refused(false));
+        let later = t0 + i64::try_from(LOCKOUT.as_micros()).unwrap() + 1;
+        assert!(matches!(
+            u.login_checked_at("ana", PW, later).await.unwrap(),
+            LoginOutcome::SignedIn(r) if r.username == "ana"
+        ));
     }
 
     #[tokio::test]

@@ -61,6 +61,8 @@ message Summary {
   bool writes = 3;
   // JSON-encoded write statistics.
   string stats_json = 4;
+  // Restricted memories the statement read by id (each read is audited).
+  repeated string restricted = 5;
 }
 
 message CypherResponseChunk {

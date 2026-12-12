@@ -660,14 +660,27 @@ pub async fn pi_seek(
     Ok(out)
 }
 
-/// Is `v` readable by `scope` and admitted by `temporal`?
+/// Can `scope` find `v` (scans and traversals), and does `temporal` admit
+/// it? Restricted memories are never found (see [`crate::share`]).
 pub fn vertex_visible(
     v: &VertexRecord,
     scope: &ScopeSet,
     temporal: TemporalFilter,
     now: Micros,
 ) -> bool {
-    scope.can_read(&v.visibility, &v.owner) && temporal.admits(v.valid_from, v.valid_to, now)
+    scope.can_find(v) && temporal.admits(v.valid_from, v.valid_to, now)
+}
+
+/// Can `scope` read `v` when it names it by id, and does `temporal` admit
+/// it? Like [`vertex_visible`], plus the restricted memories `scope` may
+/// open.
+pub fn vertex_openable(
+    v: &VertexRecord,
+    scope: &ScopeSet,
+    temporal: TemporalFilter,
+    now: Micros,
+) -> bool {
+    scope.can_open(v) && temporal.admits(v.valid_from, v.valid_to, now)
 }
 
 // ----------------------------------------------------------------------------
@@ -684,6 +697,33 @@ pub const SYSTEM_PROPERTIES: [&str; 7] = [
     "valid_to",
     "created_at",
 ];
+
+/// Label of a memory. Memories carry the system-managed change stamps below.
+pub const FACT: &str = "Fact";
+/// Who last created or changed a memory (the principal of the write).
+/// Set by the engine on every write to a `Fact` vertex; callers cannot set it.
+pub const UPDATED_BY: &str = "updated_by";
+/// When a memory was last created or changed (RFC 3339), set with [`UPDATED_BY`].
+pub const UPDATED_AT: &str = "updated_at";
+
+/// Is `key` a change stamp the engine manages on memories?
+pub fn is_change_stamp(key: &str) -> bool {
+    key == UPDATED_BY || key == UPDATED_AT
+}
+
+/// Record that `actor` changed memory `v` at `now`. Vertices that are not
+/// memories are left alone.
+pub fn stamp_change(v: &mut VertexRecord, actor: &str, now: Micros) {
+    if !v.has_label(FACT) {
+        return;
+    }
+    v.properties
+        .insert(UPDATED_BY.to_string(), Value::String(actor.to_string()));
+    v.properties.insert(
+        UPDATED_AT.to_string(),
+        Value::String(bamboo_core::model::format_micros(now)),
+    );
+}
 
 /// Interpret a timestamp value (`Int` micros or RFC 3339 string).
 pub fn value_to_micros(v: &Value, what: &str) -> Result<Micros> {
@@ -769,6 +809,9 @@ pub fn set_vertex_property(
             "vertex `id` is system-assigned and can never change".into(),
         )),
         "created_at" => Err(BambooError::Constraint("`created_at` is read-only".into())),
+        k if is_change_stamp(k) && v.has_label(FACT) => Err(BambooError::Constraint(format!(
+            "`{k}` is set by the server on every change to a memory and is read-only"
+        ))),
         "visibility" => {
             let s = value
                 .as_str()
@@ -975,6 +1018,9 @@ pub struct GraphTx {
     /// Which object keys were created, and which removed as housekeeping,
     /// so the audit entry needs no reads at commit.
     objects: TxObjects,
+    /// Principal recorded as `updated_by` on memories this transaction
+    /// creates or changes (the audit actor; `system` for maintenance).
+    pub actor: String,
 }
 
 /// Object keys (`V/`, `E/`, `SG/`) a [`GraphTx`] created with a fresh id, and
@@ -1048,6 +1094,7 @@ impl GraphTx {
             ivf: None,
             vectors_written: 0,
             objects: TxObjects::default(),
+            actor: crate::audit::SYSTEM_ACTOR.to_string(),
         }
     }
 
@@ -1131,6 +1178,7 @@ impl GraphTx {
                 embedding = Some(change);
             }
         }
+        stamp_change(&mut rec, &self.actor, self.now);
         self.write_vertex(None, &rec).await?;
         match embedding {
             Some(EmbeddingChange::Set(e)) => self.write_vectors(&rec.id, &[e])?,
@@ -1140,6 +1188,23 @@ impl GraphTx {
         self.stats.nodes_created += 1;
         self.stats.labels_added += rec.labels.len() as u64;
         Ok(rec)
+    }
+
+    /// Persist `new` replacing `old` without touching the change stamps:
+    /// for closing a version (`memory.invalidate`), which history keeps as
+    /// it was last written.
+    pub async fn update_vertex_unstamped(
+        &mut self,
+        old: &VertexRecord,
+        new: &VertexRecord,
+    ) -> Result<()> {
+        if old.id != new.id {
+            return Err(BambooError::ImmutableIdentifier(format!(
+                "cannot change vertex id {} to {}",
+                old.id, new.id
+            )));
+        }
+        self.write_vertex(Some(old), new).await
     }
 
     /// Persist `new` replacing `old`, diffing every index.
@@ -1153,7 +1218,12 @@ impl GraphTx {
         for l in &new.labels {
             validate_token("label", l)?;
         }
-        self.write_vertex(Some(old), new).await
+        if new == old || !new.has_label(FACT) {
+            return self.write_vertex(Some(old), new).await;
+        }
+        let mut stamped = new.clone();
+        stamp_change(&mut stamped, &self.actor, self.now);
+        self.write_vertex(Some(old), &stamped).await
     }
 
     async fn write_vertex(&mut self, old: Option<&VertexRecord>, new: &VertexRecord) -> Result<()> {
@@ -1417,7 +1487,7 @@ impl GraphTx {
                     let other = if rec.src == *id { rec.dst } else { rec.src };
                     !get_vertex(self, &other)
                         .await?
-                        .is_some_and(|o| scope.can_read(&o.visibility, &o.owner))
+                        .is_some_and(|o| scope.can_open(&o))
                 }
                 _ => false,
             };
@@ -1434,6 +1504,7 @@ impl GraphTx {
         self.apply_text(id, v.text(), None).await?;
         self.clear_vectors(id).await?;
         crate::confirm::clear(self, id).await?;
+        crate::share::forget(self, id).await?;
         self.delete(enc(Key::Vertex(*id))?);
         self.stats.nodes_deleted += 1;
         Ok(true)
