@@ -95,6 +95,11 @@ pub enum Procedure {
     OrgRemoveMember,
     OrgTeams,
     OrgMembers,
+    Share,
+    Unshare,
+    Shares,
+    Restrict,
+    Restricted,
 }
 
 impl Procedure {
@@ -115,6 +120,11 @@ impl Procedure {
             "org.removemember" => Some(Procedure::OrgRemoveMember),
             "org.teams" => Some(Procedure::OrgTeams),
             "org.members" => Some(Procedure::OrgMembers),
+            "memory.share" => Some(Procedure::Share),
+            "memory.unshare" => Some(Procedure::Unshare),
+            "memory.shares" => Some(Procedure::Shares),
+            "memory.restrict" => Some(Procedure::Restrict),
+            "memory.restricted" => Some(Procedure::Restricted),
             _ => None,
         }
     }
@@ -136,6 +146,11 @@ impl Procedure {
             Procedure::OrgRemoveMember => "org.removeMember",
             Procedure::OrgTeams => "org.teams",
             Procedure::OrgMembers => "org.members",
+            Procedure::Share => "memory.share",
+            Procedure::Unshare => "memory.unshare",
+            Procedure::Shares => "memory.shares",
+            Procedure::Restrict => "memory.restrict",
+            Procedure::Restricted => "memory.restricted",
         }
     }
 
@@ -150,6 +165,9 @@ impl Procedure {
                 | Procedure::OrgSetTeam
                 | Procedure::OrgAddMember
                 | Procedure::OrgRemoveMember
+                | Procedure::Share
+                | Procedure::Unshare
+                | Procedure::Restrict
         )
     }
 
@@ -170,6 +188,11 @@ impl Procedure {
             Procedure::OrgRemoveMember => "org.removeMember(principal :: STRING, team :: STRING)",
             Procedure::OrgTeams => "org.teams()",
             Procedure::OrgMembers => "org.members(team = null :: STRING?)",
+            Procedure::Share => "memory.share(id :: STRING, principal :: STRING, right = 'read' :: STRING)",
+            Procedure::Unshare => "memory.unshare(id :: STRING, principal :: STRING)",
+            Procedure::Shares => "memory.shares(id :: STRING)",
+            Procedure::Restrict => "memory.restrict(id :: STRING, restricted = true :: BOOLEAN)",
+            Procedure::Restricted => "memory.restricted()",
         }
     }
 
@@ -222,6 +245,11 @@ impl Procedure {
                 &["principal", "team", "changed"]
             }
             Procedure::OrgMembers => &["principal", "team"],
+            Procedure::Share => &["id", "principal", "right", "changed"],
+            Procedure::Unshare => &["id", "principal", "changed"],
+            Procedure::Shares => &["id", "owner", "visibility", "restricted", "shares"],
+            Procedure::Restrict => &["id", "restricted", "changed"],
+            Procedure::Restricted => &["id", "owner", "visibility", "shares"],
         }
     }
 
@@ -240,10 +268,15 @@ impl Procedure {
             Procedure::OrgAddMember | Procedure::OrgRemoveMember => (2, 2),
             Procedure::OrgTeams => (0, 0),
             Procedure::OrgMembers => (0, 1),
+            Procedure::Share => (2, 3),
+            Procedure::Unshare => (2, 2),
+            Procedure::Shares => (1, 1),
+            Procedure::Restrict => (1, 2),
+            Procedure::Restricted => (0, 0),
         }
     }
 
-    pub fn all() -> [Procedure; 15] {
+    pub fn all() -> [Procedure; 20] {
         [
             Procedure::Recall,
             Procedure::Keyword,
@@ -260,6 +293,11 @@ impl Procedure {
             Procedure::OrgRemoveMember,
             Procedure::OrgTeams,
             Procedure::OrgMembers,
+            Procedure::Share,
+            Procedure::Unshare,
+            Procedure::Shares,
+            Procedure::Restrict,
+            Procedure::Restricted,
         ]
     }
 }

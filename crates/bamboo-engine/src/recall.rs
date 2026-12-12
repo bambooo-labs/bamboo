@@ -441,7 +441,7 @@ impl<'a> Visible<'a> {
             return Ok(v.clone());
         }
         let v = get_vertex(self.kv, id).await?.filter(|v| {
-            self.scope.can_read(&v.visibility, &v.owner)
+            self.scope.can_find(v)
                 && self.admit.admits(v.valid_from, v.valid_to)
         });
         self.cache.insert(*id, v.clone());
@@ -1160,7 +1160,7 @@ async fn context(
             let Some(n) = get_vertex(kv, &h.neighbor).await? else {
                 continue;
             };
-            if !vis.scope.can_read(&n.visibility, &n.owner) || !n.has_label(EPISODE_LABEL) {
+            if !vis.scope.can_find(&n) || !n.has_label(EPISODE_LABEL) {
                 continue;
             }
             if let Some(Value::String(uri)) = n.properties.get("source_uri") {

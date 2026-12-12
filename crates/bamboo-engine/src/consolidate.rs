@@ -229,7 +229,7 @@ async fn current_fact(
         v.valid_to.is_none()
             && v.has_label(FACT_LABEL)
             && v.text().is_some()
-            && scope.can_read(&v.visibility, &v.owner)
+            && scope.can_find(v)
     }))
 }
 

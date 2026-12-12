@@ -256,6 +256,7 @@ fn resp(cols: &[&str], rows: Vec<Vec<J>>, p: &str) -> GatewayResponse {
         stats: Default::default(),
         deduplicated: false,
         writes: false,
+        restricted: Vec::new(),
     }
 }
 

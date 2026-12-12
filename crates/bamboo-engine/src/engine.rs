@@ -53,6 +53,10 @@ pub struct QueryResponse {
     pub deduplicated: bool,
     #[serde(default)]
     pub writes: bool,
+    /// Restricted memories the statement read by id (see
+    /// [`crate::share`]); the gateway logs each read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restricted: Vec<String>,
 }
 
 /// Roles hosted for one partition in this process.
@@ -235,17 +239,22 @@ impl Engine {
     }
 
     /// `scope` with the memberships and inherited teams recorded in the
-    /// partition (see [`crate::org`]).
+    /// partition (see [`crate::org`]), and the memories shared with the
+    /// caller (see [`crate::share`]). Shares are always read here, never
+    /// taken from the caller.
     async fn membership_scope(&self, scope: &ScopeSet, h: &PartitionHandle) -> Result<ScopeSet> {
-        if scope.admin {
-            return Ok(scope.clone());
-        }
         let kv: Arc<dyn KvRead> = match (&h.writer, &h.reader) {
             (Some(w), _) => w.snapshot()?,
             (None, Some(r)) => r.kv(),
-            (None, None) => return Ok(scope.clone()),
+            (None, None) => {
+                let mut s = scope.clone();
+                s.shared.clear();
+                return Ok(s);
+            }
         };
-        crate::org::effective_scope(kv.as_ref(), scope).await
+        let mut s = crate::org::effective_scope(kv.as_ref(), scope).await?;
+        s.shared = crate::share::shared_with(kv.as_ref(), &s.principal).await?;
+        Ok(s)
     }
 
     async fn schema(&self, h: &PartitionHandle) -> Result<Schema> {
@@ -486,12 +495,17 @@ impl Engine {
             // `begin` loaded the index; writes keep it current even while
             // searches are told not to use it.
             env.ivf.clone_from(&txn.tx.ivf);
-            let out = {
+            let (out, action) = {
                 let mut ex = Executor::new(Store::Write(&mut txn.tx), &env);
-                tokio::time::timeout(timeout, ex.execute(&plan))
+                let out = tokio::time::timeout(timeout, ex.execute(&plan))
                     .await
-                    .map_err(|_| BambooError::Timeout(self.cfg.limits.timeout_ms))??
+                    .map_err(|_| BambooError::Timeout(self.cfg.limits.timeout_ms))??;
+                (out, ex.audit_action())
             };
+            if let Some(a) = action {
+                // `share`, `unshare`, `restrict`, `unrestrict`.
+                txn.audit.action = a.into();
+            }
             let stats = txn.tx.stats;
             let rows = to_json_rows(&out.rows);
             let stored = StoredResult {
@@ -508,6 +522,7 @@ impl Engine {
                 seq: committed.seq,
                 deduplicated: false,
                 writes: true,
+                restricted: ids(&out.restricted),
             });
         }
         // Read path: one pinned snapshot on the writer, or a stateless reader.
@@ -541,6 +556,7 @@ impl Engine {
             seq,
             deduplicated: false,
             writes: false,
+            restricted: ids(&out.restricted),
         })
     }
 
@@ -567,6 +583,7 @@ impl Engine {
             seq,
             deduplicated: false,
             writes,
+            restricted: Vec::new(),
         };
         match cmd {
             AdminCommand::ShowDatabases => {
@@ -737,5 +754,10 @@ fn replay(partition: &str, o: crate::writer::CommitOutcome) -> QueryResponse {
         seq: o.seq,
         deduplicated: true,
         writes: true,
+        restricted: Vec::new(),
     }
+}
+
+fn ids(v: &[bamboo_core::ObjectId]) -> Vec<String> {
+    v.iter().map(bamboo_core::ObjectId::as_string).collect()
 }
