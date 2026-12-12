@@ -701,6 +701,10 @@ pub async fn authorize_post(
         }
     };
     let Some(caller) = caller else {
+        let tried = bamboo_storage::tokens::parse_token(token).map_or("", |(id, _)| id);
+        st.auth
+            .audit()
+            .sign_in_failed(tried, "oauth", crate::http::ip(&peer));
         let provider = company_page(&st).await;
         return page(
             StatusCode::UNAUTHORIZED,
@@ -714,6 +718,9 @@ pub async fn authorize_post(
             &[redirect, provider.as_deref().unwrap_or("")],
         );
     };
+    st.auth
+        .audit()
+        .sign_in(&caller.scope.principal, "oauth", crate::http::ip(&peer));
     // A person (signed in, or with one of their own tokens) keeps the new
     // token under their account, so they can see and revoke it.
     let owner = match st.auth.user_store() {
@@ -857,6 +864,9 @@ pub async fn token(State(st): State<AppState>, Form(p): Form<HashMap<String, Str
             owner: grant.owner,
         })
         .await;
+    if let Ok(t) = &issued {
+        crate::users::token_event(&st, &t.record.principal, "token_created", &t.record);
+    }
     match issued {
         Ok(t) => (
             StatusCode::OK,

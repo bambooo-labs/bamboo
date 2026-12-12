@@ -64,6 +64,8 @@ pub struct Authenticator {
     session_ttl: Duration,
     /// Password sign-ins per address (each costs an Argon2 verification).
     logins: Arc<crate::limit::Limiter>,
+    /// Security events and alerts (`[gateway.alerts]`).
+    audit: Arc<crate::audit::Auditor>,
 }
 
 /// Password sign-ins allowed per address at once…
@@ -445,6 +447,7 @@ impl Authenticator {
             certs,
             session_ttl: Duration::from_secs(cfg.session_hours.clamp(1, 24 * 30) * 3600),
             logins: Arc::new(crate::limit::Limiter::new(LOGIN_BURST, LOGIN_REFILL)),
+            audit: Arc::new(crate::audit::Auditor::new(&cfg.alerts, None)),
         }
     }
 
@@ -467,8 +470,18 @@ impl Authenticator {
 
     /// [`Authenticator::with_issued_tokens`] with a custom cache time (tests).
     pub fn with_issued_tokens_ttl(mut self, store: Arc<dyn ObjectStore>, ttl: Duration) -> Self {
+        self.audit = Arc::new(
+            self.audit
+                .with_inbox(bamboo_storage::audit_inbox::AuditInbox::new(store.clone())),
+        );
         self.issued = Some(Arc::new(IssuedTokens::new(store, ttl)));
         self
+    }
+
+    /// Records security events (in the bucket's audit inbox, when this
+    /// authenticator reads the bucket) and raises alerts.
+    pub fn audit(&self) -> &Arc<crate::audit::Auditor> {
+        &self.audit
     }
 
     /// The bucket's issued tokens, when this authenticator accepts them.
