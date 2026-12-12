@@ -61,6 +61,10 @@ pub struct GatewayResponse {
     pub deduplicated: bool,
     #[serde(default)]
     pub writes: bool,
+    /// Restricted memories the statement read by id. The gateway logs a
+    /// `restricted_view` audit event for each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restricted: Vec<String>,
 }
 
 /// Health information.
@@ -165,6 +169,7 @@ impl QueryService for EngineService {
             stats: r.stats,
             deduplicated: r.deduplicated,
             writes: r.writes,
+            restricted: r.restricted,
         })
     }
 

@@ -67,6 +67,18 @@ class Fact:
     sources: List[str] = field(default_factory=list)
     via: List[str] = field(default_factory=list)
     tokens: int = 0
+    #: Principal that recorded the fact, and its display name when the server knows it.
+    owner: str = ""
+    owner_name: Optional[str] = None
+    created_at: str = ""
+    #: Who last changed it, and when (the owner and `created_at` when nobody has).
+    updated_by: str = ""
+    updated_at: str = ""
+    #: People who stated or confirmed it, owner first, as far as the caller may know.
+    confirmations: int = 0
+    contributors: List[str] = field(default_factory=list)
+    #: Display names the server knows, principal -> name.
+    names: Dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def _from(cls, d: Dict[str, Any]) -> "Fact":
@@ -82,6 +94,14 @@ class Fact:
             sources=list(d.get("sources", [])),
             via=list(d.get("via", [])),
             tokens=int(d.get("tokens", 0)),
+            owner=d.get("owner") or "",
+            owner_name=d.get("owner_name"),
+            created_at=d.get("created_at") or "",
+            updated_by=d.get("updated_by") or "",
+            updated_at=d.get("updated_at") or "",
+            confirmations=int(d.get("confirmations") or 0),
+            contributors=list(d.get("contributors") or []),
+            names=dict(d.get("names") or {}),
         )
 
 

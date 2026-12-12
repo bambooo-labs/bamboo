@@ -462,6 +462,14 @@ impl Oidc {
                 ))
             })?
             .to_string();
+        // An address the provider says it has not verified could be anyone's.
+        // Providers that do not send `email_verified` are trusted as configured.
+        if self.cfg.principal_claim == "email"
+            && matches!(&claims["email_verified"], J::Bool(false))
+                | matches!(&claims["email_verified"], J::String(s) if s == "false")
+        {
+            return Err(err("the provider has not verified this email address"));
+        }
         let names: Vec<&str> = match &claims[self.cfg.teams_claim.as_str()] {
             J::String(t) => vec![t.as_str()],
             J::Array(a) => a.iter().filter_map(J::as_str).collect(),
@@ -521,8 +529,10 @@ pub async fn start(
 pub async fn callback(
     State(st): State<AppState>,
     headers: HeaderMap,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     Query(p): Query<HashMap<String, String>>,
 ) -> Response {
+    let ip = crate::http::ip(&peer);
     let (Some(o), Some(oidc)) = (st.oauth.as_ref(), st.oidc.as_ref()) else {
         return page_error(StatusCode::NOT_FOUND, "company sign-in is not configured");
     };
@@ -543,6 +553,7 @@ pub async fn callback(
         Err(r) => return *r,
     };
     if let Some(e) = p.get("error") {
+        record_failure(&st, "", ip);
         let redirect = request
             .get("redirect_uri")
             .map(String::as_str)
@@ -562,21 +573,99 @@ pub async fn callback(
     let callback = callback_url(&o.base(&headers));
     let who = match oidc.finish(code, &login, &callback).await {
         Ok(w) => w,
-        Err(e) => return page_error(StatusCode::UNAUTHORIZED, &e.to_string()),
+        Err(e) => {
+            record_failure(&st, "", ip);
+            return page_error(StatusCode::UNAUTHORIZED, &e.to_string());
+        }
     };
+    // A company account whose principal is a person's username is that
+    // person: their role limits carry over and the token is theirs.
+    let person = match st.auth.user_store() {
+        Some(users) => match person_for(users, &who.principal).await {
+            Ok(u) => u,
+            Err(e) => return page_error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+        },
+        None => None,
+    };
+    if person.as_ref().is_some_and(|u| u.disabled) {
+        record_failure(&st, &who.principal, ip);
+        return page_error(
+            StatusCode::FORBIDDEN,
+            "this account is disabled; ask an administrator",
+        );
+    }
+    let limits = person.as_ref().map(|u| u.scope());
+    let signed_in = person
+        .as_ref()
+        .map_or(who.principal.as_str(), |u| u.username.as_str());
+    st.auth.audit().sign_in(signed_in, "company sign-in", ip);
     crate::oauth::grant(
         o,
         &client,
         &request,
         crate::oauth::Grantee {
-            principal: who.principal,
+            // The person's own username, so principal and owner agree.
+            principal: person
+                .as_ref()
+                .map_or(who.principal, |u| u.username.clone()),
             teams: who.teams,
             company: oidc.config().company,
             partitions: Vec::new(),
-            read_only: false,
-            auditor: false,
-            owner: None,
+            read_only: limits.as_ref().is_some_and(|s| s.read_only),
+            auditor: limits.as_ref().is_some_and(|s| s.auditor),
+            owner: person.map(|u| u.username),
         },
     )
     .await
+}
+
+/// Record a refused company sign-in (`who`: the principal, when known).
+fn record_failure(st: &AppState, who: &str, ip: Option<std::net::IpAddr>) {
+    st.auth.audit().sign_in_failed(who, "company sign-in", ip);
+}
+
+/// The person a company principal belongs to: the username equal to it,
+/// or else to its lowercase form (identity providers often vary the case
+/// of an email address, and usernames are usually written in lowercase).
+pub(crate) async fn person_for(
+    users: &bamboo_storage::users::UserStore,
+    principal: &str,
+) -> bamboo_core::error::Result<Option<bamboo_storage::users::UserRecord>> {
+    if let Some(u) = users.get(principal).await? {
+        return Ok(Some(u));
+    }
+    let lower = principal.to_lowercase();
+    if lower != principal {
+        return users.get(&lower).await;
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod person_tests {
+    use super::person_for;
+    use bamboo_storage::users::{NewUser, UserStore};
+    use slatedb::object_store::memory::InMemory;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_company_principal_finds_its_person_whatever_the_case() {
+        let users = UserStore::new(Arc::new(InMemory::new()));
+        users
+            .create(NewUser {
+                username: "dana@acme.example".into(),
+                password: "correct horse battery".into(),
+                ..NewUser::default()
+            })
+            .await
+            .unwrap();
+        for p in ["dana@acme.example", "Dana@Acme.Example"] {
+            let u = person_for(&users, p).await.unwrap().unwrap();
+            assert_eq!(u.username, "dana@acme.example", "{p}");
+        }
+        assert!(person_for(&users, "erin@acme.example")
+            .await
+            .unwrap()
+            .is_none());
+    }
 }

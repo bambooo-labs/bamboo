@@ -293,7 +293,7 @@ async fn recall(
         if let Some(p) = body.partition {
             partitions.push(p);
         }
-        crate::context::recall(
+        crate::context::recall_named(
             st.svc.as_ref(),
             &caller,
             crate::context::RecallCall {
@@ -306,6 +306,7 @@ async fn recall(
                 as_of: body.as_of,
                 min_seq: body.min_seq,
             },
+            st.auth.user_store(),
         )
         .await
     }
@@ -531,7 +532,15 @@ async fn mcp(
                 .into_response()
         }
     };
-    match crate::mcp::handle(st.svc.as_ref(), st.embedder.as_deref(), &caller, msg).await {
+    match crate::mcp::handle(
+        st.svc.as_ref(),
+        st.embedder.as_deref(),
+        st.auth.user_store(),
+        &caller,
+        msg,
+    )
+    .await
+    {
         Some(r) => (StatusCode::OK, Json(r)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -690,6 +699,39 @@ async fn admin_token_revoke(
     .await
 }
 
+async fn admin_audit_export(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    q: std::result::Result<
+        axum::extract::Query<crate::audit::ExportQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Response {
+    let q = match q {
+        Ok(axum::extract::Query(q)) => q,
+        Err(e) => return error_response(&BambooError::InvalidArgument(e.body_text())),
+    };
+    let start = Instant::now();
+    let auth = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let result = match st
+        .auth
+        .resolve_request(auth, ip(&peer), client_cn(&headers))
+        .await
+    {
+        Ok(caller) => crate::admin::audit_export(st.clone(), caller, q).await,
+        Err(e) => Err(e),
+    };
+    st.metrics.record(
+        false,
+        start.elapsed(),
+        result.as_ref().err().map(|e| e.code()),
+    );
+    result.unwrap_or_else(|e| error_response(&e))
+}
+
 /// Build the axum router.
 pub fn app(state: AppState) -> axum::Router {
     axum::Router::new()
@@ -740,6 +782,7 @@ pub fn app(state: AppState) -> axum::Router {
             "/v1/admin/tokens/:id",
             axum::routing::delete(admin_token_revoke),
         )
+        .route("/v1/admin/audit/export", get(admin_audit_export))
         .route("/v1/auth/login", post(crate::users::login))
         .route("/v1/auth/logout", post(crate::users::logout))
         .route("/v1/auth/me", get(crate::users::me))

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! Slash-delimited SlateDB key encoders/decoders for all 17 key prefixes.
+//! Slash-delimited SlateDB key encoders/decoders for all 18 key prefixes.
 //!
 //! | Prefix  | Format                                            |
 //! |---------|---------------------------------------------------|
@@ -19,7 +19,8 @@
 //! | `SG/`   | `SG/{uuid}`                                       |
 //! | `VI/`   | `VI/meta`, `VI/{version}/…` (see [`Key`])          |
 //! | `AU/`   | `AU/t/{!seq}{uuid}`, `AU/a/{len}{actor}{!seq}{uuid}` |
-//! | `MB/`   | `MB/t/{team}`, `MB/m/{principal}/{team}`, `MB/r/{team}/{principal}` |
+//! | `MB/`   | `MB/t/{team}`, `MB/m/{principal}/{team}`, `MB/r/{team}/{principal}`, `MB/s/{principal}/{uuid}`, `MB/g/{uuid}/{principal}`, `MB/x/{uuid}` |
+//! | `CF/`   | `CF/{uuid}/{principal}`                           |
 //!
 //! Every UUID segment is the fixed 36-byte canonical encoding, so segments that
 //! may contain arbitrary bytes (sortable property values, idempotency keys) are
@@ -64,6 +65,49 @@ pub const P_MB_TEAM: &[u8] = b"MB/t/";
 pub const P_MB_MEMBER: &[u8] = b"MB/m/";
 /// Memberships by team: `MB/r/{team}/{principal}`.
 pub const P_MB_ROSTER: &[u8] = b"MB/r/";
+/// Memories shared with a principal: `MB/s/{principal}/{uuid}`.
+pub const P_MB_SHARED: &[u8] = b"MB/s/";
+/// Who a memory is shared with: `MB/g/{uuid}/{principal}`.
+pub const P_MB_GRANT: &[u8] = b"MB/g/";
+/// Restricted memories: `MB/x/{uuid}`.
+pub const P_MB_RESTRICTED: &[u8] = b"MB/x/";
+
+/// Who confirmed a memory: `CF/{uuid}/{principal}`, one entry per person.
+pub const P_CONFIRM: &[u8] = b"CF/";
+
+/// `CF/{uuid}/`: everyone who confirmed one memory.
+pub fn confirm_prefix(id: &ObjectId) -> Vec<u8> {
+    let mut out = Vec::with_capacity(P_CONFIRM.len() + OBJECT_ID_LEN + 1);
+    out.extend_from_slice(P_CONFIRM);
+    push_id(&mut out, id);
+    out.push(b'/');
+    out
+}
+
+/// `CF/{uuid}/{principal}`. The principal is the rest of the key after the
+/// fixed-width id, so any name fits except an empty one.
+pub fn confirm_key(id: &ObjectId, principal: &str) -> Result<Vec<u8>> {
+    if principal.is_empty() {
+        return Err(BambooError::InvalidKey(
+            "a confirmation needs a principal".into(),
+        ));
+    }
+    let mut out = confirm_prefix(id);
+    out.extend_from_slice(principal.as_bytes());
+    Ok(out)
+}
+
+/// The memory and principal of a `CF/` key.
+pub fn parse_confirm_key(key: &[u8]) -> Result<(ObjectId, String)> {
+    let malformed = || BambooError::InvalidKey("malformed confirmation key".into());
+    let rest = key.strip_prefix(P_CONFIRM).ok_or_else(malformed)?;
+    if rest.len() < OBJECT_ID_LEN + 2 || rest[OBJECT_ID_LEN] != b'/' {
+        return Err(malformed());
+    }
+    let id = ObjectId::parse_bytes(&rest[..OBJECT_ID_LEN])?;
+    let who = std::str::from_utf8(&rest[OBJECT_ID_LEN + 1..]).map_err(|_| malformed())?;
+    Ok((id, who.to_string()))
+}
 
 fn mb_key(prefix: &[u8], parts: &[(&str, &str)]) -> Result<Vec<u8>> {
     let mut out = prefix.to_vec();
@@ -106,6 +150,56 @@ pub fn roster_prefix(team: &str) -> Result<Vec<u8>> {
     Ok(k)
 }
 
+/// `MB/s/{principal}/{uuid}`.
+pub fn shared_key(principal: &str, id: &ObjectId) -> Result<Vec<u8>> {
+    let mut k = shared_prefix(principal)?;
+    k.extend_from_slice(id.as_string().as_bytes());
+    Ok(k)
+}
+
+/// `MB/s/{principal}/`: the memories shared with a principal.
+pub fn shared_prefix(principal: &str) -> Result<Vec<u8>> {
+    let mut k = mb_key(P_MB_SHARED, &[("principal", principal)])?;
+    k.push(b'/');
+    Ok(k)
+}
+
+/// `MB/g/{uuid}/{principal}`.
+pub fn grant_key(id: &ObjectId, principal: &str) -> Result<Vec<u8>> {
+    let mut k = grant_prefix(id);
+    validate_token("principal", principal)?;
+    k.extend_from_slice(principal.as_bytes());
+    Ok(k)
+}
+
+/// `MB/g/{uuid}/`: the people a memory is shared with.
+pub fn grant_prefix(id: &ObjectId) -> Vec<u8> {
+    let mut k = P_MB_GRANT.to_vec();
+    k.extend_from_slice(id.as_string().as_bytes());
+    k.push(b'/');
+    k
+}
+
+/// `MB/x/{uuid}`.
+pub fn restricted_key(id: &ObjectId) -> Vec<u8> {
+    let mut k = P_MB_RESTRICTED.to_vec();
+    k.extend_from_slice(id.as_string().as_bytes());
+    k
+}
+
+/// The memory id of an `MB/g/` or `MB/x/` key.
+pub fn mb_object_id(key: &[u8]) -> Result<ObjectId> {
+    let rest = key
+        .strip_prefix(P_MB_GRANT)
+        .or_else(|| key.strip_prefix(P_MB_RESTRICTED))
+        .ok_or_else(|| BambooError::InvalidKey("not a share or restriction key".into()))?;
+    let uuid = rest
+        .get(..OBJECT_ID_LEN)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .ok_or_else(|| BambooError::InvalidKey("malformed share key".into()))?;
+    ObjectId::parse(uuid)
+}
+
 /// The last `/`-separated segment of an `MB/` key (the team of an
 /// `MB/m/` key, the principal of an `MB/r/` key, the team of `MB/t/`).
 pub fn mb_last_segment(key: &[u8]) -> Result<String> {
@@ -132,8 +226,8 @@ pub fn audit_actor_prefix(actor: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// All 17 prefixes, in declaration order.
-pub const ALL_PREFIXES: [&[u8]; 17] = [
+/// All 18 prefixes, in declaration order.
+pub const ALL_PREFIXES: [&[u8]; 18] = [
     P_VERTEX,
     P_EDGE,
     P_ADJ_OUT,
@@ -151,6 +245,7 @@ pub const ALL_PREFIXES: [&[u8]; 17] = [
     P_VECTOR_INDEX,
     P_AUDIT,
     P_MEMBERSHIP,
+    P_CONFIRM,
 ];
 
 /// Maximum byte length of a label, relationship type, index name or term.
@@ -975,6 +1070,21 @@ pub fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn confirmation_keys_round_trip() {
+        let id = ObjectId::new();
+        let k = confirm_key(&id, "team/ops lead").unwrap();
+        assert!(k.starts_with(&confirm_prefix(&id)));
+        assert_eq!(
+            parse_confirm_key(&k).unwrap(),
+            (id, "team/ops lead".to_string())
+        );
+        assert!(confirm_key(&id, "").is_err());
+        assert!(parse_confirm_key(&confirm_prefix(&id)).is_err());
+        assert!(parse_confirm_key(b"CF/short/x").is_err());
+        assert!(parse_confirm_key(b"V/x").is_err());
+    }
+
     use super::*;
     use proptest::prelude::*;
 

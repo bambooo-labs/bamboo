@@ -296,6 +296,7 @@ async function signOut() {
     try { await api('/v1/auth/logout', { method: 'POST' }); } catch (e) { console.error(e); }
   }
   S.session = null;
+  S.auditVerify = null;
   forgetToken();
   boot();
 }
@@ -306,6 +307,7 @@ const PAGES = [
   ['overview', 'Overview', 'Memory'],
   ['memories', 'Memories', 'Memory'],
   ['graph', 'Graph', 'Memory'],
+  ['knows', 'Who knows what', 'Memory'],
   ['review', 'Review', 'Memory'],
   ['access', 'Access', 'Administration'],
   ['people', 'People', 'Administration'],
@@ -316,6 +318,7 @@ const PAGES = [
 
 /* Line icons (24 × 24, stroked). */
 const ICONS = {
+  knows: [['circle', { cx: 8, cy: 8, r: 3 }], ['path', { d: 'M2.5 19a5.5 5.5 0 0 1 11 0M14 6h7M14 10h7M16 14h5' }]],
   overview: [['path', { d: 'M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z' }]],
   memories: [['path', { d: 'M6 3h9l4 4v14H6zM14 3v5h5M9 13h7M9 17h5' }]],
   graph: [['circle', { cx: 6, cy: 7, r: 2.5 }], ['circle', { cx: 18, cy: 6, r: 2.5 }], ['circle', { cx: 12, cy: 18, r: 2.5 }], ['path', { d: 'M7.2 9.2l3.6 6.6M16.8 8.2l-3.6 7.6M8.5 6.8h7' }]],
@@ -354,24 +357,42 @@ function themeSwitch() {
 
 async function boot() {
   fill($('#app'), loading('Connecting to Bamboo…'));
+  let me = null;
+  try { me = await api('/v1/auth/me'); } catch (e) { if (e.status === 401) return signIn(S.token ? 'That token was not accepted.' : null); }
+  // Auditors and other people who are not administrators get the Audit page
+  // only, once they have signed in or given a token; an anonymous caller who
+  // is not an administrator is asked to sign in.
+  const known = me && me.principal && (S.token || me.session);
+  if (known && !me.admin) return bootLimited(me);
   try {
     S.overview = await api('/v1/admin/overview');
   } catch (e) {
     if (e.status === 401) return signIn(S.token ? 'That token was not accepted.' : null);
     if (e.status === 403) {
+      if (known) return bootLimited(me);
       if (S.token) return signIn('That token is not an administrator token.');
       try { await api('/v1/auth/logout', { method: 'POST' }); } catch (_) { /* already gone */ }
-      return signIn('This console is for administrators. Ask an administrator if you need access.');
+      return signIn('Sign in to use the console.');
     }
     fill($('#app'), h('div', { class: 'signin' }, h('div', { class: 'card' },
       h('h2', null, 'Bamboo is not answering'), errorBox(e), h('button', { onclick: boot }, 'Try again'))));
     return;
   }
   S.partitions = S.overview.health.partitions || [];
+  S.me = null;
   S.session = null;
   if (!S.token) {
-    try { S.session = (await api('/v1/auth/me')).session || null; } catch (_) { S.session = null; }
+    S.session = (me && me.session) || null;
   }
+  renderShell();
+  route();
+}
+
+function bootLimited(me) {
+  S.overview = null;
+  S.me = me;
+  S.session = me.session || null;
+  S.partitions = ['*'];
   renderShell();
   route();
 }
@@ -384,11 +405,16 @@ function navCount(id) {
   return null;
 }
 
+/** Pages this caller can use: administrators see all, anyone else only Audit. */
+function pages() { return S.overview ? PAGES : PAGES.filter(([p]) => p === 'audit'); }
+
 function renderShell() {
   const o = S.overview;
+  const who = o ? o.caller.principal : S.me.principal;
+  const roleName = o ? (o.caller.admin ? 'Administrator' : 'Member') : ({ auditor: 'Auditor', admin: 'Administrator' }[S.me.role] || 'Member');
   const nav = h('nav', { class: 'nav', 'aria-label': 'Sections' });
   let group = null;
-  for (const [id, label, g] of PAGES) {
+  for (const [id, label, g] of pages()) {
     if (g !== group) { group = g; nav.append(h('div', { class: 'nav-label' }, g)); }
     nav.append(h('a', { href: '#/' + id, 'data-page': id }, icon(id), h('span', null, label), navCount(id)));
   }
@@ -399,12 +425,12 @@ function renderShell() {
   fill($('#app'), h('div', { class: 'shell' },
     h('aside', { class: 'side' },
       h('div', { class: 'brand' }, LOGO(), h('div', null, 'Bamboo', h('small', null, 'Admin console'))),
-      h('label', { class: 'quick' }, icon('search'), quick, h('kbd', null, '/')),
+      o ? h('label', { class: 'quick' }, icon('search'), quick, h('kbd', null, '/')) : null,
       nav,
       h('div', { class: 'side-foot' },
-        h('div', { class: 'who' }, h('span', { class: 'avatar' }, String(o.caller.principal || '?').slice(0, 1)),
-          h('div', null, o.caller.principal, h('div', { class: 'small muted' }, o.caller.admin ? 'Administrator' : 'Member'))),
-        h('div', { class: 'row section' }, h('span', { class: 'small' }, `v${o.server.version} · ${o.server.role}`), h('span', { class: 'spacer' }), themeSwitch()),
+        h('div', { class: 'who' }, h('span', { class: 'avatar' }, String(who || '?').slice(0, 1)),
+          h('div', null, who, h('div', { class: 'small muted' }, roleName))),
+        h('div', { class: 'row section' }, h('span', { class: 'small' }, o ? `v${o.server.version} · ${o.server.role}` : ''), h('span', { class: 'spacer' }), themeSwitch()),
         S.token || S.session ? h('button', { class: 'link small section', onclick: signOut }, 'Sign out') : null)),
     h('main', { class: 'main', id: 'main' })));
 }
@@ -430,7 +456,7 @@ function route() {
   if (S.cleanup) { S.cleanup(); S.cleanup = null; }
   if (drawerClose) drawerClose();
   const [path, query] = (location.hash.replace(/^#\/?/, '') || 'overview').split('?');
-  const id = PAGES.some(([p]) => p === path) ? path : 'overview';
+  const id = pages().some(([p]) => p === path) ? path : pages()[0][0];
   for (const a of document.querySelectorAll('.nav a')) a.classList.toggle('active', a.dataset.page === id);
   const main = $('#main');
   if (!main) return;
@@ -534,7 +560,7 @@ async function viewOverview(main) {
       serverCard),
     h('div', { class: 'grid g2' },
       h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', null, 'Most remembered subjects'), h('span', { class: 'spacer' }), h('a', { href: '#/graph', class: 'small' }, 'See how they connect →')), subjects),
-      h('div', { class: 'card pad0' }, h('div', { class: 'card-head' }, h('h2', null, 'Recent writes'), h('a', { href: '#/audit' }, 'Audit trail →')), activity)));
+      h('div', { class: 'card pad0' }, h('div', { class: 'card-head' }, h('h2', null, 'Recent activity'), h('a', { href: '#/audit' }, 'Audit trail →')), activity)));
 
   cypher('MATCH (f:Fact)-[:ABOUT]->(e:Entity) RETURN e.name AS name, count(f) AS n ORDER BY n DESC LIMIT 8', {}, { temporal: 'current' })
     .then((r) => {
@@ -572,6 +598,32 @@ function statusOf(f) {
   return new Date(f.valid_to) > new Date() ? badge('ends ' + when(f.valid_to), 'warn') : badge('superseded');
 }
 
+function memorySettings() { return (S.overview && S.overview.memory) || {}; }
+
+/** `memory.confirmations` for `ids`: a map from id to its row (empty when the call fails). */
+async function confirmationsOf(ids) {
+  const out = {};
+  if (!ids.length) return out;
+  try {
+    const r = await cypher('CALL memory.confirmations($ids) YIELD id, confirmations, contributors, last_confirmed, stale RETURN id, confirmations, contributors, last_confirmed, stale', { ids });
+    for (const c of r.objs) out[c.id] = c;
+  } catch (e) { console.warn('confirmations unavailable', e); }
+  return out;
+}
+
+function contributorsTitle(c) {
+  return (c.contributors || []).map(p => `${p.principal} · ${when(p.first_at)}`).join('\n');
+}
+
+/** "Confirmed by N" (when more than one person) and a stale badge. */
+function confirmBadges(c) {
+  if (!c) return null;
+  const n = Number(c.confirmations) || 0;
+  return h('span', { class: 'chips' },
+    n > 1 ? h('span', { class: 'badge green', title: contributorsTitle(c) }, `Confirmed by ${n}`) : null,
+    c.stale ? h('span', { class: 'badge warn', title: 'Nobody has written or confirmed it since ' + when(c.last_confirmed) }, 'stale') : null);
+}
+
 async function viewMemories(main, params) {
   const st = {
     mode: params.get('mode') || 'browse',
@@ -579,10 +631,14 @@ async function viewMemories(main, params) {
     subject: params.get('subject') || '',
     owner: params.get('owner') || '',
     vis: params.get('vis') || '',
+    team: params.get('team') || '',
     history: params.get('history') === '1',
+    stale: params.get('stale') === '1',
     asOf: params.get('as_of') || '',
     skip: 0,
   };
+  const staleDays = Number(memorySettings().stale_after_days) || 0;
+  const onlyStale = h('input', { type: 'checkbox', checked: st.stale && staleDays > 0 });
   const results = h('div');
   const more = h('div', { class: 'row end hidden' });
   const qInput = h('input', { type: 'search', placeholder: 'Words in the memory…', value: st.q, 'aria-label': 'Search memories' });
@@ -598,7 +654,8 @@ async function viewMemories(main, params) {
     h('label', { class: 'field' }, 'Owner', owner),
     h('label', { class: 'field' }, 'Visibility', vis),
     h('label', { class: 'field' }, 'As of (time travel)', asOf),
-    h('label', { class: 'check' }, hist, 'Include superseded'));
+    h('label', { class: 'check' }, hist, 'Include superseded'),
+    staleDays > 0 ? h('label', { class: 'check', title: `Nobody has written or confirmed them for ${staleDays} days` }, onlyStale, 'Only stale') : null);
   const recallFilters = h('div', { class: 'form cols' },
     h('label', { class: 'field' }, 'Facts', k),
     h('label', { class: 'field' }, 'As of (time travel)', asOf.cloneNode()));
@@ -624,12 +681,25 @@ async function viewMemories(main, params) {
     } catch (e) { fill(results, errorBox(e)); }
   }
 
+  async function runStale() {
+    more.classList.add('hidden');
+    const r = await cypher('CALL memory.stale({limit: 200}) YIELD id, text, owner, created_at, confirmations, contributors, last_confirmed, stale RETURN id, text, owner, created_at, confirmations, contributors, last_confirmed, stale');
+    fill(results, table([
+      { label: 'Memory', cell: f => h('div', { class: 'clip' }, f.text) },
+      { label: 'Owner', cell: f => f.owner || '–' },
+      { label: 'Last confirmed', cell: f => timeCell(f.last_confirmed) },
+      { label: 'Confirmed', cell: confirmBadges },
+    ], r.objs, { onRow: f => openFact(f.id, run), empty: `No memory has gone ${staleDays} days without being written or confirmed.` }));
+  }
+
   async function runBrowse(appendRows) {
+    if (onlyStale.checked) return runStale();
     const limit = 50;
     const conds = [];
     const p = { skip: st.skip, limit };
     if (st.q) { conds.push('toLower(f.text) CONTAINS toLower($q)'); p.q = st.q; }
     if (owner.value.trim()) { conds.push('f.owner = $owner'); p.owner = owner.value.trim(); }
+    if (st.team) { conds.push('f.visibility = $team'); p.team = 'team:' + st.team; }
     if (vis.value === 'team') conds.push("f.visibility STARTS WITH 'team:'");
     else if (vis.value) { conds.push('f.visibility = $vis'); p.vis = vis.value; }
     const subject = subj.value.trim();
@@ -637,19 +707,22 @@ async function viewMemories(main, params) {
     if (subject) p.subject = subject;
     if (conds.length) q += (subject ? ' AND ' : ' WHERE ') + conds.join(' AND ');
     q += ' WITH DISTINCT f OPTIONAL MATCH (f)-[:ABOUT]->(e:Entity) WITH f, collect(DISTINCT e.name) AS about' +
-      ' RETURN id(f) AS id, f.text AS text, f.visibility AS visibility, f.owner AS owner, f.valid_from AS valid_from, f.valid_to AS valid_to, about' +
+      ' RETURN id(f) AS id, f.text AS text, f.visibility AS visibility, f.owner AS owner, f.valid_from AS valid_from, f.valid_to AS valid_to, about,' +
+      ' coalesce(f.updated_by, f.owner) AS changed_by, coalesce(f.updated_at, f.created_at) AS changed_at' +
       ' ORDER BY valid_from DESC SKIP $skip LIMIT $limit';
     const opts = { temporal: hist.checked ? 'all' : 'current' };
     if (asOf.value) opts.as_of = toIso(asOf.value);
     const r = await cypher(q, p, opts);
     const rows = r.objs.sort((a, b) => String(b.valid_from).localeCompare(String(a.valid_from)));
+    const conf = await confirmationsOf(rows.map(f => f.id));
     const tbl = table([
       { label: 'Memory', cell: f => h('div', { class: 'clip' }, f.text) },
       { label: 'About', cell: f => chips(f.about) },
       { label: 'Visibility', cell: f => visBadge(f.visibility) },
       { label: 'Owner', cell: f => f.owner || '–' },
       { label: 'Saved', cell: f => timeCell(f.valid_from) },
-      { label: 'Status', cell: statusOf },
+      { label: 'Last changed by', cell: f => h('span', { class: 'nowrap', title: f.changed_at || '' }, f.changed_by || '–', f.changed_at ? h('span', { class: 'muted' }, ' · ' + ago(f.changed_at)) : null) },
+      { label: 'Status', cell: f => h('span', { class: 'chips' }, statusOf(f), confirmBadges(conf[f.id])) },
     ], rows, { onRow: f => openFact(f.id, run), empty: 'No memories match.' });
     if (appendRows && rows.length) {
       const body = results.querySelector('tbody');
@@ -686,10 +759,11 @@ async function viewMemories(main, params) {
   const form = h('form', { class: 'search', onsubmit: (e) => { e.preventDefault(); run(); } },
     qInput, h('button', { class: 'primary', type: 'submit' }, 'Search'));
   more.append(h('button', { onclick: () => { st.skip += 50; run(true); } }, 'Load more'));
-  for (const el of [vis, hist, asOf]) el.addEventListener('change', () => run());
+  for (const el of [vis, hist, asOf, onlyStale]) el.addEventListener('change', () => run());
 
   fill(main,
     header('Memories', 'Browse, search and correct what your agents remember.',
+      isAdmin() ? h('button', { onclick: () => restrictedList(run) }, 'Restricted') : null,
       h('button', { class: 'primary', onclick: () => addMemory(run) }, '+ Add memory')),
     h('div', { class: 'card' }, h('div', { class: 'form' }, h('div', { class: 'row' }, modeTabs), form, browseFilters, recallFilters)),
     h('div', { class: 'card pad0 section' }, results),
@@ -702,14 +776,15 @@ function memoryForm(init) {
   const text = h('textarea', { rows: 4, required: true, value: init.text || '' });
   const about = h('input', { placeholder: 'checkout-api, Alex', value: (init.about || []).join(', ') });
   const source = h('input', { placeholder: 'ticket://INC-1234 or a URL', value: init.source || '' });
-  const vis = h('input', { value: init.visibility || 'private', list: 'vis-options' });
+  const orgMode = !!memorySettings().organisation_mode;
+  const vis = h('input', { value: init.visibility || '', placeholder: orgMode ? 'company (organisation mode)' : 'private', list: 'vis-options' });
   const list = h('datalist', { id: 'vis-options' }, ['private', 'company', 'team:'].map(v => h('option', { value: v })));
   return {
     fields: [
       h('label', { class: 'field' }, 'Memory (one self-contained fact)', text),
       h('label', { class: 'field' }, 'About (comma-separated)', about),
       h('label', { class: 'field' }, 'Source', source),
-      h('label', { class: 'field' }, 'Visibility (private, team:<id> or company)', vis, list),
+      h('label', { class: 'field' }, `Visibility (private, team:<id> or company; empty: ${orgMode ? 'company' : 'private'})`, vis, list),
     ],
     body() {
       const b = { text: text.value.trim() };
@@ -744,51 +819,258 @@ function addMemory(after) {
   });
 }
 
+/* For a write action (WRITE_ACTIONS), what it did to one object comes from
+   the created / updated / deleted lists. Any other action (sign_in,
+   token_created, share, ...) is shown by its label, in plain words. */
+function cap(t) { return t ? t[0].toUpperCase() + t.slice(1) : t; }
+
+/* One list for a memory: its audit entries and its versions (the
+   SUPERSEDES chain), newest first. Each event: { at, what, who, owner, link, now }.
+   `sup` is the SUPERSEDES edge that closed this version, if any: its owner
+   replaced it, and the audit entry that created it is that replacement. */
+function factTimeline(id, f, newer, older, sup, trail) {
+  const ev = [];
+  const byTime = (a, b) => String(a.valid_from).localeCompare(String(b.valid_from));
+  newer = newer.filter(x => x.id !== id).sort(byTime);
+  older = older.filter(x => x.id !== id).sort(byTime).reverse();
+  let created = false;
+  let replacedBy = null;
+  for (const x of trail) {
+    const has = (k) => (x[k] || []).includes(id);
+    if (!WRITE_ACTIONS.has(x.action)) { ev.push({ at: x.at, what: actionLabel(x.action), who: x.actor }); continue; }
+    if (has('created')) {
+      created = true;
+      ev.push({ at: x.at, what: older.length ? 'replaced an older version' : 'created', who: x.actor, link: older[0] });
+    } else if (has('deleted')) {
+      ev.push({ at: x.at, what: 'deleted', who: x.actor });
+    } else if (has('updated') && sup && (x.created || []).includes(sup.edge)) {
+      replacedBy = x.actor;
+    } else if (has('updated')) {
+      ev.push({ at: x.at, what: x.action === 'consolidate' ? 'edited by consolidation' : 'edited', who: x.actor });
+    }
+  }
+  // Without the creating audit entry the creator is unknown: show the owner.
+  if (!created) ev.push({ at: f.created_at || f.valid_from, what: older.length ? 'replaced an older version' : 'created', owner: f.owner, link: older[0] });
+  if (f.valid_to) {
+    const next = (sup && newer.find(n => n.id === sup.id)) || newer[0];
+    ev.push(next
+      ? { at: f.valid_to, what: 'replaced by a newer version', who: replacedBy || (sup && sup.by) || null, link: next }
+      : { at: f.valid_to, what: 'stopped being true', who: replacedBy });
+  }
+  // The direct neighbours are linked from the replace events above.
+  newer.forEach((n, i) => { if (i > 0 || !f.valid_to) ev.push({ at: n.valid_from, what: 'newer version', who: n.owner, link: n, now: i === newer.length - 1 && !n.valid_to }); });
+  older.forEach((o, i) => { if (i > 0) ev.push({ at: o.valid_from, what: 'earlier version', who: o.owner, link: o }); });
+  const t = (x) => Date.parse(x) || 0;
+  ev.sort((a, b) => t(b.at) - t(a.at));
+  if (!f.valid_to && ev.length) ev[0].now = true;
+  return ev;
+}
+
+function timelineList(events, open) {
+  if (!events.length) return h('div', { class: 'muted small' }, 'Nothing recorded yet.');
+  return h('ul', { class: 'timeline' }, events.map(e => h('li', { class: e.now ? 'now' : null },
+    h('div', null, h('b', null, cap(e.what)), e.who ? h('span', null, ' by ', e.who) : null, e.owner ? h('span', { class: 'muted' }, ' · owner ', e.owner) : null),
+    h('div', { class: 'small muted', title: e.at || '' }, e.at ? when(e.at) : 'time not recorded'),
+    e.link ? h('button', { class: 'link', onclick: () => open(e.link.id) }, clip(e.link.text, 140)) : null)));
+}
+
 async function openFact(id, after) {
   const d = drawer(h('div', null, h('div', { class: 'muted small' }, 'Memory'), h('code', null, id)), loading());
   try {
-    const [main, newer, older, conflicts, trail] = await Promise.all([
+    const [main, newer, older, sup, conflicts, trail] = await Promise.all([
       cypher('MATCH (f:Fact) WHERE id(f) = $id OPTIONAL MATCH (f)-[:ABOUT]->(e:Entity) OPTIONAL MATCH (f)-[:FROM]->(s:Episode) ' +
         'RETURN f.text AS text, f.visibility AS visibility, f.owner AS owner, f.valid_from AS valid_from, f.valid_to AS valid_to, f.confidence AS confidence, ' +
+        'f.created_at AS created_at, f.updated_by AS updated_by, f.updated_at AS updated_at, ' +
         'collect(DISTINCT e.name) AS about, collect(DISTINCT s.source_uri) AS sources', { id }, { temporal: 'all' }),
-      cypher('MATCH (n:Fact)-[:SUPERSEDES*1..3]->(f:Fact) WHERE id(f) = $id RETURN id(n) AS id, n.text AS text, n.valid_from AS valid_from', { id }, { temporal: 'all' }),
-      cypher('MATCH (f:Fact)-[:SUPERSEDES*1..3]->(o:Fact) WHERE id(f) = $id RETURN id(o) AS id, o.text AS text, o.valid_from AS valid_from', { id }, { temporal: 'all' }),
+      cypher('MATCH (n:Fact)-[:SUPERSEDES*1..3]->(f:Fact) WHERE id(f) = $id RETURN DISTINCT id(n) AS id, n.text AS text, n.owner AS owner, n.valid_from AS valid_from, n.valid_to AS valid_to', { id }, { temporal: 'all' }),
+      cypher('MATCH (f:Fact)-[:SUPERSEDES*1..3]->(o:Fact) WHERE id(f) = $id RETURN DISTINCT id(o) AS id, o.text AS text, o.owner AS owner, o.valid_from AS valid_from, o.valid_to AS valid_to', { id }, { temporal: 'all' }),
+      cypher('MATCH (n:Fact)-[r:SUPERSEDES]->(f:Fact) WHERE id(f) = $id RETURN id(n) AS id, id(r) AS edge, r.owner AS by', { id }, { temporal: 'all' }),
       cypher('MATCH (f:Fact)-[r:CONFLICTS_WITH]-(o:Fact) WHERE id(f) = $id RETURN id(o) AS id, o.text AS text, r.similarity AS similarity, r.reason AS reason', { id }, { temporal: 'all' }),
-      audit({ object: id, limit: 20 }).catch(() => []),
+      audit({ object: id, limit: 50 }).catch(() => []),
     ]);
     const f = main.objs[0];
-    if (!f) { fill(d.body, h('div', { class: 'empty' }, 'This id is not a memory you can see (it may be a subject, a source or a link).')); return; }
-    const history = [
-      ...newer.objs.map(x => Object.assign(x, { rel: 'newer' })),
-      Object.assign({ id, text: f.text, valid_from: f.valid_from, rel: 'this' }),
-      ...older.objs.map(x => Object.assign(x, { rel: 'older' })),
-    ].sort((a, b) => String(b.valid_from).localeCompare(String(a.valid_from)));
+    const [access, conf] = await Promise.all([sharesOf(id), f ? confirmationsOf([id]) : {}]);
+    const c = conf[id];
+    if (!f) {
+      // Administrators see that a restricted memory exists and who can read it, never its text.
+      if (access && access.row.restricted) { fill(d.body, restrictedNotice(), whoCanSee(id, access, null, () => openFact(id, after))); return; }
+      fill(d.body, h('div', { class: 'empty' }, 'This id is not a memory you can see (it may be a subject, a source or a link).'));
+      return;
+    }
+    const reopen = () => openFact(id, after);
+    const events = factTimeline(id, f, newer.objs, older.objs, sup.objs[0], trail);
     fill(d.body,
       h('p', { class: 'fact-text' }, f.text),
-      h('div', { class: 'row' }, statusOf(f), visBadge(f.visibility), f.confidence !== null && f.confidence < 1 ? badge(`confidence ${f.confidence}`, 'warn') : null),
+      h('div', { class: 'row' }, statusOf(f), visBadge(f.visibility), confirmBadges(c), f.confidence !== null && f.confidence < 1 ? badge(`confidence ${f.confidence}`, 'warn') : null),
       h('h3', null, 'Details'),
       h('dl', { class: 'kv' },
         h('dt', null, 'Id'), h('dd', null, copyLine(id)),
         h('dt', null, 'Owner'), h('dd', null, f.owner || '–'),
+        h('dt', null, 'Last changed'), h('dd', null, f.updated_by || f.owner || '–', ' · ', timeCell(f.updated_at || f.created_at)),
         h('dt', null, 'Valid from'), h('dd', null, timeCell(f.valid_from)),
         h('dt', null, 'Valid to'), h('dd', null, f.valid_to ? timeCell(f.valid_to) : 'still true'),
         h('dt', null, 'About'), h('dd', null, f.about.length ? chips(f.about) : '–'),
         h('dt', null, 'Sources'), h('dd', null, f.sources.length ? f.sources.map(x => h('div', null, h('code', null, x))) : '–')),
-      history.length > 1 ? [h('h3', null, 'History'), h('ul', { class: 'timeline' }, history.map(x => h('li', { class: x.rel === 'this' && !f.valid_to ? 'now' : null },
-        h('div', { class: 'small muted' }, when(x.valid_from), x.rel === 'this' ? ' · this version' : ''),
-        x.rel === 'this' ? h('div', null, x.text) : h('button', { class: 'link', onclick: () => openFact(x.id, after) }, x.text))))] : null,
+      access ? whoCanSee(id, access, f, reopen) : null,
+      c ? [h('h3', null, Number(c.confirmations) > 1 ? `Confirmed by ${c.confirmations}` : 'Confirmed by its author only'),
+        h('ul', { class: 'plain' }, (c.contributors || []).map(p => h('li', null, h('b', null, p.principal), h('span', { class: 'muted small' },
+          ' · first ' + when(p.first_at), p.last_at !== p.first_at ? ' · last ' + when(p.last_at) : '')))),
+        c.stale ? h('p', { class: 'notice warn' }, 'Stale: nobody has written or confirmed it since ', when(c.last_confirmed), '.') : null] : null,
+      h('h3', null, 'History'), timelineList(events, (vid) => openFact(vid, after)),
       conflicts.objs.length ? [h('h3', null, 'Conflicts'), conflicts.objs.map(c => h('div', { class: 'notice warn' },
         h('button', { class: 'link', onclick: () => openFact(c.id, after) }, c.text),
         h('div', { class: 'small muted' }, `${c.reason || ''}${c.similarity ? ' · similarity ' + Number(c.similarity).toFixed(2) : ''}`)))] : null,
-      h('h3', null, 'Audit trail'), trail.length ? auditTable(trail, true) : h('div', { class: 'muted small' }, 'No writes recorded for this id.'));
+      trail.length ? null : h('p', { class: 'muted small' }, 'No audit entries you can see for this memory; the history above comes from its stored versions.'));
     const foot = $('.drawer-foot', d.el) || h('div', { class: 'drawer-foot' });
     fill(foot,
       f.valid_to ? null : h('button', { class: 'primary', onclick: () => replaceFact(id, f, after) }, 'Replace with a new version'),
+      access ? h('button', { onclick: () => shareFact(id, access, reopen) }, 'Share') : null,
+      f.valid_to || !c ? null : h('button', { onclick: () => confirmFact(id, reopen) }, 'Confirm it is still true'),
       h('button', { onclick: () => { location.hash = '#/query?q=' + encodeURIComponent(`MATCH (f:Fact) WHERE id(f) = $id RETURN f, f.visibility, f.owner, f.valid_from, f.valid_to`) + '&p=' + encodeURIComponent(JSON.stringify({ id })); } }, 'Open in Query'),
       h('span', { class: 'spacer' }),
       h('button', { class: 'danger', onclick: () => deleteFact(id, f, d, after) }, 'Delete'));
     if (!foot.parentNode) d.el.append(foot);
   } catch (e) { fill(d.body, errorBox(e)); }
+}
+
+/* ---------- sharing ---------- */
+
+function myName() { return S.me ? S.me.principal : (S.overview && S.overview.caller ? S.overview.caller.principal : null); }
+function isAdmin() { return !!((S.overview && S.overview.caller && S.overview.caller.admin) || (S.me && S.me.role === 'admin')); }
+
+/** `memory.shares` for `id`, from the partition that holds it: { p, row } or null. */
+async function sharesOf(id) {
+  for (const p of S.partitions) {
+    try {
+      const r = await cypher('CALL memory.shares($id) YIELD owner, visibility, restricted, shares RETURN owner, visibility, restricted, shares', { id }, { partitions: [p] });
+      if (r.objs[0]) return { p, row: r.objs[0] };
+    } catch (e) { if (e.code !== 'NOT_FOUND') throw e; }
+  }
+  return null;
+}
+
+function restrictedNotice() {
+  return h('div', { class: 'notice warn' }, h('b', null, 'Restricted memory. '),
+    'Only its owner and the people named below can read it, by its id. It never appears in lists, recall or search, and every read is recorded in the audit trail.');
+}
+
+const RIGHTS = { read: 'can read', edit: 'can edit' };
+
+/** The "Who can see this" panel: owner, visibility, teams, named people with their rights, restricted flag. */
+function whoCanSee(id, access, f, reload) {
+  const a = access.row;
+  const me = myName();
+  const vis = a.visibility || 'private';
+  const scope = a.restricted ? 'Not used while restricted'
+    : vis === 'company' ? 'Everyone with company access'
+      : vis.startsWith('team:') ? `Members of team ${vis.slice(5)} and its sub-teams`
+        : 'Only the owner';
+  const people = a.shares || [];
+  const canManage = a.owner === me || isAdmin() || people.some(x => x.principal === me && x.right === 'edit');
+  const remove = async (who) => {
+    const ok = await confirmAction({ title: `Stop sharing with ${who}?`, body: h('p', { class: 'muted' }, `${who} loses access from their next request.`), label: 'Remove' });
+    if (!ok) return;
+    try {
+      await cypher('CALL memory.unshare($id, $who) YIELD changed RETURN changed', { id, who }, { partitions: [access.p] });
+      toast(`No longer shared with ${who}`);
+      reload();
+    } catch (e) { fail(e); }
+  };
+  const restrictButton = (a.owner === me || (isAdmin() && !a.restricted))
+    ? h('button', { class: 'sm', onclick: () => toggleRestricted(id, access, reload) }, a.restricted ? 'Unmark restricted' : 'Mark restricted')
+    : null;
+  return h('section', { class: 'who' },
+    h('h3', null, 'Who can see this'),
+    a.restricted && f ? restrictedNotice() : null,
+    h('dl', { class: 'kv' },
+      h('dt', null, 'Owner'), h('dd', null, a.owner || '–'),
+      h('dt', null, 'Visibility'), h('dd', null, visBadge(vis), a.restricted ? [' ', badge('restricted', 'bad')] : null),
+      h('dt', null, 'Teams'), h('dd', null, scope),
+      h('dt', null, 'Named people'), h('dd', null, people.length
+        ? h('ul', { class: 'share-list' }, people.map(x => h('li', null,
+          h('span', null, x.principal), ' ', badge(RIGHTS[x.right] || x.right, x.right === 'edit' ? 'violet' : 'info'),
+          h('span', { class: 'muted small' }, ` shared by ${x.by} `, timeCell(x.at)),
+          canManage || x.principal === me ? h('button', { class: 'sm ghost', 'aria-label': `Remove ${x.principal}`, onclick: () => remove(x.principal) }, 'Remove') : null)))
+        : h('span', { class: 'muted' }, 'Nobody by name'))),
+    h('div', { class: 'row' },
+      canManage && !(a.restricted && a.owner !== me && !people.some(x => x.principal === me)) ? h('button', { class: 'sm', onclick: () => shareFact(id, access, reload) }, 'Share…') : null,
+      restrictButton));
+}
+
+function shareFact(id, access, reload) {
+  modal((close) => {
+    const who = h('input', { placeholder: 'username or principal', 'aria-label': 'Person', autocomplete: 'off' });
+    const right = h('select', { 'aria-label': 'Right' }, h('option', { value: 'read' }, 'Can read'), h('option', { value: 'edit' }, 'Can edit (and share on)'));
+    const save = h('button', { class: 'primary', type: 'submit' }, 'Share');
+    return h('form', {
+      class: 'form',
+      onsubmit: async (e) => {
+        e.preventDefault();
+        const name = who.value.trim();
+        if (!name) return toast('Name the person to share with', true);
+        save.disabled = true;
+        try {
+          await cypher('CALL memory.share($id, $who, $right) YIELD changed RETURN changed', { id, who: name, right: right.value }, { partitions: [access.p] });
+          toast(`Shared with ${name}`);
+          close();
+          reload();
+        } catch (err) { fail(err); save.disabled = false; }
+      },
+    }, h('h2', null, 'Share this memory'),
+    h('p', { class: 'muted' }, 'The person reads it wherever they read their own memories. With “can edit” they may also change its text and share it on; only the owner changes who owns it or deletes it.'),
+    h('label', { class: 'field' }, 'Person', who),
+    h('label', { class: 'field' }, 'Right', right),
+    h('div', { class: 'row end' }, h('button', { type: 'button', onclick: close }, 'Cancel'), save));
+  });
+}
+
+async function toggleRestricted(id, access, reload) {
+  const on = !access.row.restricted;
+  const ok = await confirmAction(on ? {
+    title: 'Mark this memory restricted?',
+    body: [h('p', null, 'Only its owner and the people it is shared with can read it, and only by its id. It leaves lists, recall and search for everyone, its team and administrators included, and every read is recorded.'),
+      access.row.owner === myName() ? null : h('p', { class: 'muted' }, 'Only the owner can unmark it.')],
+    label: 'Mark restricted',
+  } : {
+    title: 'Unmark restricted?',
+    body: h('p', null, 'It becomes visible again by its visibility and shares, in lists, recall and search.'),
+    label: 'Unmark',
+  });
+  if (!ok) return;
+  try {
+    await cypher('CALL memory.restrict($id, $on) YIELD changed RETURN changed', { id, on }, { partitions: [access.p] });
+    toast(on ? 'Marked restricted' : 'No longer restricted');
+    reload();
+  } catch (e) { fail(e); }
+}
+
+/** Administrators: which restricted memories exist and who can read them (never their text). */
+async function restrictedList(after) {
+  const d = drawer(h('div', null, h('div', { class: 'muted small' }, 'Memories'), h('b', null, 'Restricted')), loading());
+  try {
+    const r = await cypher('CALL memory.restricted() YIELD id, owner, visibility, shares RETURN id, owner, visibility, shares');
+    fill(d.body,
+      h('p', { class: 'muted' }, 'Restricted memories are read only by their owner and the people they are shared with. You can see that they exist and who can read them.'),
+      table([
+        { label: 'Id', cell: x => h('code', null, short(x.id)) },
+        { label: 'Owner', cell: x => x.owner },
+        { label: 'Named people', num: true, cell: x => num(x.shares) },
+      ], r.objs, { empty: 'No restricted memories.', onRow: (x) => openFact(x.id, after) }));
+  } catch (e) { fill(d.body, errorBox(e)); }
+}
+
+/** `memory.confirm` in the partition that holds `id`. */
+async function confirmFact(id, after) {
+  let done = false;
+  let last = null;
+  for (const p of S.partitions) {
+    try {
+      await cypher('CALL memory.confirm($id) YIELD id RETURN id', { id }, { partitions: [p] });
+      done = true;
+      break;
+    } catch (e) { last = e; if (e.code !== 'NOT_FOUND') break; }
+  }
+  if (done) { toast('Confirmed'); after(); } else fail(last || new Error('memory not found'));
 }
 
 function replaceFact(id, f, after) {
@@ -1143,12 +1425,19 @@ async function viewPeople(main) {
     const teams = h('input', { value: (u.teams || []).join(', ') });
     const company = h('input', { type: 'checkbox', checked: !!u.company });
     const save = h('button', { class: 'primary', type: 'submit' }, 'Save changes');
+    const owned = h('span', { class: 'muted' }, '…');
+    const tokenList = h('div', null, loading('Loading tokens…'));
+    const activity = h('div', null, loading('Loading activity…'));
     const d = drawer(h('div', null, h('div', { class: 'muted small' }, 'Person'), h('b', null, u.username)), [
       h('dl', { class: 'kv' },
         h('dt', null, 'Status'), h('dd', null, personStatus(u)),
         h('dt', null, 'Active tokens'), h('dd', null, num(u.tokens)),
+        h('dt', null, 'Memories owned'), h('dd', null, owned),
         h('dt', null, 'Added'), h('dd', null, when(u.created_at)),
         h('dt', null, 'Changed'), h('dd', null, when(u.updated_at))),
+      h('h3', null, 'Tokens'), tokenList,
+      h('h3', null, 'Recent activity'), activity,
+      h('h3', null, 'Profile'),
       h('form', {
         class: 'form section',
         onsubmit: async (e) => {
@@ -1177,6 +1466,7 @@ async function viewPeople(main) {
       self ? null : u.disabled
         ? h('button', { onclick: () => setDisabled(u, false, d) }, 'Enable')
         : h('button', { class: 'danger', onclick: () => setDisabled(u, true, d) }, 'Disable')));
+    personDetails(u.username, owned, tokenList, activity);
   }
 
   async function setDisabled(u, disabled, d) {
@@ -1235,14 +1525,98 @@ async function viewPeople(main) {
   load();
 }
 
+/* What a person can use, owns and did: their tokens, how many current
+   memories they own and their latest audit entries (any action name). */
+async function personDetails(name, owned, tokenList, activity) {
+  const [tokens, count, trail] = await Promise.all([
+    api('/v1/admin/tokens').then(r => r.tokens || [], e => e),
+    cypher('MATCH (f:Fact) WHERE f.owner = $name RETURN count(f) AS n', { name }).then(r => r.objs[0] ? r.objs[0].n : 0, e => e),
+    audit({ actor: name, limit: 20 }).catch(e => e),
+  ]);
+  fill(owned, count instanceof Error ? '–' : h('a', { href: '#/memories?owner=' + encodeURIComponent(name) }, num(count)));
+  if (tokens instanceof Error) fill(tokenList, h('div', { class: 'muted small' }, tokens.status === 409 ? tokens.message : 'Tokens could not be listed.'));
+  else {
+    const mine = tokens.filter(t => t.principal === name || t.owner === name)
+      .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+    fill(tokenList, mine.length ? h('ul', { class: 'plain' }, mine.map(t => h('li', null,
+      h('b', null, t.name), t.principal !== name ? h('span', { class: 'muted' }, ' acts as ' + t.principal) : null,
+      h('span', { class: 'muted small' }, ' · created ' + when(t.created_at)),
+      t.admin ? [' ', badge('admin', 'bad')] : null))) : h('div', { class: 'muted small' }, 'No active tokens.'));
+  }
+  if (trail instanceof Error) { fill(activity, errorBox(trail)); return; }
+  fill(activity, trail.length ? h('ul', { class: 'timeline' }, trail.map(x => h('li', null,
+    h('div', null, h('b', null, cap(isWrite(x) ? 'wrote' : actionLabel(x.action))), ' ', auditDetails(x)),
+    h('button', { class: 'link small', title: x.at, onclick: () => openAudit(x) }, when(x.at))))) : h('div', { class: 'muted small' }, 'Nothing recorded for this person yet.'));
+}
+
 /* ---------- Audit ---------- */
+
+const AUDIT_FIELDS = 'id, at, seq, actor, action, maintenance, statement_sha256, idempotency_key, created, updated, deleted, ids_omitted, subject, detail, prev_hash, hash';
+
+/* action → [label, badge kind, group]; actions not listed render as their own name. */
+const AUDIT_ACTIONS = {
+  statement: ['Write', null, 'Writes'],
+  admin: ['Admin command', 'info', 'Writes'],
+  sign_in: ['Signed in', 'green', 'Sign-in'],
+  sign_in_failed: ['Sign-in failed', 'warn', 'Sign-in'],
+  lockout: ['Account locked', 'bad', 'Sign-in'],
+  sign_out: ['Signed out', null, 'Sign-in'],
+  user_added: ['Person added', 'cyan', 'People and tokens'],
+  user_changed: ['Person changed', 'cyan', 'People and tokens'],
+  password_reset: ['Password reset', 'violet', 'People and tokens'],
+  token_created: ['Token created', 'cyan', 'People and tokens'],
+  token_revoked: ['Token revoked', 'warn', 'People and tokens'],
+  alert: ['Alert', 'bad', 'Alerts'],
+  inbox_unreadable: ['Unreadable event', 'bad', 'Alerts'],
+  consolidate: ['Consolidation', 'info', 'Server'],
+  reembed: ['Re-embedding', 'info', 'Server'],
+  'vector-index': ['Vector index build', 'info', 'Server'],
+  housekeeping: ['Housekeeping', 'info', 'Server'],
+  audit_retention: ['Retention cleanup', 'info', 'Server'],
+  internal: ['Server write', 'info', 'Server'],
+  share: ['Shared', 'violet', 'Sharing'],
+  unshare: ['Unshared', 'violet', 'Sharing'],
+  restrict: ['Restricted', 'bad', 'Sharing'],
+  unrestrict: ['Unrestricted', 'violet', 'Sharing'],
+  restricted_view: ['Restricted read', 'warn', 'Sharing'],
+};
+const WRITE_ACTIONS = new Set(['statement', 'admin', 'consolidate', 'reembed', 'vector-index', 'housekeeping', 'internal', 'share', 'unshare', 'restrict', 'unrestrict']);
+
+function actionLabel(a) { const k = AUDIT_ACTIONS[a]; return k ? k[0] : String(a || '?').replace(/[_-]+/g, ' '); }
+function actionBadge(a) { const k = AUDIT_ACTIONS[a]; const el = badge(actionLabel(a), k ? k[1] : null); el.title = a; return el; }
+function hasChanges(x) { return (x.created || []).length + (x.updated || []).length + (x.deleted || []).length > 0 || !!x.ids_omitted; }
+/** A write (it changed stored objects), as opposed to a sign-in, people or alert event. */
+function isWrite(x) { return WRITE_ACTIONS.has(x.action) || (!AUDIT_ACTIONS[x.action] && hasChanges(x)); }
+
+/** Who is looking: administrators and auditors see every entry, anyone else only their own. */
+function auditRole() {
+  if (S.overview) return S.overview.caller.admin ? 'admin' : 'member';
+  return (S.me && S.me.role) || 'member';
+}
+function seesAll() { const r = auditRole(); return r === 'admin' || r === 'auditor'; }
+
+/** Newest first by time (the number of fraction digits varies), then by commit. */
+function newestFirst(a, b) { return (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0) || (b.seq || 0) - (a.seq || 0); }
 
 async function audit(opts) {
   const o = {};
   for (const [k, v] of Object.entries(opts)) if (v !== undefined && v !== '' && v !== null) o[k] = v;
-  const r = await cypher('CALL memory.audit($opts) YIELD id, at, seq, actor, action, maintenance, idempotency_key, created, updated, deleted, ids_omitted ' +
-    'RETURN id, at, seq, actor, action, maintenance, idempotency_key, created, updated, deleted, ids_omitted', { opts: o });
-  return r.objs.sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, opts.limit || 100);
+  const r = await cypher(`CALL memory.audit($opts) YIELD ${AUDIT_FIELDS} RETURN ${AUDIT_FIELDS}`, { opts: o });
+  return r.objs.sort(newestFirst).slice(0, opts.limit || 100);
+}
+
+/**
+ * Entries since `opts.since`, newest first, and `cutoff`: when a partition
+ * hit the limit, entries older than `cutoff` may be missing (null = complete).
+ * Each partition returns up to `limit` rows, so the limit-th newest row is at
+ * or after every truncated partition's oldest row.
+ */
+async function auditWindow(opts) {
+  const o = {};
+  for (const [k, v] of Object.entries(opts)) if (v !== undefined && v !== '' && v !== null) o[k] = v;
+  const r = await cypher(`CALL memory.audit($opts) YIELD ${AUDIT_FIELDS} RETURN ${AUDIT_FIELDS}`, { opts: o });
+  const rows = r.objs.sort(newestFirst);
+  return { rows, cutoff: rows.length >= opts.limit ? rows[opts.limit - 1].at : null };
 }
 
 function changes(x) {
@@ -1250,54 +1624,306 @@ function changes(x) {
   return h('span', { class: 'chips' }, c ? badge(`+${c} created`, 'green') : null, u ? badge(`~${u} updated`, 'info') : null, d ? badge(`−${d} deleted`, 'bad') : null, x.ids_omitted ? badge('ids hidden') : null, !c && !u && !d && !x.ids_omitted ? h('span', { class: 'muted' }, 'settings only') : null);
 }
 
+function auditDetails(x) {
+  const ev = x.subject || x.detail;
+  if (!ev) return isWrite(x) || hasChanges(x) ? changes(x) : h('span', { class: 'muted' }, '–');
+  return h('div', { class: 'au-ev' },
+    x.subject ? h('span', { class: 'au-subj' }, x.subject) : null,
+    x.detail ? h('span', { class: 'muted', title: x.detail }, clip(x.detail, 140)) : null,
+    hasChanges(x) ? changes(x) : null);
+}
+
 function auditTable(rows, compact) {
   const cols = [
-    { label: 'When', cell: x => h('span', { title: x.at }, compact ? ago(x.at) : when(x.at)) },
-    { label: 'Who', cell: x => h('span', null, x.actor, x.maintenance ? badge('server', 'info') : null) },
-    { label: 'Action', cell: x => badge(x.action) },
-    { label: 'Changes', cell: changes },
+    { label: 'When', cell: x => h('span', { class: 'nowrap', title: x.at }, compact ? ago(x.at) : when(x.at)) },
+    { label: 'Who', cell: x => h('span', null, x.actor, x.maintenance ? [' ', badge('server', 'info')] : null) },
+    { label: 'Action', cell: x => actionBadge(x.action) },
+    { label: 'Details', cell: auditDetails },
   ];
-  return table(cols, rows, { onRow: openAudit, empty: 'No writes recorded yet.' });
+  return table(cols, rows, { onRow: openAudit, empty: seesAll() ? 'Nothing recorded for these filters.' : 'Nothing recorded for you yet.' });
 }
 
 function openAudit(x) {
-  const ids = (label, list, kind) => list && list.length ? [h('h3', null, label), h('div', { class: 'chips' }, list.map(id => h('button', { class: 'sm mono', onclick: () => openFact(id) }, short(id))))] : null;
+  // Only administrators can open memories from here; others see the ids.
+  const idChip = (id) => S.overview ? h('button', { class: 'sm mono', title: id, onclick: () => openFact(id) }, short(id)) : h('code', { class: 'badge', title: id }, short(id));
+  const ids = (label, list) => list && list.length ? [h('h3', null, label), h('div', { class: 'chips' }, list.map(idChip))] : null;
+  const hash = (label, v) => v ? [h('dt', null, label), h('dd', null, h('code', { class: 'au-hash' }, v))] : null;
   drawer(h('div', null, h('div', { class: 'muted small' }, 'Audit entry'), h('code', null, x.id)), [
     h('dl', { class: 'kv' },
       h('dt', null, 'When'), h('dd', null, `${when(x.at)} (${x.at})`),
       h('dt', null, 'Who'), h('dd', null, x.actor),
-      h('dt', null, 'Action'), h('dd', null, badge(x.action), x.maintenance ? ' server maintenance' : ''),
+      h('dt', null, 'Action'), h('dd', null, actionBadge(x.action), ' ', h('code', { class: 'muted small' }, x.action), x.maintenance ? ' · server maintenance' : ''),
+      x.subject ? [h('dt', null, 'Subject'), h('dd', null, x.subject)] : null,
+      x.detail ? [h('dt', null, 'Detail'), h('dd', { class: 'au-detail' }, x.detail)] : null,
       h('dt', null, 'Commit'), h('dd', null, `#${x.seq}`),
-      x.idempotency_key ? [h('dt', null, 'Idempotency key'), h('dd', null, h('code', null, x.idempotency_key))] : null),
+      x.idempotency_key ? [h('dt', null, 'Idempotency key'), h('dd', null, h('code', null, x.idempotency_key))] : null,
+      hash('Statement SHA-256', x.statement_sha256),
+      hash('Entry hash', x.hash),
+      hash('Previous hash', x.prev_hash)),
     ids('Created', x.created), ids('Updated', x.updated), ids('Deleted', x.deleted),
-    h('p', { class: 'muted small section' }, 'Ids are memories, subjects, sources or links. Opening one shows it if it is a memory that still exists.'),
+    x.ids_omitted ? h('p', { class: 'muted small' }, `${num(x.ids_omitted)} more ids were changed but not listed.`) : null,
+    hasChanges(x) ? h('p', { class: 'muted small section' }, 'Ids are memories, subjects, sources or links.' + (S.overview ? ' Opening one shows it if it is a memory that still exists.' : '')) : null,
   ]);
 }
 
+/* ----- chain check ----- */
+
+async function auditVerify() {
+  const cols = 'partition, ok, entries, verified, unchained, head, starts_after_removed, broken_seq, broken_id, broken_at, reason';
+  const r = await cypher(`CALL memory.auditVerify() YIELD ${cols} RETURN ${cols}`);
+  S.auditVerify = { at: new Date().toISOString(), rows: r.objs };
+  return S.auditVerify;
+}
+
+function verifyResult(v) {
+  const head = (p) => h('div', { class: 'row' }, h('b', null, p.partition), p.ok ? badge('chain intact', 'green') : badge('chain broken', 'bad'));
+  return h('div', { class: 'au-verify' }, v.rows.map((p) => h('div', { class: 'tile' },
+    head(p),
+    p.ok
+      ? [h('p', null, `${num(p.entries)} entries checked, ${num(p.verified)} verified by their hash.`),
+        p.head ? [h('div', { class: 'small muted' }, 'Head hash'), copyLine(p.head),
+          h('p', { class: 'muted small' }, 'Record this head hash somewhere outside Bamboo (a ticket, a signed note, another system). A later check that cannot reach the same hash means the trail was changed.')]
+          : h('p', { class: 'muted small' }, 'No chained entries yet.')]
+      : [h('p', null, 'The first break:'),
+        h('dl', { class: 'kv' },
+          h('dt', null, 'Commit'), h('dd', null, p.broken_seq === null ? '–' : `#${p.broken_seq}`),
+          h('dt', null, 'Entry'), h('dd', null, p.broken_id ? h('code', null, p.broken_id) : '–'),
+          h('dt', null, 'When'), h('dd', null, p.broken_at ? `${when(p.broken_at)} (${p.broken_at})` : '–'),
+          h('dt', null, 'Reason'), h('dd', null, p.reason || '–')),
+        h('p', { class: 'muted small' }, `${num(p.verified)} of ${num(p.entries)} entries verified before the break.`)],
+    p.unchained ? h('div', { class: 'notice' }, `${num(p.unchained)} older entries were written before the trail was chained, so they cannot be checked.`) : null,
+    p.starts_after_removed ? h('div', { class: 'notice' }, 'Older entries were removed by the retention period; the chain is checked from the oldest kept entry.') : null)),
+  h('div', { class: 'muted small' }, `Checked ${when(v.at)}.`));
+}
+
+function chainStatus(v, run) {
+  if (!seesAll()) return h('div', { class: 'muted small' }, 'Checking the chain is for administrators and auditors.');
+  if (!v) return h('div', null, h('p', { class: 'muted small' }, 'Not checked in this session.'), h('button', { class: 'sm', onclick: run }, 'Verify now'));
+  const broken = v.rows.filter(p => !p.ok);
+  return h('div', null,
+    h('div', { class: 'au-big ' + (broken.length ? 'bad' : 'ok') }, broken.length ? 'Broken' : 'Intact'),
+    h('div', { class: 'muted small' }, broken.length
+      ? `First break at ${broken[0].broken_seq === null ? 'an unknown commit' : '#' + broken[0].broken_seq} (${broken[0].partition})`
+      : `${num(v.rows.reduce((a, p) => a + (p.entries || 0), 0))} entries · ${ago(v.at)}`),
+    h('button', { class: 'sm section', onclick: run }, 'Verify again'));
+}
+
+/* ----- dashboard ----- */
+
+const DASH_LIMIT = 1000;
+
+function lastDays(n) {
+  const out = [];
+  const d = new Date(); d.setHours(0, 0, 0, 0);
+  for (let i = n - 1; i >= 0; i--) { const s = new Date(d); s.setDate(d.getDate() - i); out.push(s); }
+  return out;
+}
+
+/** Count rows per day; a day reaching back before `cutoff` is unknown (null). */
+function perDay(days, rows, cutoff, keep) {
+  const counts = days.map(() => 0);
+  for (const x of rows) {
+    if (!keep(x)) continue;
+    const t = new Date(x.at).getTime();
+    for (let i = days.length - 1; i >= 0; i--) if (t >= days[i].getTime()) { counts[i]++; break; }
+  }
+  const c = cutoff ? new Date(cutoff).getTime() : null;
+  return counts.map((n, i) => (c !== null && days[i].getTime() < c ? null : n));
+}
+
+/** Small grouped bar chart: one group per day, one bar per series; null = unknown ("–"). */
+function dayChart(days, series, label) {
+  const max = Math.max(1, ...series.flatMap(se => se.values.filter(v => v !== null)));
+  const chart = h('div', { class: 'au-chart', role: 'img', 'aria-label': label },
+    days.map((d, i) => h('div', { class: 'au-day' },
+      h('div', { class: 'au-grp' }, series.map((se) => {
+        const v = se.values[i];
+        const bar = h('i', { class: se.cls, 'data-h': v ? Math.max(0.02, v / max) : 0 });
+        return h('div', { class: 'au-col', title: `${d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}: ${v === null ? 'unknown (over the limit)' : num(v)} ${se.name}` },
+          h('span', { class: 'v' + (v ? '' : ' zero') }, v === null ? '–' : String(v)), bar);
+      })),
+      h('div', { class: 'd' }, d.toLocaleDateString(undefined, { weekday: 'short' })))));
+  for (const i of chart.querySelectorAll('i')) i.style.height = (Number(i.dataset.h) * 85).toFixed(1) + '%';
+  return chart;
+}
+
+function legend(series) {
+  return h('div', { class: 'au-legend' }, series.map(se => h('span', null, h('i', { class: se.cls }), se.name)));
+}
+
+function auditDashboard(onPick, onVerify) {
+  const days = lastDays(7);
+  const since = days[0].toISOString();
+  const writes = h('div', null, loading());
+  const signins = h('div', null, loading());
+  const actors = h('div', null, loading());
+  const alerts = h('div', null, loading());
+  const chain = h('div');
+  const runVerify = async () => {
+    fill(chain, loading('Checking…'));
+    try { await onVerify(); } catch (e) { fill(chain, errorBox(e)); }
+  };
+  fill(chain, chainStatus(S.auditVerify, runVerify));
+
+  const capped = (cutoff) => cutoff ? h('div', { class: 'muted small' }, `More than ${num(DASH_LIMIT)} entries: days marked “–” are over the limit.`) : null;
+
+  auditWindow({ since, limit: DASH_LIMIT }).then(({ rows, cutoff }) => {
+    const w = perDay(days, rows, cutoff, isWrite);
+    const total = w.includes(null) ? null : w.reduce((a, b) => a + b, 0);
+    fill(writes, h('div', { class: 'au-total' }, num(total), h('span', { class: 'muted small' }, ' writes')),
+      dayChart(days, [{ name: 'writes', cls: 'w', values: w }], 'Writes per day, last 7 days'), capped(cutoff));
+    const by = new Map();
+    for (const x of rows) by.set(x.actor, (by.get(x.actor) || 0) + 1);
+    const top = [...by.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+    const max = Math.max(1, ...top.map(t => t[1]));
+    fill(actors, top.length ? h('div', { class: 'bars' }, top.map(([who, n]) => h('div', { class: 'bar' },
+      h('button', { class: 'link', title: 'Show only ' + who, onclick: () => onPick({ actor: who }) }, who), h('span', { class: 'muted' }, cutoff ? `${num(n)}+` : num(n)),
+      h('div', { class: 'track' }, h('div', { class: 'fill', 'data-w': n / max })))))
+      : h('div', { class: 'muted small' }, 'No entries in the last 7 days.'),
+    cutoff ? h('div', { class: 'muted small section' }, `Counted from the newest ${num(rows.length)} entries.`) : null);
+    for (const f of actors.querySelectorAll('.fill')) f.style.width = (Number(f.dataset.w) * 100).toFixed(1) + '%';
+  }).catch(e => { fill(writes, errorBox(e)); fill(actors, h('div', { class: 'muted' }, '–')); });
+
+  Promise.all([auditWindow({ since, action: 'sign_in', limit: DASH_LIMIT }), auditWindow({ since, action: 'sign_in_failed', limit: DASH_LIMIT })])
+    .then(([ok, bad]) => {
+      const a = perDay(days, ok.rows, ok.cutoff, () => true), b = perDay(days, bad.rows, bad.cutoff, () => true);
+      const series = [{ name: 'sign-ins', cls: 'ok', values: a }, { name: 'failed', cls: 'bad', values: b }];
+      const sum = (v) => v.includes(null) ? null : v.reduce((x, y) => x + y, 0);
+      fill(signins, h('div', { class: 'au-total' }, num(sum(a)), h('span', { class: 'muted small' }, ' sign-ins · '), num(sum(b)), h('span', { class: 'muted small' }, ' failed')),
+        dayChart(days, series, 'Sign-ins and failed sign-ins per day, last 7 days'), legend(series), capped(ok.cutoff || bad.cutoff));
+    }).catch(e => fill(signins, errorBox(e)));
+
+  auditWindow({ since, action: 'alert', limit: 5 }).then(({ rows }) => {
+    fill(alerts, rows.length ? h('ul', { class: 'au-alerts' }, rows.slice(0, 5).map(x => h('li', { tabindex: '0', onclick: () => openAudit(x), onkeydown: (e) => { if (e.key === 'Enter') openAudit(x); } },
+      h('span', { class: 'muted small nowrap', title: x.at }, ago(x.at)), h('span', null, x.subject || actionLabel(x.action), x.detail ? h('span', { class: 'muted' }, ' · ', clip(x.detail, 90)) : null))))
+      : h('div', { class: 'muted small' }, 'No alerts in the last 7 days.'),
+    rows.length ? h('button', { class: 'link small section', onclick: () => onPick({ action: 'alert' }) }, 'All alerts →') : null);
+  }).catch(e => fill(alerts, errorBox(e)));
+
+  const card = (title, body) => h('div', { class: 'card' }, h('h2', null, title), body);
+  S.auditChainRefresh = () => fill(chain, chainStatus(S.auditVerify, runVerify));
+  return h('div', { class: 'au-dash' },
+    h('div', { class: 'grid g2' }, card('Writes per day', writes), card('Sign-ins per day', signins)),
+    h('div', { class: 'grid g3' }, card('Top actors', actors), card('Recent alerts', alerts), card('Chain', chain)));
+}
+
+/* ----- export ----- */
+
+/** Partitions to export: the console's list, or the server's when it is `*`. */
+async function exportPartitions() {
+  if (S.partitions.length && !S.partitions.includes('*')) return S.partitions;
+  const hl = await api('/v1/health');
+  return (hl && hl.partitions) || [];
+}
+
+/**
+ * Download every matching entry (NDJSON, oldest first) from the export
+ * endpoint, one file per partition. Partitions the caller may not read are
+ * skipped and returned.
+ */
+async function exportAll(f) {
+  const parts = await exportPartitions();
+  if (!parts.length) throw new Error('Export failed: the server listed no partitions.');
+  const skipped = [];
+  const headers = { accept: 'application/x-ndjson' };
+  if (S.token) headers.authorization = 'Bearer ' + S.token;
+  const day = new Date().toISOString().slice(0, 10);
+  for (const p of parts) {
+    const q = new URLSearchParams();
+    for (const k of ['since', 'until', 'actor', 'action']) if (f[k]) q.set(k, f[k]);
+    q.set('partition', p);
+    const r = await fetch('/v1/admin/audit/export?' + q, { headers, credentials: 'same-origin', cache: 'no-store' });
+    if (r.status === 403 && parts.length > 1) { skipped.push(p); continue; }
+    if (!r.ok) {
+      let msg = `HTTP ${r.status}`;
+      try { const j = JSON.parse(await r.text()); if (j && j.error) msg = `${j.error.code}: ${j.error.message}`; } catch (_) { /* not JSON */ }
+      if (r.status === 404) msg += ' (this server has no audit export endpoint)';
+      throw new Error(`Export of ${p} failed: ${msg}`);
+    }
+    const blob = await r.blob();
+    download(parts.length > 1 ? `bamboo-audit-${p}-${day}.ndjson` : `bamboo-audit-${day}.ndjson`, 'application/x-ndjson', blob);
+  }
+  if (skipped.length === parts.length) throw new Error(`Export failed: you may not export any partition (${skipped.join(', ')}).`);
+  return skipped;
+}
+
+/* ----- page ----- */
+
+function actionSelect(current) {
+  const groups = {};
+  for (const [a, [label, , g]] of Object.entries(AUDIT_ACTIONS)) (groups[g] = groups[g] || []).push([a, label]);
+  const sel = h('select', { 'aria-label': 'Action' }, h('option', { value: '' }, 'Any action'),
+    Object.entries(groups).map(([g, list]) => h('optgroup', { label: g }, list.map(([a, label]) => h('option', { value: a, selected: a === current }, label)))));
+  if (current && !AUDIT_ACTIONS[current]) sel.append(h('option', { value: current, selected: true }, current));
+  return sel;
+}
+
 async function viewAudit(main, params) {
-  const actor = h('input', { placeholder: 'principal', value: params.get('actor') || '' });
+  const all = seesAll();
+  const actor = h('input', { placeholder: all ? 'principal' : 'you', value: params.get('actor') || '', disabled: !all });
   const object = h('input', { placeholder: 'an id', value: params.get('object') || '' });
+  const action = actionSelect(params.get('action') || '');
   const since = h('input', { type: 'datetime-local' });
   const until = h('input', { type: 'datetime-local' });
   const limit = h('select', null, [10, 50, 100, 500, 1000].map(n => h('option', { value: n, selected: n === 50 }, n)));
   const serverToo = h('input', { type: 'checkbox', checked: true });
   const out = h('div', null, loading());
+  const verifyOut = h('div');
   let rows = [];
+  const filters = () => ({ actor: actor.value.trim(), object: object.value.trim(), action: action.value, since: toIso(since.value), until: toIso(until.value) });
+
   async function run() {
     fill(out, loading());
     try {
-      rows = await audit({ actor: actor.value.trim(), object: object.value.trim(), since: toIso(since.value), until: toIso(until.value), limit: Number(limit.value) });
+      rows = await audit({ ...filters(), limit: Number(limit.value) });
       if (!serverToo.checked) rows = rows.filter(x => !x.maintenance);
+      const note = h('div', { class: 'au-note' });
+      const exportBtn = h('button', { class: 'sm', title: 'Every entry matching the time, who and action filters, oldest first, one file per partition. The object filter and the server-maintenance setting are not applied.' }, 'Export all (NDJSON)');
+      exportBtn.addEventListener('click', async () => {
+        exportBtn.disabled = true;
+        fill(note);
+        try {
+          const skipped = await exportAll(filters());
+          if (skipped.length) fill(note, h('div', { class: 'notice warn' }, `Skipped partitions you may not read: ${skipped.join(', ')}.`));
+        } catch (e) { fill(note, errorBox(e)); toast(e.message, true); }
+        exportBtn.disabled = false;
+      });
       fill(out, h('div', { class: 'card-head' }, h('span', { class: 'muted' }, `${rows.length} entries, newest first`),
         h('div', { class: 'row' }, h('button', { class: 'sm', onclick: () => download('bamboo-audit.json', 'application/json', JSON.stringify(rows, null, 2)) }, 'Export JSON'),
-          h('button', { class: 'sm', onclick: () => download('bamboo-audit.csv', 'text/csv', toCsv(rows)) }, 'Export CSV'))),
+          h('button', { class: 'sm', onclick: () => download('bamboo-audit.csv', 'text/csv', toCsv(rows)) }, 'Export CSV'),
+          all ? exportBtn : null)),
+      all ? note : null,
       auditTable(rows, false));
     } catch (e) { fill(out, h('div', { class: 'drawer-body' }, errorBox(e))); }
   }
+
+  async function verify() {
+    fill(verifyOut, h('div', { class: 'card' }, loading('Checking the hash chain…')));
+    try {
+      const v = await auditVerify();
+      if (S.auditChainRefresh) S.auditChainRefresh();
+      fill(verifyOut, h('div', { class: 'card' }, h('div', { class: 'row' }, h('h2', null, 'Chain check'), h('span', { class: 'spacer' }), h('button', { class: 'ghost sm', 'aria-label': 'Close', onclick: () => fill(verifyOut) }, '✕')), verifyResult(v)));
+    } catch (e) { fill(verifyOut, h('div', { class: 'card' }, errorBox(e))); throw e; }
+    return S.auditVerify;
+  }
+
+  const pick = (f) => {
+    if (f.actor !== undefined) actor.value = f.actor;
+    if (f.action !== undefined) action.value = f.action;
+    run();
+    out.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const sub = all ? 'Every write, sign-in and change to people and tokens: who, when and what. Entries cannot be edited or deleted.'
+    : 'Your own writes and sign-ins. Entries cannot be edited or deleted.';
   fill(main,
-    header('Audit', 'Every write: who, when and what changed. Entries cannot be edited or deleted.'),
-    h('div', { class: 'card' }, h('form', { class: 'form cols', onsubmit: (e) => { e.preventDefault(); run(); } },
-      h('label', { class: 'field' }, 'Who', actor), h('label', { class: 'field' }, 'Object id', object),
+    header('Audit', sub, all ? h('button', { onclick: () => verify().catch(() => {}) }, 'Verify chain') : null),
+    verifyOut,
+    h('div', { class: 'muted small au-kicker' }, 'Last 7 days'),
+    auditDashboard(pick, verify),
+    h('div', { class: 'card section' }, h('form', { class: 'form cols', onsubmit: (e) => { e.preventDefault(); run(); } },
+      h('label', { class: 'field' }, 'Who', actor), h('label', { class: 'field' }, 'Action', action),
+      h('label', { class: 'field' }, 'Object id', object),
       h('label', { class: 'field' }, 'Since', since), h('label', { class: 'field' }, 'Until', until),
       h('label', { class: 'field' }, 'Limit', limit), h('label', { class: 'check' }, serverToo, 'Include server maintenance'),
       h('button', { class: 'primary', type: 'submit' }, 'Filter'))),
@@ -1306,8 +1932,13 @@ async function viewAudit(main, params) {
 }
 
 function toCsv(rows) {
-  const cols = ['at', 'seq', 'actor', 'action', 'maintenance', 'id', 'created', 'updated', 'deleted'];
-  const cell = (v) => { const t = Array.isArray(v) ? v.join(' ') : v === null || v === undefined ? '' : String(v); return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+  const cols = ['at', 'seq', 'actor', 'action', 'maintenance', 'id', 'subject', 'detail', 'created', 'updated', 'deleted', 'hash'];
+  const cell = (v) => {
+    let t = Array.isArray(v) ? v.join(' ') : v === null || v === undefined ? '' : String(v);
+    // A cell starting like a formula is run by spreadsheets: keep it as text.
+    if (/^[=+\-@\t\r]/.test(t)) t = "'" + t;
+    return /[",\n\r]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+  };
   return [cols.join(','), ...rows.map(r => cols.map(c => cell(r[c])).join(','))].join('\n') + '\n';
 }
 
@@ -1894,12 +2525,112 @@ async function viewGraph(main, params) {
   await load();
 }
 
+/* ---------- Who knows what ---------- */
+
+const KNOWS_LIMITS = [50, 100, 250, 1000];
+
+/** Merge org.whoKnows rows from several partitions: counts add up, the latest time wins. */
+function mergeKnows(rows) {
+  const m = new Map();
+  for (const r of rows) {
+    const key = [r.subject, r.kind, r.holder].join('\u0000');
+    const x = m.get(key);
+    if (!x) m.set(key, Object.assign({}, r));
+    else { x.facts += r.facts || 0; if (String(r.latest) > String(x.latest)) x.latest = r.latest; }
+  }
+  return [...m.values()];
+}
+
+function knowsLink(subject, r) {
+  const q = new URLSearchParams({ subject });
+  q.set(r.kind === 'team' ? 'team' : 'owner', r.holder);
+  return '#/memories?' + q;
+}
+
+async function viewKnows(main, params) {
+  const subject = h('input', { type: 'search', placeholder: 'e.g. vault', value: params.get('subject') || '', 'aria-label': 'Subject' });
+  const team = h('input', { placeholder: 'e.g. ops', value: params.get('team') || '', 'aria-label': 'Team' });
+  const person = h('input', { placeholder: 'principal', value: params.get('person') || '', 'aria-label': 'Person' });
+  const limit = h('select', { 'aria-label': 'Rows' }, KNOWS_LIMITS.map(n => h('option', { value: n, selected: String(n) === (params.get('limit') || '250') }, n)));
+  const results = h('div', { class: 'card pad0 section' }, loading());
+  const summary = h('div', { class: 'muted small' });
+
+  async function run() {
+    const o = { limit: Number(limit.value) };
+    if (subject.value.trim()) o.match = subject.value.trim();
+    if (team.value.trim()) o.team = team.value.trim();
+    if (person.value.trim()) o.person = person.value.trim();
+    const q = new URLSearchParams();
+    if (o.match) q.set('subject', o.match);
+    for (const k of ['team', 'person']) if (o[k]) q.set(k, o[k]);
+    if (o.limit !== 250) q.set('limit', o.limit);
+    window.history.replaceState(null, '', '#/knows' + (q.toString() ? '?' + q : ''));
+    fill(results, loading());
+    try {
+      const r = await cypher('CALL org.whoKnows($o) YIELD subject, holder, kind, facts, latest, truncated RETURN subject, holder, kind, facts, latest, truncated', { o });
+      fill(results, knowsGrid(mergeKnows(r.objs)));
+      const n = new Set(r.objs.map(x => x.subject)).size;
+      const who = new Set(r.objs.map(x => x.kind + ':' + x.holder)).size;
+      fill(summary, r.objs.length ? `${num(n)} subjects · ${num(who)} people and teams` : '',
+        r.objs.some(x => x.truncated) ? h('span', { class: 'badge warn', title: 'Bamboo stopped reading at its limits; counts may be low. Filter by subject to see one in full.' }, 'partial') : null);
+    } catch (e) { fill(results, errorBox(e)); }
+  }
+
+  const form = h('form', { class: 'form cols', onsubmit: (e) => { e.preventDefault(); run(); } },
+    h('label', { class: 'field' }, 'Subject', subject),
+    h('label', { class: 'field' }, 'Shared with team', team),
+    h('label', { class: 'field' }, 'Person', person),
+    h('label', { class: 'field' }, 'Rows', limit),
+    h('button', { class: 'primary', type: 'submit' }, 'Show'));
+  limit.addEventListener('change', run);
+  fill(main,
+    header('Who knows what', 'Which people and teams hold memories about which subjects. Counts cover only memories you can see.'),
+    h('div', { class: 'card' }, form, summary),
+    results);
+  run();
+}
+
+/** Subjects down the side, people and teams across; each cell opens those memories. */
+function knowsGrid(rows) {
+  if (!rows.length) return h('div', { class: 'empty' }, 'No subjects yet. Memories saved with “about” show up here.');
+  const subjects = new Map();
+  const holders = new Map();
+  for (const r of rows) {
+    subjects.set(r.subject, (subjects.get(r.subject) || 0) + (r.kind === 'person' ? r.facts : 0));
+    const key = r.kind + ':' + r.holder;
+    if (!holders.has(key)) holders.set(key, { kind: r.kind, holder: r.holder, total: 0 });
+    holders.get(key).total += r.facts;
+  }
+  const cols = [...holders.values()].sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'person' ? -1 : 1) || b.total - a.total || a.holder.localeCompare(b.holder));
+  const subs = [...subjects.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([s]) => s);
+  const cell = new Map(rows.map(r => [r.subject + '\u0000' + r.kind + ':' + r.holder, r]));
+  const max = Math.max(1, ...rows.map(r => r.facts));
+  return h('div', { class: 'table-wrap' }, h('table', { class: 'knows' },
+    h('thead', null, h('tr', null, h('th', { class: 'sticky' }, 'Subject'),
+      cols.map(c => h('th', { class: 'num', title: c.kind === 'team' ? 'Team ' + c.holder : c.holder },
+        c.kind === 'team' ? badge(c.holder, 'violet') : c.holder)))),
+    h('tbody', null, subs.map(sub => h('tr', null,
+      h('th', { class: 'sticky', scope: 'row' }, h('a', { href: '#/memories?subject=' + encodeURIComponent(sub) }, sub)),
+      cols.map(c => {
+        const r = cell.get(sub + '\u0000' + c.kind + ':' + c.holder);
+        if (!r) return h('td', { class: 'num muted' }, '·');
+        const level = Math.min(4, Math.ceil((r.facts / max) * 4));
+        return h('td', { class: 'num' }, h('a', {
+          class: 'heat l' + level,
+          href: knowsLink(sub, r),
+          title: `${r.facts} ${r.facts === 1 ? 'memory' : 'memories'} · latest ${when(r.latest)}`,
+          'aria-label': `${c.holder}: ${r.facts} about ${sub}`,
+        }, num(r.facts)));
+      }))))));
+}
+
 /* ---------- start ---------- */
 
 const VIEWS = {
   overview: viewOverview,
   memories: viewMemories,
   graph: viewGraph,
+  knows: viewKnows,
   review: viewReview,
   access: viewAccess,
   people: viewPeople,

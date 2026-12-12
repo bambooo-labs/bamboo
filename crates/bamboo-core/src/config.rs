@@ -21,6 +21,10 @@ pub struct BambooConfig {
     pub gateway: GatewayConfig,
     #[serde(default)]
     pub embedding: EmbeddingConfig,
+    /// `[audit]`: how long the audit trail is kept and how often security
+    /// events are taken in.
+    #[serde(default)]
+    pub audit: AuditConfig,
 }
 
 /// `[embedding]`: turn text into vectors on the server, through any
@@ -301,6 +305,9 @@ impl BambooConfig {
         if let Some(v) = take("BAMBOO_OIDC_CLIENT_SECRET") {
             self.gateway.oidc.client_secret = v;
         }
+        if let Some(v) = take("BAMBOO_ALERTS_WEBHOOK_URL") {
+            self.gateway.alerts.webhook_url = v;
+        }
         if let Some(v) = take("BAMBOO_EMBEDDING_URL") {
             self.embedding.url = v;
         }
@@ -328,6 +335,16 @@ impl BambooConfig {
         }
         if let Some(v) = take("BAMBOO_SUGGESTIONS") {
             self.engine.suggestions.enabled = parse_bool("BAMBOO_SUGGESTIONS", &v)?;
+        }
+        if let Some(v) = take("BAMBOO_ORGANISATION_MODE") {
+            self.engine.organisation_mode = parse_bool("BAMBOO_ORGANISATION_MODE", &v)?;
+        }
+        if let Some(v) = take("BAMBOO_STALE_AFTER_DAYS") {
+            self.engine.consolidation.stale_after_days = v.parse().map_err(|_| {
+                BambooError::Config(format!(
+                    "BAMBOO_STALE_AFTER_DAYS must be a whole number of days, got `{v}`"
+                ))
+            })?;
         }
         let cache_gb = take("BAMBOO_CACHE_GB");
         if let Some(dir) = take("BAMBOO_CACHE_DIR") {
@@ -457,6 +474,7 @@ impl BambooConfig {
                 )));
             }
         }
+        g.alerts.validate()?;
         if self.engine.partitions.is_empty() {
             return Err(BambooError::Config(
                 "engine.partitions must not be empty".into(),
@@ -498,6 +516,11 @@ impl BambooConfig {
             return Err(BambooError::Config(
                 "engine.vector_index: nprobe must be 0..=65536, train_sample and check_secs > 0"
                     .into(),
+            ));
+        }
+        if self.audit.inbox_poll_ms == 0 {
+            return Err(BambooError::Config(
+                "audit.inbox_poll_ms must be greater than 0".into(),
             ));
         }
         let co = &self.engine.consolidation;
@@ -554,7 +577,7 @@ impl BambooConfig {
 pub const DEFAULT_CACHE_GB: u64 = 10;
 
 /// Environment variables understood by [`BambooConfig::apply_env`].
-pub const ENV_VARS: [(&str, &str); 20] = [
+pub const ENV_VARS: [(&str, &str); 22] = [
     ("BAMBOO_CONFIG", "path of the TOML config file (optional)"),
     (
         "BAMBOO_STORAGE_URL",
@@ -616,6 +639,14 @@ pub const ENV_VARS: [(&str, &str); 20] = [
     (
         "BAMBOO_SUGGESTIONS",
         "on lets AI agents suggest memories for a person to approve",
+    ),
+    (
+        "BAMBOO_ORGANISATION_MODE",
+        "on makes new memories company-wide unless the writer names a visibility",
+    ),
+    (
+        "BAMBOO_STALE_AFTER_DAYS",
+        "flag memories nobody has confirmed for this many days (0 = off)",
     ),
 ];
 
@@ -847,6 +878,41 @@ pub struct EngineConfig {
     /// IVF vector index (`[engine.vector_index]`).
     #[serde(default)]
     pub vector_index: VectorIndexConfig,
+    /// Organisation mode: a new object whose writer names no visibility is
+    /// `company` (when the writer may publish there) instead of `private`.
+    /// An explicit visibility always wins.
+    #[serde(default, alias = "organization_mode")]
+    pub organisation_mode: bool,
+}
+
+/// The audit trail: how long entries are kept and how often security
+/// events are taken in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    /// Delete entries older than this many days; 0 keeps them for ever.
+    #[serde(default = "default_audit_retention_days")]
+    pub retention_days: u32,
+    /// How often the writer of the home partition takes in security events
+    /// from the audit inbox.
+    #[serde(default = "default_inbox_poll_ms")]
+    pub inbox_poll_ms: u64,
+}
+
+fn default_audit_retention_days() -> u32 {
+    365
+}
+fn default_inbox_poll_ms() -> u64 {
+    2_000
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        AuditConfig {
+            retention_days: default_audit_retention_days(),
+            inbox_poll_ms: default_inbox_poll_ms(),
+        }
+    }
 }
 
 /// The `VI/` IVF vector index: search looks in the nearest clusters only
@@ -900,6 +966,22 @@ pub struct ConsolidationConfig {
     /// Seconds between automatic runs while enabled; 0 = only on request.
     #[serde(default = "default_consolidation_interval")]
     pub interval_secs: u64,
+    /// Compare each new fact with its nearest memories as it is written:
+    /// a contradiction is flagged for review and a repeat by another person
+    /// counts as a confirmation. Works whether or not `enabled` is set.
+    #[serde(default = "default_true")]
+    pub check_on_write: bool,
+    /// Nearest memories compared with a new fact on write.
+    #[serde(default = "default_check_neighbours")]
+    pub check_neighbours: usize,
+    /// Days after which a memory nobody has written or confirmed since is
+    /// flagged as stale; 0 = never.
+    #[serde(default)]
+    pub stale_after_days: u32,
+}
+
+fn default_check_neighbours() -> usize {
+    5
 }
 
 fn default_consolidation_similarity() -> f64 {
@@ -923,6 +1005,9 @@ impl Default for ConsolidationConfig {
             neighbours: default_consolidation_neighbours(),
             batch: default_consolidation_batch(),
             interval_secs: default_consolidation_interval(),
+            check_on_write: true,
+            check_neighbours: default_check_neighbours(),
+            stale_after_days: 0,
         }
     }
 }
@@ -1037,6 +1122,7 @@ impl Default for EngineConfig {
             suggestions: SuggestionsConfig::default(),
             vector_index: VectorIndexConfig::default(),
             consolidation: ConsolidationConfig::default(),
+            organisation_mode: false,
         }
     }
 }
@@ -1168,6 +1254,67 @@ pub struct GatewayConfig {
     /// belongs to (through its token).
     #[serde(default)]
     pub team_quotas: Vec<TeamQuota>,
+    /// `[gateway.alerts]`: when to raise security alerts, and where to send
+    /// them.
+    #[serde(default)]
+    pub alerts: AlertsConfig,
+}
+
+/// `[gateway.alerts]`: security alerts. Each is logged at warn, recorded in
+/// the audit trail (action `alert`) and, with `webhook_url`, posted as JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AlertsConfig {
+    /// Where to POST each alert (`https://`, or `http://` for a local
+    /// receiver); empty sends none. Also `BAMBOO_ALERTS_WEBHOOK_URL`.
+    pub webhook_url: String,
+    /// Alert when this many sign-ins fail for one account, or from one
+    /// address, within `window_minutes` (0: never).
+    pub failed_sign_ins: u32,
+    /// The window for `failed_sign_ins`, and how long one alert covers.
+    pub window_minutes: u32,
+    /// Alert when one statement deletes at least this many nodes (0: never).
+    pub bulk_delete: u64,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        AlertsConfig {
+            webhook_url: String::new(),
+            failed_sign_ins: 10,
+            window_minutes: 10,
+            bulk_delete: 100,
+        }
+    }
+}
+
+impl AlertsConfig {
+    /// Check the settings: a webhook must be an `http(s)://` URL with a
+    /// host, and the window at least a minute.
+    pub fn validate(&self) -> Result<()> {
+        let w = self.webhook_url.trim();
+        if !w.is_empty() {
+            let rest = w
+                .strip_prefix("https://")
+                .or_else(|| w.strip_prefix("http://"));
+            let host = rest
+                .and_then(|r| r.split(['/', '?', '#']).next())
+                .map(|h| h.rsplit_once('@').map_or(h, |(_, h)| h))
+                .unwrap_or("");
+            if host.is_empty() || w.chars().any(char::is_whitespace) {
+                return Err(BambooError::Config(
+                    "gateway.alerts.webhook_url must be an https:// (or http://) URL with a host"
+                        .into(),
+                ));
+            }
+        }
+        if self.window_minutes == 0 {
+            return Err(BambooError::Config(
+                "gateway.alerts.window_minutes must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `[[gateway.cert_principals]]`: the principal a client certificate acts as.
@@ -1280,6 +1427,7 @@ impl Default for GatewayConfig {
             cert_principals: Vec::new(),
             oidc: OidcConfig::default(),
             team_quotas: Vec::new(),
+            alerts: AlertsConfig::default(),
         }
     }
 }
@@ -1559,6 +1707,26 @@ requests_per_minute = 600
         assert!(!c.engine.suggestions.enabled, "off by default");
         c.apply_env(&env(&[("BAMBOO_SUGGESTIONS", "on")])).unwrap();
         assert!(c.engine.suggestions.enabled);
+        assert!(!c.engine.organisation_mode, "private by default");
+        assert_eq!(c.engine.consolidation.stale_after_days, 0);
+        assert!(c.engine.consolidation.check_on_write);
+        c.apply_env(&env(&[
+            ("BAMBOO_ORGANISATION_MODE", "on"),
+            ("BAMBOO_STALE_AFTER_DAYS", "90"),
+        ]))
+        .unwrap();
+        assert!(c.engine.organisation_mode);
+        assert_eq!(c.engine.consolidation.stale_after_days, 90);
+        assert!(c
+            .apply_env(&env(&[("BAMBOO_STALE_AFTER_DAYS", "soon")]))
+            .is_err());
+        let t: BambooConfig = toml::from_str(
+            "[engine]\norganization_mode = true\n[engine.consolidation]\ncheck_on_write = false\nstale_after_days = 30\n",
+        )
+        .unwrap();
+        assert!(t.engine.organisation_mode);
+        assert!(!t.engine.consolidation.check_on_write);
+        assert_eq!(t.engine.consolidation.stale_after_days, 30);
     }
 
     #[test]
@@ -1898,6 +2066,35 @@ requests_per_minute = 600
         assert!(config_err(&tok("   ", "a")).contains("empty"));
         assert!(config_err(&tok("t", "")).contains("principal"));
         config_err("[[gateway.tokens]]\nprincipal = 'p'"); // token is required
+    }
+
+    #[test]
+    fn alerts_are_validated() {
+        let c = parse("").unwrap();
+        assert_eq!(c.gateway.alerts, AlertsConfig::default());
+        assert_eq!(
+            (
+                c.gateway.alerts.failed_sign_ins,
+                c.gateway.alerts.window_minutes
+            ),
+            (10, 10)
+        );
+        assert_eq!(c.gateway.alerts.bulk_delete, 100);
+        let ok = parse(
+            "[gateway.alerts]\nwebhook_url = 'https://hooks.example.com/x?y=1'\nfailed_sign_ins = 3\n",
+        )
+        .unwrap();
+        assert_eq!(ok.gateway.alerts.failed_sign_ins, 3);
+        assert!(parse("[gateway.alerts]\nwebhook_url = 'http://127.0.0.1:9/a'\n").is_ok());
+        for bad in ["ftp://x", "https://", "hooks.example.com", "https://a b"] {
+            assert!(
+                config_err(&format!("[gateway.alerts]\nwebhook_url = '{bad}'\n"))
+                    .contains("webhook_url"),
+                "{bad}"
+            );
+        }
+        assert!(config_err("[gateway.alerts]\nwindow_minutes = 0\n").contains("window_minutes"));
+        config_err("[gateway.alerts]\nunknown = 1\n");
     }
 
     #[test]

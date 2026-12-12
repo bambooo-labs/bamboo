@@ -32,7 +32,8 @@ pub struct RememberCall {
     pub about: Vec<String>,
     /// Where it came from (e.g. `jira://OPS-482`).
     pub source: Option<String>,
-    /// `private` (default), `team:<id>` or `company`.
+    /// `private`, `team:<id>` or `company`. Unset: the server's default
+    /// (`private`, or `company` in organisation mode).
     pub visibility: Option<String>,
     /// 0..=1 (default 1).
     pub confidence: Option<f64>,

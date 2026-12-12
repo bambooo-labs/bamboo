@@ -90,6 +90,7 @@ impl GrpcService {
                         inherited: Default::default(),
                         read_only: p.read_only,
                         auditor: p.auditor,
+                        shared: Default::default(),
                     },
                     partitions: None,
                 })
@@ -152,6 +153,14 @@ fn recall_response(r: crate::context::RecallContext) -> pb::RecallResponse {
                 sources: f.sources,
                 via: f.via,
                 tokens: n32(f.tokens),
+                owner: f.owner,
+                owner_name: f.owner_name.unwrap_or_default(),
+                created_at: f.created_at,
+                updated_by: f.updated_by,
+                updated_at: f.updated_at,
+                confirmations: u32::try_from(f.confirmations).unwrap_or(u32::MAX),
+                contributors: f.contributors,
+                names: f.names.into_iter().collect(),
             })
             .collect(),
         partitions: r
@@ -234,6 +243,7 @@ impl Bamboo for GrpcService {
             deduplicated: resp.deduplicated,
             writes: resp.writes,
             stats_json: serde_json::to_string(&resp.stats).unwrap_or_default(),
+            restricted: resp.restricted.clone(),
         };
         let mut first = true;
         if iter.peek().is_none() {
@@ -287,7 +297,11 @@ impl Bamboo for GrpcService {
                 as_of: (!req.as_of.is_empty()).then_some(req.as_of),
                 min_seq: req.min_seq,
             };
-            crate::context::recall(self.svc.as_ref(), &caller, call).await
+            let people = match &self.auth {
+                GrpcAuth::Users(a) => a.user_store(),
+                GrpcAuth::Internal { .. } => None,
+            };
+            crate::context::recall_named(self.svc.as_ref(), &caller, call, people).await
         }
         .await;
         self.metrics.record(

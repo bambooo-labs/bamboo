@@ -25,9 +25,12 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bamboo_core::error::{BambooError, Result};
+use bamboo_core::model::AuditEvent;
 use bamboo_core::model::{format_micros, now_micros, Role};
 use bamboo_storage::tokens::{NewToken, TokenRecord, TokenStore};
-use bamboo_storage::users::{NewUser, SessionStore, UserChange, UserRecord, UserStore};
+use bamboo_storage::users::{
+    LoginOutcome, NewUser, SessionStore, UserChange, UserRecord, UserStore,
+};
 use serde::Deserialize;
 use serde_json::{json, Value as J};
 use std::net::SocketAddr;
@@ -153,6 +156,35 @@ pub fn user_json(u: &UserRecord) -> J {
     serde_json::to_value(u.summary()).unwrap_or(J::Null)
 }
 
+/// Record `action` (`token_created`, `token_revoked`) on `t` by `actor`.
+pub fn token_event(st: &AppState, actor: &str, action: &str, t: &TokenRecord) {
+    st.auth.audit().record(
+        AuditEvent::new(actor, action)
+            .subject(&t.id)
+            .detail(token_detail(t)),
+    );
+}
+
+/// A token, in words, for the audit trail (never its secret).
+pub fn token_detail(t: &TokenRecord) -> String {
+    let mut d = format!("token `{}` acting as `{}`", t.name, t.principal);
+    for (on, what) in [
+        (t.admin, "admin"),
+        (t.auditor, "auditor"),
+        (t.read_only, "read-only"),
+        (t.company, "company"),
+    ] {
+        if on {
+            d.push_str(", ");
+            d.push_str(what);
+        }
+    }
+    if !t.teams.is_empty() {
+        d.push_str(&format!(", teams [{}]", t.teams.join(", ")));
+    }
+    d
+}
+
 /// What may be shown about a token (never its hash).
 pub fn token_json(t: &TokenRecord) -> J {
     json!({
@@ -199,13 +231,24 @@ pub async fn login(
                 "too many sign-in attempts from this address; try again shortly".into(),
             ));
         }
-        let Some(u) = users.login(body.username.trim(), &body.password).await? else {
-            tracing::info!(username = %body.username.trim(), "password sign-in refused");
-            return Err(BambooError::Unauthenticated(LOGIN_REFUSED.into()));
+        let attempted = body.username.trim();
+        let u = match users.login_checked(attempted, &body.password).await? {
+            LoginOutcome::SignedIn(u) => u,
+            LoginOutcome::Refused { locked } => {
+                tracing::info!(username = %attempted, "password sign-in refused");
+                st.auth
+                    .audit()
+                    .sign_in_failed(attempted, "console", ip(&peer));
+                if locked {
+                    st.auth.audit().lockout(attempted, ip(&peer));
+                }
+                return Err(BambooError::Unauthenticated(LOGIN_REFUSED.into()));
+            }
         };
         let (token, rec) = sessions.create(&u.username, st.auth.session_ttl()).await?;
         sweep_now_and_then(sessions);
         tracing::info!(username = %u.username, "password sign-in");
+        st.auth.audit().sign_in(&u.username, "console", ip(&peer));
         Ok((
             token,
             json!({
@@ -258,6 +301,11 @@ pub async fn logout(
                 store.end(&s.id).await?;
             }
             st.auth.forget_session(&s.id).await;
+            st.auth.audit().record(
+                AuditEvent::new(&s.username, "sign_out")
+                    .subject(&s.username)
+                    .detail("signed out of the console"),
+            );
         }
         Ok::<_, BambooError>(json!({"signed_out": true}))
     }
@@ -445,6 +493,7 @@ pub async fn my_token_create(
             let u = signed_in(&st, &headers, &peer).await?;
             let (_, _, tokens) = users(&st)?;
             let issued = tokens.create(token_for(&u, body)?).await?;
+            token_event(&st, &u.username, "token_created", &issued.record);
             Ok(json!({"token": issued.token, "record": token_json(&issued.record)}))
         }
         .await,
@@ -469,6 +518,7 @@ pub async fn my_token_revoke(
                 .ok_or_else(|| BambooError::NotFound(format!("you have no token `{id}`")))?;
             let r = tokens.revoke(&mine.id).await?;
             st.auth.forget_token(&r.id).await;
+            token_event(&st, &u.username, "token_revoked", &r);
             Ok(token_json(&r))
         }
         .await,
@@ -555,9 +605,28 @@ pub async fn create(
             .await?;
         st2.auth.forget_user(&u.username).await;
         tracing::info!(by = %c.scope.principal, username = %u.username, role = %u.role, "user added");
+        st2.auth.audit().record(
+            AuditEvent::new(&c.scope.principal, "user_added")
+                .subject(&u.username)
+                .detail(user_detail(&u)),
+        );
         Ok(user_json(&u))
     })
     .await
+}
+
+/// A new person, in words, for the audit trail.
+pub fn user_detail(u: &UserRecord) -> String {
+    let teams = if u.teams.is_empty() {
+        "none".to_string()
+    } else {
+        u.teams.join(", ")
+    };
+    format!(
+        "role {}, teams [{teams}]{}",
+        u.role,
+        if u.company { ", company scope" } else { "" }
+    )
 }
 
 /// Refuse an administrator's change that would lock themselves out.
@@ -599,8 +668,14 @@ pub async fn change(
         require_admin(&c)?;
         not_self_lockout(&c, &name, &body)?;
         let (users, sessions, _) = users(&st2)?;
+        let before = users.get(&name).await.ok().flatten();
         let u = users.change(&name, &body).await?;
         st2.auth.forget_user(&name).await;
+        st2.auth.audit().record(
+            AuditEvent::new(&c.scope.principal, "user_changed")
+                .subject(&name)
+                .detail(crate::audit::describe_change(before.as_ref(), &body)),
+        );
         let ended = if u.disabled {
             end_sessions(&st2, sessions, &name).await?
         } else {
@@ -642,6 +717,13 @@ pub async fn reset_password(
         st2.auth.forget_user(&name).await;
         let ended = end_sessions(&st2, sessions, &name).await?;
         tracing::info!(by = %c.scope.principal, username = %name, "password reset");
+        st2.auth.audit().record(
+            AuditEvent::new(&c.scope.principal, "password_reset")
+                .subject(&name)
+                .detail(format!(
+                    "password set, lockout cleared, {ended} sessions ended"
+                )),
+        );
         let mut j = user_json(&u);
         j["sessions_ended"] = json!(ended);
         Ok(j)
@@ -666,6 +748,7 @@ pub async fn revoke_tokens(
             if t.is_active() && person_token(&t, &name) {
                 let r = tokens.revoke(&t.id).await?;
                 st2.auth.forget_token(&r.id).await;
+                token_event(&st2, &c.scope.principal, "token_revoked", &r);
                 revoked.push(token_json(&r));
             }
         }

@@ -11,6 +11,8 @@
 //!   `DELETE /v1/admin/tokens/{id or name}` — issued tokens (the secret is
 //!   returned once, on creation).
 //! * `GET /v1/admin/config` — the effective settings, secrets redacted.
+//! * `GET /v1/admin/audit/export` — the audit trail as NDJSON, oldest first
+//!   (administrators and auditors).
 //!
 //! Every `/v1/admin/*` endpoint needs an administrator (`403 FORBIDDEN`
 //! otherwise). On this computer in single-user mode the anonymous caller is
@@ -76,9 +78,16 @@ impl ServerInfo {
 
 fn secret_key(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    ["token", "secret", "api_key", "apikey", "password"]
-        .iter()
-        .any(|s| n.ends_with(s))
+    [
+        "token",
+        "secret",
+        "api_key",
+        "apikey",
+        "password",
+        "webhook_url",
+    ]
+    .iter()
+    .any(|s| n.ends_with(s))
 }
 
 /// Replace secrets in a settings document: values under keys that end in
@@ -258,6 +267,7 @@ pub async fn overview(st: &AppState, caller: &Caller) -> Result<J> {
         "health": health,
         "metrics": st.metrics.snapshot(),
         "counts": counts,
+        "memory": memory_settings(&st.info.settings),
         "caller": {
             "principal": caller.scope.principal,
             "teams": caller.scope.teams,
@@ -265,6 +275,21 @@ pub async fn overview(st: &AppState, caller: &Caller) -> Result<J> {
             "admin": caller.scope.admin,
         },
     }))
+}
+
+/// The memory-sharing settings the console shows: organisation mode and
+/// the stale age (0 = off).
+pub fn memory_settings(settings: &J) -> J {
+    json!({
+        "organisation_mode": settings
+            .pointer("/engine/organisation_mode")
+            .and_then(J::as_bool)
+            .unwrap_or(false),
+        "stale_after_days": settings
+            .pointer("/engine/consolidation/stale_after_days")
+            .and_then(J::as_u64)
+            .unwrap_or(0),
+    })
 }
 
 /// `GET /v1/admin/config`.
@@ -315,7 +340,7 @@ pub async fn tokens(st: &AppState, caller: &Caller, all: bool) -> Result<J> {
             json!({
                 "id": t.id, "name": t.name, "principal": t.principal, "teams": t.teams,
                 "company": t.company, "admin": t.admin, "partitions": t.partitions,
-                "created_at": t.created_at, "revoked_at": t.revoked_at,
+                "created_at": t.created_at, "revoked_at": t.revoked_at, "owner": t.owner,
             })
         })
         .collect();
@@ -343,6 +368,7 @@ pub async fn create_token(st: &AppState, caller: &Caller, body: NewTokenBody) ->
         })
         .await?;
     let r = issued.record;
+    crate::users::token_event(st, &caller.scope.principal, "token_created", &r);
     Ok(json!({
         "token": issued.token,
         "record": {
@@ -359,12 +385,99 @@ pub async fn revoke_token(st: &AppState, caller: &Caller, id_or_name: &str) -> R
     require_admin(caller)?;
     let r = store(st)?.revoke(id_or_name).await?;
     st.auth.forget_token(&r.id).await;
+    crate::users::token_event(st, &caller.scope.principal, "token_revoked", &r);
     Ok(json!({"id": r.id, "name": r.name, "revoked_at": r.revoked_at}))
+}
+
+/// `GET /v1/admin/audit/export`: the audit trail as NDJSON (one entry per
+/// line, oldest first), filtered by `since`,`until`, `actor` and `action`;
+/// administrators and auditors only. Entries are read a page at a time
+/// while the answer is sent, so the trail is never held in memory. An
+/// error after the first page ends the stream with an `{"error": ...}`
+/// line.
+pub async fn audit_export(
+    st: AppState,
+    caller: Caller,
+    q: crate::audit::ExportQuery,
+) -> Result<axum::response::Response> {
+    use crate::audit::{export_page, require_auditor};
+    use axum::http::header;
+    use axum::response::IntoResponse;
+    require_auditor(&caller)?;
+    let partition = match &q.partition {
+        Some(p) => p.clone(),
+        None => st
+            .svc
+            .health()
+            .await
+            .partitions
+            .into_iter()
+            .next()
+            .ok_or_else(|| BambooError::Unavailable("no partitions".into()))?,
+    };
+    let lines = |rows: Vec<serde_json::Map<String, J>>| {
+        let mut out = Vec::new();
+        for r in rows {
+            if let Ok(mut line) = serde_json::to_vec(&J::Object(r)) {
+                line.push(b'\n');
+                out.extend(line);
+            }
+        }
+        bytes::Bytes::from(out)
+    };
+    // The first page is read before answering, so refusals get a status.
+    let (rows, next) = export_page(st.svc.as_ref(), &caller, &partition, &q, 0).await?;
+    let first = lines(rows);
+    let rest = futures::stream::unfold(next, move |after| {
+        let (svc, caller, partition, q) =
+            (st.svc.clone(), caller.clone(), partition.clone(), q.clone());
+        async move {
+            let after = after?;
+            Some(
+                match export_page(svc.as_ref(), &caller, &partition, &q, after).await {
+                    Ok((rows, next)) => (lines(rows), next),
+                    Err(e) => {
+                        let mut line = serde_json::to_vec(&json!({"error": {
+                            "code": e.code(), "message": e.to_string(),
+                        }}))
+                        .unwrap_or_default();
+                        line.push(b'\n');
+                        (bytes::Bytes::from(line), None)
+                    }
+                },
+            )
+        }
+    });
+    let body = futures::StreamExt::map(
+        futures::StreamExt::chain(futures::stream::once(async move { first }), rest),
+        Ok::<_, std::convert::Infallible>,
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        axum::body::Body::from_stream(body),
+    )
+        .into_response())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_settings_from_the_effective_config() {
+        assert_eq!(
+            memory_settings(&json!({})),
+            json!({"organisation_mode": false, "stale_after_days": 0})
+        );
+        let on = json!({"engine": {"organisation_mode": true, "consolidation": {"stale_after_days": 90}}});
+        assert_eq!(
+            memory_settings(&on),
+            json!({"organisation_mode": true, "stale_after_days": 90})
+        );
+    }
 
     #[test]
     fn secrets_are_redacted() {
