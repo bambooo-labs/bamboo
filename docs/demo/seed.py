@@ -601,7 +601,7 @@ def main() -> None:
         if not a.no_consolidate:
             consolidate(admin)
     except ApiError as e:
-        sys.exit(f"seeding failed: {e}")
+        sys.exit(f"seeding failed: {e}\nStart a fresh server on an empty data folder and run the script again.")
 
     print(f"\nDone: {w.count} memories written.\n")
     print("Sign in at " + a.url.rstrip("/") + "/admin (passwords are shown only now):\n")

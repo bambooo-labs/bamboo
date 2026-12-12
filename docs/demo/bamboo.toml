@@ -1,3 +1,4 @@
+# Demo only: never use this config, these people or these tokens in production; run it on an empty data folder.
 # Settings for the team demo (docs/demo/README.md).
 # Storage and the listen address come from the command line.
 

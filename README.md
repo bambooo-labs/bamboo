@@ -233,7 +233,7 @@ The same binary runs in roles: stateless gateways and readers, plus one writer p
   <img alt="Scale-out deployment: agents connect to several stateless gateways. Gateways send reads to readers chosen by rendezvous hashing and writes to the writer that holds the partition lease. Writers, readers and the compactor work on SlateDB in one bucket, which also holds leases, hashed tokens and sign-in records." src="docs/assets/diagram-scale-light.svg">
 </picture>
 
-Setup for this is in [Running in the cloud](docs/REFERENCE.md#running-in-the-cloud). For a small team, one `bamboo serve --require-token` with HTTPS is enough.
+Setup for this is in [Running in the cloud](docs/REFERENCE.md#running-in-the-cloud). For a small team, one `bamboo serve --require-token` with HTTPS is enough. To try it with a team first, the [team demo](docs/demo/) seeds a small company with people, roles, shared memories and an audit trail.
 
 ## Questions before you start
 

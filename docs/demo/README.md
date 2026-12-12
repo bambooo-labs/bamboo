@@ -1,5 +1,8 @@
 # Team demo
 
+> [!WARNING]
+> Demo only: never use this config, these people or these tokens in production; run it on an empty data folder.
+
 A small company in Bamboo: six people with different roles, three teams, agent tokens, about a hundred memories, shared and restricted memories, facts confirmed by several people, facts that changed over time, a review queue and an audit trail. Everything below runs on one machine against a fresh `bamboo serve` and takes about ten minutes.
 
 ## 1. Start a fresh server
