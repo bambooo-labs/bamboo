@@ -135,6 +135,25 @@ pub enum Status {
 }
 
 /// Run `bamboo doctor` and render its report. Returns `(report, healthy)`.
+/// One line on how new memories are shared and flagged.
+pub fn sharing_summary(e: &bamboo_core::config::EngineConfig) -> String {
+    let mode = if e.organisation_mode {
+        "organisation mode: new memories are company-wide by default"
+    } else {
+        "new memories are private by default"
+    };
+    let check = if e.consolidation.check_on_write {
+        "contradictions flagged on write"
+    } else {
+        "no check on write"
+    };
+    let stale = match e.consolidation.stale_after_days {
+        0 => "stale flag off".to_string(),
+        d => format!("stale after {d} days"),
+    };
+    format!("{mode}; {check}; {stale}")
+}
+
 pub async fn doctor(src: &Source, listen: &Listen) -> (String, bool) {
     let mut out = String::new();
     let mut healthy = true;
@@ -219,6 +238,7 @@ pub async fn doctor(src: &Source, listen: &Listen) -> (String, bool) {
         }
         Err(err) => line(Status::Fail, "embeddings", &err.to_string()),
     }
+    line(Status::Ok, "sharing", &sharing_summary(&cfg.engine));
     for (what, addr) in [
         ("HTTP", &cfg.gateway.http_listen),
         ("gRPC", &cfg.gateway.grpc_listen),
@@ -301,6 +321,29 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k: &str| m.get(k).cloned()
+    }
+
+    #[test]
+    fn sharing_summary_and_environment() {
+        let env = |k: &str| match k {
+            "BAMBOO_ORGANISATION_MODE" => Some("on".to_string()),
+            "BAMBOO_STALE_AFTER_DAYS" => Some("90".to_string()),
+            "BAMBOO_STORAGE_URL" => Some("memory://".to_string()),
+            _ => None,
+        };
+        let l = load_with(&Source::default(), &Listen::default(), &env, false).unwrap();
+        assert!(l.env.contains(&"BAMBOO_ORGANISATION_MODE"));
+        assert_eq!(
+            sharing_summary(&l.cfg.engine),
+            "organisation mode: new memories are company-wide by default; \
+             contradictions flagged on write; stale after 90 days"
+        );
+        let mut e = bamboo_core::config::EngineConfig::default();
+        e.consolidation.check_on_write = false;
+        assert_eq!(
+            sharing_summary(&e),
+            "new memories are private by default; no check on write; stale flag off"
+        );
     }
 
     #[test]

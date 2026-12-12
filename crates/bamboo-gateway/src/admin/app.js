@@ -596,6 +596,32 @@ function statusOf(f) {
   return new Date(f.valid_to) > new Date() ? badge('ends ' + when(f.valid_to), 'warn') : badge('superseded');
 }
 
+function memorySettings() { return (S.overview && S.overview.memory) || {}; }
+
+/** `memory.confirmations` for `ids`: a map from id to its row (empty when the call fails). */
+async function confirmationsOf(ids) {
+  const out = {};
+  if (!ids.length) return out;
+  try {
+    const r = await cypher('CALL memory.confirmations($ids) YIELD id, confirmations, contributors, last_confirmed, stale RETURN id, confirmations, contributors, last_confirmed, stale', { ids });
+    for (const c of r.objs) out[c.id] = c;
+  } catch (e) { console.warn('confirmations unavailable', e); }
+  return out;
+}
+
+function contributorsTitle(c) {
+  return (c.contributors || []).map(p => `${p.principal} · ${when(p.first_at)}`).join('\n');
+}
+
+/** "Confirmed by N" (when more than one person) and a stale badge. */
+function confirmBadges(c) {
+  if (!c) return null;
+  const n = Number(c.confirmations) || 0;
+  return h('span', { class: 'chips' },
+    n > 1 ? h('span', { class: 'badge green', title: contributorsTitle(c) }, `Confirmed by ${n}`) : null,
+    c.stale ? h('span', { class: 'badge warn', title: 'Nobody has written or confirmed it since ' + when(c.last_confirmed) }, 'stale') : null);
+}
+
 async function viewMemories(main, params) {
   const st = {
     mode: params.get('mode') || 'browse',
@@ -604,9 +630,12 @@ async function viewMemories(main, params) {
     owner: params.get('owner') || '',
     vis: params.get('vis') || '',
     history: params.get('history') === '1',
+    stale: params.get('stale') === '1',
     asOf: params.get('as_of') || '',
     skip: 0,
   };
+  const staleDays = Number(memorySettings().stale_after_days) || 0;
+  const onlyStale = h('input', { type: 'checkbox', checked: st.stale && staleDays > 0 });
   const results = h('div');
   const more = h('div', { class: 'row end hidden' });
   const qInput = h('input', { type: 'search', placeholder: 'Words in the memory…', value: st.q, 'aria-label': 'Search memories' });
@@ -622,7 +651,8 @@ async function viewMemories(main, params) {
     h('label', { class: 'field' }, 'Owner', owner),
     h('label', { class: 'field' }, 'Visibility', vis),
     h('label', { class: 'field' }, 'As of (time travel)', asOf),
-    h('label', { class: 'check' }, hist, 'Include superseded'));
+    h('label', { class: 'check' }, hist, 'Include superseded'),
+    staleDays > 0 ? h('label', { class: 'check', title: `Nobody has written or confirmed them for ${staleDays} days` }, onlyStale, 'Only stale') : null);
   const recallFilters = h('div', { class: 'form cols' },
     h('label', { class: 'field' }, 'Facts', k),
     h('label', { class: 'field' }, 'As of (time travel)', asOf.cloneNode()));
@@ -648,7 +678,19 @@ async function viewMemories(main, params) {
     } catch (e) { fill(results, errorBox(e)); }
   }
 
+  async function runStale() {
+    more.classList.add('hidden');
+    const r = await cypher('CALL memory.stale({limit: 200}) YIELD id, text, owner, created_at, confirmations, contributors, last_confirmed, stale RETURN id, text, owner, created_at, confirmations, contributors, last_confirmed, stale');
+    fill(results, table([
+      { label: 'Memory', cell: f => h('div', { class: 'clip' }, f.text) },
+      { label: 'Owner', cell: f => f.owner || '–' },
+      { label: 'Last confirmed', cell: f => timeCell(f.last_confirmed) },
+      { label: 'Confirmed', cell: confirmBadges },
+    ], r.objs, { onRow: f => openFact(f.id, run), empty: `No memory has gone ${staleDays} days without being written or confirmed.` }));
+  }
+
   async function runBrowse(appendRows) {
+    if (onlyStale.checked) return runStale();
     const limit = 50;
     const conds = [];
     const p = { skip: st.skip, limit };
@@ -668,6 +710,7 @@ async function viewMemories(main, params) {
     if (asOf.value) opts.as_of = toIso(asOf.value);
     const r = await cypher(q, p, opts);
     const rows = r.objs.sort((a, b) => String(b.valid_from).localeCompare(String(a.valid_from)));
+    const conf = await confirmationsOf(rows.map(f => f.id));
     const tbl = table([
       { label: 'Memory', cell: f => h('div', { class: 'clip' }, f.text) },
       { label: 'About', cell: f => chips(f.about) },
@@ -675,7 +718,7 @@ async function viewMemories(main, params) {
       { label: 'Owner', cell: f => f.owner || '–' },
       { label: 'Saved', cell: f => timeCell(f.valid_from) },
       { label: 'Last changed by', cell: f => h('span', { class: 'nowrap', title: f.changed_at || '' }, f.changed_by || '–', f.changed_at ? h('span', { class: 'muted' }, ' · ' + ago(f.changed_at)) : null) },
-      { label: 'Status', cell: statusOf },
+      { label: 'Status', cell: f => h('span', { class: 'chips' }, statusOf(f), confirmBadges(conf[f.id])) },
     ], rows, { onRow: f => openFact(f.id, run), empty: 'No memories match.' });
     if (appendRows && rows.length) {
       const body = results.querySelector('tbody');
@@ -712,7 +755,7 @@ async function viewMemories(main, params) {
   const form = h('form', { class: 'search', onsubmit: (e) => { e.preventDefault(); run(); } },
     qInput, h('button', { class: 'primary', type: 'submit' }, 'Search'));
   more.append(h('button', { onclick: () => { st.skip += 50; run(true); } }, 'Load more'));
-  for (const el of [vis, hist, asOf]) el.addEventListener('change', () => run());
+  for (const el of [vis, hist, asOf, onlyStale]) el.addEventListener('change', () => run());
 
   fill(main,
     header('Memories', 'Browse, search and correct what your agents remember.',
@@ -729,14 +772,15 @@ function memoryForm(init) {
   const text = h('textarea', { rows: 4, required: true, value: init.text || '' });
   const about = h('input', { placeholder: 'checkout-api, Alex', value: (init.about || []).join(', ') });
   const source = h('input', { placeholder: 'ticket://INC-1234 or a URL', value: init.source || '' });
-  const vis = h('input', { value: init.visibility || 'private', list: 'vis-options' });
+  const orgMode = !!memorySettings().organisation_mode;
+  const vis = h('input', { value: init.visibility || '', placeholder: orgMode ? 'company (organisation mode)' : 'private', list: 'vis-options' });
   const list = h('datalist', { id: 'vis-options' }, ['private', 'company', 'team:'].map(v => h('option', { value: v })));
   return {
     fields: [
       h('label', { class: 'field' }, 'Memory (one self-contained fact)', text),
       h('label', { class: 'field' }, 'About (comma-separated)', about),
       h('label', { class: 'field' }, 'Source', source),
-      h('label', { class: 'field' }, 'Visibility (private, team:<id> or company)', vis, list),
+      h('label', { class: 'field' }, `Visibility (private, team:<id> or company; empty: ${orgMode ? 'company' : 'private'})`, vis, list),
     ],
     body() {
       const b = { text: text.value.trim() };
@@ -841,7 +885,8 @@ async function openFact(id, after) {
       audit({ object: id, limit: 50 }).catch(() => []),
     ]);
     const f = main.objs[0];
-    const access = await sharesOf(id);
+    const [access, conf] = await Promise.all([sharesOf(id), f ? confirmationsOf([id]) : {}]);
+    const c = conf[id];
     if (!f) {
       // Administrators see that a restricted memory exists and who can read it, never its text.
       if (access && access.row.restricted) { fill(d.body, restrictedNotice(), whoCanSee(id, access, null, () => openFact(id, after))); return; }
@@ -852,7 +897,7 @@ async function openFact(id, after) {
     const events = factTimeline(id, f, newer.objs, older.objs, sup.objs[0], trail);
     fill(d.body,
       h('p', { class: 'fact-text' }, f.text),
-      h('div', { class: 'row' }, statusOf(f), visBadge(f.visibility), f.confidence !== null && f.confidence < 1 ? badge(`confidence ${f.confidence}`, 'warn') : null),
+      h('div', { class: 'row' }, statusOf(f), visBadge(f.visibility), confirmBadges(c), f.confidence !== null && f.confidence < 1 ? badge(`confidence ${f.confidence}`, 'warn') : null),
       h('h3', null, 'Details'),
       h('dl', { class: 'kv' },
         h('dt', null, 'Id'), h('dd', null, copyLine(id)),
@@ -863,6 +908,10 @@ async function openFact(id, after) {
         h('dt', null, 'About'), h('dd', null, f.about.length ? chips(f.about) : '–'),
         h('dt', null, 'Sources'), h('dd', null, f.sources.length ? f.sources.map(x => h('div', null, h('code', null, x))) : '–')),
       access ? whoCanSee(id, access, f, reopen) : null,
+      c ? [h('h3', null, Number(c.confirmations) > 1 ? `Confirmed by ${c.confirmations}` : 'Confirmed by its author only'),
+        h('ul', { class: 'plain' }, (c.contributors || []).map(p => h('li', null, h('b', null, p.principal), h('span', { class: 'muted small' },
+          ' · first ' + when(p.first_at), p.last_at !== p.first_at ? ' · last ' + when(p.last_at) : '')))),
+        c.stale ? h('p', { class: 'notice warn' }, 'Stale: nobody has written or confirmed it since ', when(c.last_confirmed), '.') : null] : null,
       h('h3', null, 'History'), timelineList(events, (vid) => openFact(vid, after)),
       conflicts.objs.length ? [h('h3', null, 'Conflicts'), conflicts.objs.map(c => h('div', { class: 'notice warn' },
         h('button', { class: 'link', onclick: () => openFact(c.id, after) }, c.text),
@@ -872,6 +921,7 @@ async function openFact(id, after) {
     fill(foot,
       f.valid_to ? null : h('button', { class: 'primary', onclick: () => replaceFact(id, f, after) }, 'Replace with a new version'),
       access ? h('button', { onclick: () => shareFact(id, access, reopen) }, 'Share') : null,
+      f.valid_to || !c ? null : h('button', { onclick: () => confirmFact(id, reopen) }, 'Confirm it is still true'),
       h('button', { onclick: () => { location.hash = '#/query?q=' + encodeURIComponent(`MATCH (f:Fact) WHERE id(f) = $id RETURN f, f.visibility, f.owner, f.valid_from, f.valid_to`) + '&p=' + encodeURIComponent(JSON.stringify({ id })); } }, 'Open in Query'),
       h('span', { class: 'spacer' }),
       h('button', { class: 'danger', onclick: () => deleteFact(id, f, d, after) }, 'Delete'));
@@ -1003,6 +1053,20 @@ async function restrictedList(after) {
         { label: 'Named people', num: true, cell: x => num(x.shares) },
       ], r.objs, { empty: 'No restricted memories.', onRow: (x) => openFact(x.id, after) }));
   } catch (e) { fill(d.body, errorBox(e)); }
+}
+
+/** `memory.confirm` in the partition that holds `id`. */
+async function confirmFact(id, after) {
+  let done = false;
+  let last = null;
+  for (const p of S.partitions) {
+    try {
+      await cypher('CALL memory.confirm($id) YIELD id RETURN id', { id }, { partitions: [p] });
+      done = true;
+      break;
+    } catch (e) { last = e; if (e.code !== 'NOT_FOUND') break; }
+  }
+  if (done) { toast('Confirmed'); after(); } else fail(last || new Error('memory not found'));
 }
 
 function replaceFact(id, f, after) {

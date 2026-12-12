@@ -17,7 +17,7 @@ Technical reference for Bamboo (the `bamboo` binary): how it works, the HTTP API
 
 ```text
 crates/
-  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 17 prefixes, config, errors (no I/O)
+  bamboo-core      UUIDv7 ObjectId, records, key encoders/decoders for all 18 prefixes, config, errors (no I/O)
   bamboo-index     tokenizer, BM25, 772-byte int8 vectors + AVX2/NEON kernels, RRF ranking (no I/O)
   bamboo-storage   object stores (file/s3/memory), foyer cache, SlateDB handles, leases, conformance suite
   bamboo-cypher    hand-written openCypher lexer, parser and planner with guardrails
@@ -506,6 +506,25 @@ Open `http://127.0.0.1:8080/admin` (the `admin=` URL that `bamboo serve` prints)
 
 Everything the console does goes through the same APIs as any client (`/v1/cypher`, `/v1/recall`, `/v1/remember`, `/v1/suggestions` and `/v1/admin/*`) as the signed-in administrator, so visibility rules apply and every change is in the audit trail. The theme follows the system and can be set to light or dark.
 
+### Organisation-wide memory
+
+Four settings make a store work as one memory for a whole organisation:
+
+* **Organisation mode** (`[engine] organisation_mode = true`, or `BAMBOO_ORGANISATION_MODE=on`; off by default). A new object whose writer names no visibility is `company` instead of `private`, for every write path: Cypher `CREATE` / `MERGE`, `/v1/remember`, gRPC `Remember` and MCP `remember` (entities and sources a remember merges included). The default applies only when the writer may publish company-wide (an administrator, or a token or person with the company right); anyone else still gets `private`, and the write succeeds. An explicit visibility always wins. Approved suggestions stay private, as before.
+* **Confirmed by N.** When several people state the same fact, one memory records them all. Each person who confirms a memory gets one `CF/{uuid}/{principal}` entry with the first and the latest time they did; the author counts through the memory itself (`owner`, `created_at`). A person counts once however often they repeat it. Entries are written only by the engine: when a write repeats a fact another person already holds in the same scope (the check below), when consolidation merges two copies (`supersede` gives the kept memory everyone who confirmed the other; `same_as` gives each copy the other's people), and when someone calls `memory.confirm(id)`. They live under the memory's id, so an edit keeps them; the older copy keeps its own in history; deleting a memory deletes its confirmations. Callers cannot set them.
+* **Contradictions flagged as they are written** (`[engine.consolidation] check_on_write`, on by default; `check_neighbours` = 5). Each new fact with a vector is compared, in the same statement, with its `check_neighbours` nearest current facts in the same scope that the writer can read (cosine similarity at least `similarity`), using the consolidation rules: a conflict adds `(new)-[:CONFLICTS_WITH]->(old)` to the Review queue, a repeat (same or nearly the same words) is recorded as a confirmation, and nothing is merged (that stays with consolidation, which need not be enabled for this). At most 16 new facts per statement are checked, within the query's scan limit and timeout; if the check fails or runs out of time it is skipped and logged, and the write goes ahead.
+* **Stale memories** (`[engine.consolidation] stale_after_days`, or `BAMBOO_STALE_AFTER_DAYS`; 0 = off, the default). A current fact is stale when nobody has written or confirmed it for that many days. A confirmation clears the flag.
+
+```cypher
+CALL memory.confirmations([$id]) YIELD confirmations, contributors, last_confirmed, stale
+CALL memory.confirm($id) YIELD confirmations            // the caller confirms it is still true
+CALL memory.stale({limit: 100}) YIELD id, text, owner, last_confirmed
+```
+
+All three yield `id, text, owner, created_at, confirmations, contributors, last_confirmed, stale`, where `contributors` is a list of `{principal, first_at, last_at, via}` (`via`: the person's own copy, when the confirmation came from one) and `confirmations` counts them. `memory.confirmations` takes one id or a list (at most 1,024) and returns a row for each current or past fact the caller can find; `memory.confirm` needs a current fact the caller can find; `memory.stale` lists the oldest first, takes `days` (overrides the setting, so it also works while the setting is 0) and `limit` (default `max_rows`), and fails with `CONFIG` when no age is set. Restricted memories take no part: they are never compared on write or by consolidation, never confirmed or listed, and a confirmation that came from a copy which has since been restricted is left out of the contributors, so it does not reveal the copy.
+
+The console shows "Confirmed by N" (when more than one person) and a `stale` badge in the Memories list and the memory drawer, which lists the contributors and has a **Confirm it is still true** button; the Memories filters gain **Only stale** while `stale_after_days` is set. `GET /v1/admin/overview` reports both settings under `memory`.
+
 ### Teams and organisation
 
 A memory's visibility names a team (`team:<id>`), never a list of readers, so who may read it is decided when a statement runs. A caller's teams are the teams their token grants, plus the teams they belong to in the organisation records (`MB/`), plus every parent of those teams.
@@ -595,6 +614,7 @@ A certificate that maps to no principal is not enough on its own, and a certific
 | `memory.approve(suggestion_id, fact)` | `node, id, suggestion` |
 | `memory.dismiss(suggestion_id)` | `id, dismissed` |
 | `memory.consolidate(options?)` | `action, kept, other, similarity, reason` (administrators; options: `dry_run`, `similarity`, `neighbours`, `batch`, `since`) |
+| `memory.confirm(id)`, `memory.confirmations(ids)`, `memory.stale(options?)` | `id, text, owner, created_at, confirmations, contributors, last_confirmed, stale` (see [Organisation-wide memory](#organisation-wide-memory)) |
 | `org.setTeam(team, parent?)` | `team, parent` (administrators; see [Teams and organisation](#teams-and-organisation)) |
 | `org.addMember(principal, team)`, `org.removeMember(principal, team)` | `principal, team, changed` (administrators) |
 | `org.teams()`, `org.members(team?)` | `team, parent`; `principal, team` (administrators) |
@@ -662,7 +682,7 @@ bamboo gateway   --config config/cloudflare-r2.toml
 |---|---|
 | `[storage]` | `url` (a connection string, see below), `endpoint`, `region`, `path_style`, `conditional_put = "etag"`, `allow_http`. Optional. |
 | `[cache.foyer]` | `memory_capacity_mb`, `nvme_path`, `nvme_capacity_gb` (`0` = RAM only), `admission_policy` (`write_on_eviction` / `write_on_insertion`) |
-| `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]`, `[engine.suggestions]` (`enabled` = false, `ttl_days` = 14, `max_pending` = 50, `confidence` = 0.6), `[engine.consolidation]` (`enabled` = false, `similarity` = 0.9, `neighbours` = 10, `batch` = 1000, `interval_secs` = 3600), `[engine.vector_index]` (`enabled` = true, `min_vectors` = 5000, `probe_dims` = 0 for all, `nprobe` = 0 for automatic, `train_sample` = 50000, `retrain_growth` = 2.0, `check_secs` = 600) |
+| `[engine]` | `partitions`, `wal_flush_ms`, `lease_ttl_ms`, `require_params`, `default_vec_dims`, `manifest_poll_ms`, `tx_ttl_secs`, `durability_timeout_ms`, `embedded_compactor`, `[engine.limits]`, `[engine.suggestions]` (`enabled` = false, `ttl_days` = 14, `max_pending` = 50, `confidence` = 0.6), `[engine.consolidation]` (`enabled` = false, `similarity` = 0.9, `neighbours` = 10, `batch` = 1000, `interval_secs` = 3600, `check_on_write` = true, `check_neighbours` = 5, `stale_after_days` = 0), `organisation_mode` = false, `[engine.vector_index]` (`enabled` = true, `min_vectors` = 5000, `probe_dims` = 0 for all, `nprobe` = 0 for automatic, `train_sample` = 50000, `retrain_growth` = 2.0, `check_secs` = 600) |
 | `[embedding]` | `url`, `model`, `send_dimensions`, `timeout_ms`, `query_prefix`, `document_prefix` (the API key comes only from `BAMBOO_EMBEDDING_API_KEY`) |
 | `[gateway]` | `http_listen`, `grpc_listen`, `allow_anonymous`, `anonymous_principal`, `anonymous_admin`, `allow_anonymous_remote`, `[[gateway.tokens]]`, `reader_endpoints`, `advertise_endpoint`, `engine_token`, `public_url`, `allowed_origins`, `tls_cert`, `tls_key`, `tls_client_ca`, `[[gateway.cert_principals]]`, `[gateway.oidc]`, `[[gateway.team_quotas]]`, `[gateway.alerts]` (`webhook_url`, `failed_sign_ins` = 10, `window_minutes` = 10, `bulk_delete` = 100; see [Alerts](#alerts)) |
 | `[audit]` | `retention_days` (365; 0 keeps every entry), `inbox_poll_ms` (2000). See [Audit trail](#audit-trail) |
@@ -697,6 +717,8 @@ Highest first: command-line flags (`--storage`, `--http`, `--grpc`, `--require-t
 | `BAMBOO_PARTITIONS` | `engine.partitions` (comma-separated) |
 | `BAMBOO_REQUIRE_TOKEN` | `true` sets `gateway.allow_anonymous = false` |
 | `BAMBOO_SUGGESTIONS` | `on` sets `engine.suggestions.enabled = true` |
+| `BAMBOO_ORGANISATION_MODE` | `on` sets `engine.organisation_mode = true` |
+| `BAMBOO_STALE_AFTER_DAYS` | sets `engine.consolidation.stale_after_days` |
 | `BAMBOO_PUBLIC_URL` | `gateway.public_url` |
 | `BAMBOO_TLS_CERT`, `BAMBOO_TLS_KEY` | `gateway.tls_cert`, `gateway.tls_key` |
 | `BAMBOO_OIDC_ISSUER`, `BAMBOO_OIDC_CLIENT_ID`, `BAMBOO_OIDC_CLIENT_SECRET` | `gateway.oidc.issuer`, `client_id`, `client_secret` |
@@ -734,6 +756,7 @@ Each partition is one SlateDB database. A key's prefix says what kind of record 
 | `AU/t/{!seq}{uuid}` | Audit entry for one committed write or security event, in the same batch as the write (`bincode`: seq, time, actor, action, maintenance flag, statement SHA-256, idempotency key, ids created / updated / deleted, counts; then subject, detail, `prev_hash`, `hash`). Entries with the chain fields start with the marker byte `0xA2`; older entries (no marker, the id's length first) still decode. `!seq` is the commit sequence's bitwise complement (8 bytes, big-endian), so the newest entries sort first. Never edited; removed only by retention. See [Audit trail](#audit-trail) |
 | `AU/a/{len}{actor}{!seq}{uuid}` | Empty: lists a principal's entries (not maintenance), newest first; `len` is the actor's byte length (2 bytes, big-endian) |
 | `MB/t/{team}`, `MB/m/{principal}/{team}`, `MB/r/{team}/{principal}` | Organisation: a team and its parent (`bincode`), and a membership, written twice (empty values) so both a principal's teams and a team's members are one prefix scan. Team and principal names must not contain `/` or NUL. See [Teams and organisation](#teams-and-organisation) |
+| `CF/{uuid}/{principal}` | A confirmation of memory `uuid` by `principal` (`bincode`: first and latest time, and the person's own copy when it came from one). The principal is the rest of the key after the fixed-width id. Written only by the engine. See [Organisation-wide memory](#organisation-wide-memory) |
 | `MB/s/{principal}/{uuid}`, `MB/g/{uuid}/{principal}`, `MB/x/{uuid}` | Sharing: a share written twice (`bincode` right, who shared it and when), so a principal's shares and a memory's people are each one prefix scan, and the marker of a restricted memory (empty value). See [Sharing and restricted memories](#sharing-and-restricted-memories) |
 
 Key encoding rules:

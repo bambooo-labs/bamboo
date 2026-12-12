@@ -247,14 +247,162 @@ pub async fn stale(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::{default_schema, NewVertex, Schema};
+    use crate::kv::MemKv;
+    use bamboo_core::model::{Value, Visibility};
+    use std::sync::Arc;
+
+    const DAY: i64 = MICROS_PER_DAY;
+
+    fn tx(now: Micros) -> GraphTx {
+        let schema = Schema {
+            entries: default_schema(0, 4),
+        };
+        GraphTx::new(Arc::new(MemKv::default()), schema, 4, now)
+    }
+
+    async fn fact(tx: &mut GraphTx, owner: &str, text: &str) -> VertexRecord {
+        tx.create_vertex(
+            NewVertex::new(owner)
+                .label(FACT_LABEL)
+                .prop("text", Value::String(text.into()))
+                .visibility(Visibility::Company),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn reader(name: &str) -> ScopeSet {
+        ScopeSet {
+            company: true,
+            ..ScopeSet::new(name)
+        }
+    }
 
     #[test]
     fn staleness_by_age() {
-        let day = MICROS_PER_DAY;
-        assert!(!is_stale(0, 100 * day, 0), "0 turns it off");
-        assert!(is_stale(0, 31 * day, 30));
-        assert!(!is_stale(0, 30 * day, 30));
-        assert!(!is_stale(10 * day, 31 * day, 30));
+        assert!(!is_stale(0, 100 * DAY, 0), "0 turns it off");
+        assert!(is_stale(0, 31 * DAY, 30));
+        assert!(!is_stale(0, 30 * DAY, 30));
+        assert!(!is_stale(10 * DAY, 31 * DAY, 30));
         assert!(!is_stale(i64::MIN, i64::MAX, 0));
+    }
+
+    #[tokio::test]
+    async fn counted_once_per_person_and_clears_staleness() {
+        let mut tx = tx(0);
+        let f = fact(&mut tx, "alice", "Deploys go out on Tuesdays").await;
+        let old = fact(&mut tx, "carol", "Old fact nobody repeats").await;
+        tx.now = 40 * DAY;
+        let fresh = fact(&mut tx, "dave", "A fact written today").await;
+        let scope = reader("eve");
+        let now = 40 * DAY;
+
+        // Old data: no `CF/` entries, the author alone, stale by age.
+        let c = of(&tx, &scope, &f.id).await.unwrap().unwrap();
+        assert_eq!(c.contributors.len(), 1);
+        assert_eq!(c.contributors[0].principal, "alice");
+        let ids = |v: Vec<Confirmed>| v.into_iter().map(|c| c.fact.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(stale(&tx, &scope, now, 30, 10).await.unwrap()),
+            vec![f.id, old.id],
+            "oldest first; the new fact is not stale"
+        );
+        assert!(stale(&tx, &scope, now, 0, 10).await.unwrap().is_empty());
+        assert_eq!(stale(&tx, &scope, now, 30, 1).await.unwrap().len(), 1);
+
+        // Bob confirms twice: one contributor, first and last kept.
+        assert!(record(&mut tx, &f.id, "bob", 20 * DAY, None).await.unwrap());
+        assert!(!record(&mut tx, &f.id, "bob", 35 * DAY, None).await.unwrap());
+        assert!(!record(&mut tx, &f.id, "bob", 35 * DAY, None).await.unwrap());
+        let c = of(&tx, &scope, &f.id).await.unwrap().unwrap();
+        let names: Vec<_> = c
+            .contributors
+            .iter()
+            .map(|p| p.principal.as_str())
+            .collect();
+        assert_eq!(names, ["alice", "bob"]);
+        assert_eq!(
+            (c.contributors[1].first_at, c.contributors[1].last_at),
+            (20 * DAY, 35 * DAY)
+        );
+        assert_eq!(c.last_confirmed, 35 * DAY);
+        assert_eq!(
+            ids(stale(&tx, &scope, now, 30, 10).await.unwrap()),
+            vec![old.id],
+            "a confirmation clears the flag"
+        );
+
+        // An edit keeps them (same id); merging carries them to another copy.
+        let mut edited = f.clone();
+        edited
+            .properties
+            .insert("confidence".into(), Value::Float(0.5));
+        tx.update_vertex(&f, &edited).await.unwrap();
+        assert_eq!(contributors(&tx, &edited).await.unwrap().len(), 2);
+        merge(&mut tx, &f, &fresh).await.unwrap();
+        let names: Vec<_> = contributors(&tx, &fresh)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.principal)
+            .collect();
+        assert_eq!(names, ["dave", "alice", "bob"]);
+        // Merging again adds nothing new.
+        merge(&mut tx, &f, &fresh).await.unwrap();
+        assert_eq!(contributors(&tx, &fresh).await.unwrap().len(), 3);
+
+        // Superseded facts are never stale; unreadable ones are not listed.
+        let mut closed = old.clone();
+        closed.valid_to = Some(now);
+        tx.update_vertex(&old, &closed).await.unwrap();
+        assert!(stale(&tx, &scope, now, 30, 10).await.unwrap().is_empty());
+        assert!(of(&tx, &ScopeSet::new("outsider"), &f.id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Deleting a memory deletes its confirmations.
+        tx.delete_vertex(&fresh.id, true).await.unwrap();
+        assert!(tx
+            .scan_prefix(&confirm_prefix(&fresh.id), 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn restricted_copies_are_not_shown() {
+        let mut tx = tx(0);
+        let f = fact(&mut tx, "alice", "The VPN is at vpn.example.com").await;
+        let copy = fact(&mut tx, "bob", "The VPN is at vpn.example.com").await;
+        record(&mut tx, &f.id, "bob", 1, Some(copy.id))
+            .await
+            .unwrap();
+        let scope = reader("eve");
+        assert_eq!(
+            of(&tx, &scope, &f.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .contributors
+                .len(),
+            2
+        );
+
+        let mut hidden = copy.clone();
+        hidden.properties.insert(
+            bamboo_core::model::RESTRICTED_PROPERTY.into(),
+            Value::Bool(true),
+        );
+        tx.update_vertex(&copy, &hidden).await.unwrap();
+        let c = of(&tx, &scope, &f.id).await.unwrap().unwrap();
+        assert_eq!(
+            c.contributors.len(),
+            1,
+            "bob's restricted copy is not revealed"
+        );
+        // A restricted memory itself is not found, not even by its owner.
+        assert!(of(&tx, &reader("bob"), &copy.id).await.unwrap().is_none());
     }
 }

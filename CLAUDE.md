@@ -44,7 +44,7 @@ Integration tests per phase: `crates/bamboo-storage/tests/gate2.rs`, `crates/bam
 
 ## Architecture rules
 
-1. **UUIDv7 identifies the object; the key prefix identifies the record type.** Ids are never prefixed, mutated or reused, and `id` cannot be set. The 17 key prefixes and their encodings are in `docs/REFERENCE.md` (Storage layout).
+1. **UUIDv7 identifies the object; the key prefix identifies the record type.** Ids are never prefixed, mutated or reused, and `id` cannot be set. The 18 key prefixes and their encodings are in `docs/REFERENCE.md` (Storage layout).
 2. **One atomic SlateDB `WriteBatch` per statement**: records, adjacency, label/property indexes, BM25 postings, int8 vectors, the `TX/` idempotency record and the `AU/` audit entry commit together. No sidecar search or vector files.
 3. **History is immutable.** `memory.invalidate` sets `valid_to` and writes `(new)-[:SUPERSEDES]->(old)`; old `FT/` and `VEC/` entries stay for `as_of` queries.
 4. **`file://` and `s3://` behave the same.** Switching changes only `[storage]` and `[cache.foyer]` in config.
