@@ -514,14 +514,15 @@ async fn events_are_dated_by_the_commit() {
     let e = open(store.clone()).await;
     let inbox = AuditInbox::new(store);
     let now = bamboo_core::model::now_micros();
-    for (shift, detail) in [
-        (-400 * DAY, Some("console")),
-        (30 * DAY, None),
-        (0, Some("on time")),
+    for (at, detail) in [
+        (now - 400 * DAY, Some("console")),
+        (now + 30 * DAY, None),
+        (now, Some("on time")),
+        (i64::MIN, Some("extreme")),
     ] {
         let mut ev = AuditEvent::new("ana", "sign_in");
         ev.detail = detail.map(str::to_string);
-        ev.at = now + shift;
+        ev.at = at;
         inbox.record(&ev).await.unwrap();
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
@@ -532,7 +533,7 @@ async fn events_are_dated_by_the_commit() {
         .map(|(_, r)| r)
         .filter(|r| r.action == "sign_in")
         .collect();
-    assert_eq!(ev.len(), 3);
+    assert_eq!(ev.len(), 4);
     assert!(ev.iter().all(|r| r.at >= now && r.at == ev[0].at));
     let d: Vec<&str> = ev.iter().map(|r| r.detail.as_deref().unwrap()).collect();
     assert!(d[0].starts_with("console (reported at "), "{}", d[0]);
@@ -545,6 +546,7 @@ async fn events_are_dated_by_the_commit() {
         )
     );
     assert_eq!(d[2], "on time");
+    assert!(d[3].starts_with("extreme (reported at "), "{}", d[3]);
     // Clients cannot use the inbox's idempotency marks.
     let r = e
         .execute(

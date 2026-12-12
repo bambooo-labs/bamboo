@@ -338,7 +338,7 @@ const REPORTED_SLACK: Micros = 60_000_000;
 /// minute away is kept in the detail, clamped to the commit time (an event
 /// cannot be reported from the future).
 fn reported(detail: Option<String>, reported: Micros, committed: Micros) -> Option<String> {
-    if (committed - reported).abs() <= REPORTED_SLACK {
+    if committed.abs_diff(reported) <= REPORTED_SLACK.unsigned_abs() {
         return detail;
     }
     let note = format!(
