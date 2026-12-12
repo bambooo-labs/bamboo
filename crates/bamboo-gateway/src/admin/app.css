@@ -372,3 +372,11 @@ ul.plain li:last-child { border-bottom: 0; }
 .share-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .share-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .share-list li .ghost { margin-left: auto; }
+
+/* Who knows what */
+table.knows th.sticky { position: sticky; left: 0; background: var(--bg); z-index: 1; text-align: left; }
+table.knows a.heat { display: inline-block; min-width: 2.2em; padding: 2px 6px; border-radius: 6px; text-align: center; text-decoration: none; color: var(--text); }
+table.knows a.heat.l1 { background: var(--lime-soft); }
+table.knows a.heat.l2 { background: var(--lime-soft); font-weight: 600; }
+table.knows a.heat.l3 { background: var(--info-soft); font-weight: 600; }
+table.knows a.heat.l4 { background: var(--info-soft); color: var(--info); font-weight: 700; }
