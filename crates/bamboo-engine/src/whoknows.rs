@@ -14,8 +14,9 @@
 //! Subjects are found by exact name through the `entity_name` index
 //! (`subject`), or by reading `:Entity` ids newest first (all subjects, or
 //! those whose name contains `match`). Cost is bounded by [`Caps`]; when a
-//! cap stops the reading early the result says so (`truncated`), and every
-//! read counts against the statement's scan budget.
+//! cap leaves out a subject or memory the caller can find, the result says
+//! so (`truncated`). Hidden subjects and memories never count toward a cap
+//! or set the flag. Every read counts against the statement's scan budget.
 
 use crate::graph::{get_vertex, hops, pi_seek, Direction};
 use crate::kv::KvRead;
@@ -37,15 +38,22 @@ pub const MAX_LIMIT: usize = 1_000;
 
 /// How much one call may read.
 #[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// Only `subjects`, `links_per_subject` and `links` set `truncated`, and
+/// only when a subject or memory the caller can find was left out. The
+/// other two bound reads silently: reporting them would reveal that hidden
+/// subjects or memories exist.
 pub struct Caps {
-    /// `:Entity` ids listed (keys only) when subjects are not named.
+    /// Newest `:Entity` ids kept (keys only) when subjects are not named.
     pub ids: usize,
     /// Subjects the caller can find that are examined.
     pub subjects: usize,
-    /// `ABOUT` links read per subject.
+    /// Memories the caller can find counted per subject.
     pub links_per_subject: usize,
-    /// `ABOUT` links read in all.
+    /// Memories the caller can find counted in all.
     pub links: usize,
+    /// `ABOUT` links read per subject, whoever can see them.
+    pub reads_per_subject: usize,
 }
 
 impl Default for Caps {
@@ -55,6 +63,7 @@ impl Default for Caps {
             subjects: 5_000,
             links_per_subject: 4_096,
             links: 50_000,
+            reads_per_subject: 16_384,
         }
     }
 }
@@ -241,8 +250,9 @@ pub async fn who_knows(
             .await?
         }
         None => {
-            let (ids, more) = newest_entities(kv, caps.ids).await?;
-            truncated |= more;
+            // Whether older ids were dropped is not reported: they include
+            // subjects the caller cannot see.
+            let (ids, _) = newest_entities(kv, caps.ids).await?;
             ids
         }
     };
@@ -251,7 +261,7 @@ pub async fn who_knows(
     let mut facts: HashMap<ObjectId, Option<VertexRecord>> = HashMap::new();
     let mut counted: HashSet<(String, ObjectId)> = HashSet::new();
     let mut agg: HashMap<(String, HolderKind, String), (u64, Micros)> = HashMap::new();
-    let (mut subjects, mut links) = (0usize, 0usize);
+    let (mut subjects, mut credited) = (0usize, 0usize);
     'entities: for eid in ids {
         let Some(e) = get_vertex(kv, &eid).await?.filter(|e| visible(e)) else {
             continue;
@@ -271,13 +281,9 @@ pub async fn who_knows(
             break;
         }
         subjects += 1;
-        let per = caps.links_per_subject.min(caps.links - links);
-        let adj = hops(kv, &eid, Direction::In, &about, per.saturating_add(1)).await?;
-        if adj.len() > per {
-            truncated = true;
-        }
-        for h in adj.into_iter().take(per) {
-            links += 1;
+        let adj = hops(kv, &eid, Direction::In, &about, caps.reads_per_subject).await?;
+        let mut here = 0usize;
+        for h in adj {
             if !temporal.admits(h.header.valid_from, h.header.valid_to, now) {
                 continue;
             }
@@ -300,10 +306,23 @@ pub async fn who_knows(
             };
             if opts.team.as_deref().is_some_and(|t| team != Some(t))
                 || opts.person.as_deref().is_some_and(|p| f.owner != p)
-                || !counted.insert((name.clone(), f.id))
+                || counted.contains(&(name.clone(), f.id))
             {
                 continue;
             }
+            // Only a memory the caller can find, and would have counted,
+            // makes the result partial.
+            if credited >= caps.links {
+                truncated = true;
+                break 'entities;
+            }
+            if here >= caps.links_per_subject {
+                truncated = true;
+                break;
+            }
+            counted.insert((name.clone(), f.id));
+            here += 1;
+            credited += 1;
             let mut credit = |kind: HolderKind, holder: &str| {
                 let slot = agg
                     .entry((name.clone(), kind, holder.to_string()))
@@ -315,10 +334,6 @@ pub async fn who_knows(
             if let Some(t) = team {
                 credit(HolderKind::Team, t);
             }
-        }
-        if links >= caps.links {
-            truncated = true;
-            break 'entities;
         }
     }
     let mut rows: Vec<WhoKnowsRow> = agg

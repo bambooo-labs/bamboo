@@ -619,7 +619,8 @@ async fn caps_read_newest_first_and_say_so() {
     )
     .await
     .unwrap();
-    assert!(ids.truncated);
+    // Dropping older ids is not reported: they include hidden subjects.
+    assert!(!ids.truncated);
     assert_eq!(ids.rows[0].subject, "kafka");
     // Link caps are reported too.
     for caps in [
@@ -690,4 +691,103 @@ async fn who_knows_counts_against_the_scan_budget() {
     )
     .await;
     assert!(matches!(r, Err(BambooError::ResourceLimit(_))), "{r:?}");
+}
+
+#[tokio::test]
+async fn hidden_memories_never_make_the_map_partial() {
+    use bamboo_core::model::TemporalFilter;
+    use bamboo_engine::whoknows::{who_knows as wk, Caps, WhoKnowsOptions};
+    let e = engine().await;
+    // One company memory about payroll that ben can see, many he cannot
+    // (ana's private ones, linked to the same subject), and newer subjects
+    // he cannot see either.
+    remember(
+        &e,
+        &ana(),
+        "payroll runs on the 25th",
+        "company",
+        &["payroll"],
+    )
+    .await;
+    for i in 0..30 {
+        remember(
+            &e,
+            &ana(),
+            &format!("payroll note {i}"),
+            "private",
+            &["payroll"],
+        )
+        .await;
+    }
+    for i in 0..10 {
+        remember(
+            &e,
+            &ana(),
+            &format!("secret {i}"),
+            "private",
+            &[&format!("hidden-{i}")],
+        )
+        .await;
+    }
+    let db = kv(&e);
+    for caps in [
+        Caps {
+            links_per_subject: 2,
+            links: 2,
+            ..Caps::default()
+        },
+        Caps {
+            subjects: 1,
+            ids: 2,
+            reads_per_subject: 5,
+            ..Caps::default()
+        },
+    ] {
+        let r = wk(
+            &*db,
+            &ben(),
+            TemporalFilter::Current,
+            &WhoKnowsOptions {
+                caps,
+                ..WhoKnowsOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!r.truncated, "{caps:?}");
+    }
+    // The real map for ben: one memory, not partial.
+    let r = wk(
+        &*db,
+        &ben(),
+        TemporalFilter::Current,
+        &WhoKnowsOptions {
+            caps: Caps {
+                links_per_subject: 2,
+                links: 2,
+                ..Caps::default()
+            },
+            ..WhoKnowsOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((r.rows.len(), r.rows[0].facts, r.truncated), (1, 1, false));
+    // ana, who can see all 31, is told her map is partial.
+    let r = wk(
+        &*db,
+        &ana(),
+        TemporalFilter::Current,
+        &WhoKnowsOptions {
+            subject: Some("payroll".into()),
+            caps: Caps {
+                links_per_subject: 2,
+                ..Caps::default()
+            },
+            ..WhoKnowsOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((r.rows[0].facts, r.truncated), (2, true));
 }
