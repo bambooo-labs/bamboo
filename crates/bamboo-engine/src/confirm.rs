@@ -16,9 +16,11 @@
 //! `first_at`. Entries live under the memory's id, so a property edit keeps
 //! them; deleting the memory deletes them.
 //!
-//! Restricted memories take no part: they are never compared, confirmed
-//! or listed, and a confirmation that came from a copy which has since been
-//! restricted is left out of the contributors.
+//! What a caller is shown is scoped to them: a confirmation that came from
+//! a copy of the fact is shown only while the caller can find that copy
+//! (so a copy made private, moved to another team or restricted is not
+//! revealed). Restricted memories take no part: they are never compared,
+//! confirmed or listed.
 //!
 //! A memory is **stale** when nobody has written or confirmed it within
 //! `[engine.consolidation] stale_after_days`.
@@ -49,7 +51,17 @@ pub struct Contributor {
 
 /// Everyone who confirmed `v`: its author first, then the others in the
 /// order they first confirmed it.
-pub async fn contributors(kv: &dyn KvRead, v: &VertexRecord) -> Result<Vec<Contributor>> {
+///
+/// With `reader`, only what that caller may learn: a confirmation that
+/// came from a copy of the fact (`via`) is kept only while the reader can
+/// find that copy, so a copy made private, moved to another team, shared
+/// with someone else or restricted is not revealed through `v`. Without a
+/// reader, every entry (for merging, never for showing).
+pub async fn contributors(
+    kv: &dyn KvRead,
+    v: &VertexRecord,
+    reader: Option<&ScopeSet>,
+) -> Result<Vec<Contributor>> {
     let mut by: BTreeMap<String, Contributor> = BTreeMap::new();
     by.insert(
         v.owner.clone(),
@@ -66,11 +78,9 @@ pub async fn contributors(kv: &dyn KvRead, v: &VertexRecord) -> Result<Vec<Contr
     {
         let (_, who) = parse_confirm_key(&k)?;
         let r: ConfirmationRecord = decode_record(&val)?;
-        // A confirmation that came from a copy which is now restricted (or
-        // gone) is not shown: it would reveal that the copy exists.
-        if let Some(via) = r.via {
+        if let (Some(reader), Some(via)) = (reader, r.via) {
             match get_vertex(kv, &via).await? {
-                Some(c) if !c.is_restricted() => {}
+                Some(c) if reader.can_find(&c) => {}
                 _ => continue,
             }
         }
@@ -160,7 +170,7 @@ async fn record_span(
 
 /// Give `into` every contributor of `from` (its author through its own copy).
 pub async fn merge(tx: &mut GraphTx, from: &VertexRecord, into: &VertexRecord) -> Result<()> {
-    for c in contributors(&*tx, from).await? {
+    for c in contributors(&*tx, from, None).await? {
         // The author of `into` already counts; only a later repeat by them
         // matters, which moves their `last_at`.
         if c.principal == into.owner && c.last_at <= into.created_at {
@@ -193,7 +203,7 @@ pub async fn of(kv: &dyn KvRead, scope: &ScopeSet, id: &ObjectId) -> Result<Opti
     let Some(v) = get_vertex(kv, id).await?.filter(|v| scope.can_find(v)) else {
         return Ok(None);
     };
-    let contributors = contributors(kv, &v).await?;
+    let contributors = contributors(kv, &v, Some(scope)).await?;
     let last_confirmed = last_confirmed(&v, &contributors);
     Ok(Some(Confirmed {
         fact: v,
@@ -231,7 +241,7 @@ pub async fn stale(
         if v.valid_to.is_some() || !scope.can_find(&v) {
             continue;
         }
-        let contributors = contributors(kv, &v).await?;
+        let contributors = contributors(kv, &v, Some(scope)).await?;
         let last = last_confirmed(&v, &contributors);
         if is_stale(last, now, days) {
             out.push(Confirmed {
@@ -339,9 +349,9 @@ mod tests {
             .properties
             .insert("confidence".into(), Value::Float(0.5));
         tx.update_vertex(&f, &edited).await.unwrap();
-        assert_eq!(contributors(&tx, &edited).await.unwrap().len(), 2);
+        assert_eq!(contributors(&tx, &edited, None).await.unwrap().len(), 2);
         merge(&mut tx, &f, &fresh).await.unwrap();
-        let names: Vec<_> = contributors(&tx, &fresh)
+        let names: Vec<_> = contributors(&tx, &fresh, None)
             .await
             .unwrap()
             .into_iter()
@@ -350,7 +360,7 @@ mod tests {
         assert_eq!(names, ["dave", "alice", "bob"]);
         // Merging again adds nothing new.
         merge(&mut tx, &f, &fresh).await.unwrap();
-        assert_eq!(contributors(&tx, &fresh).await.unwrap().len(), 3);
+        assert_eq!(contributors(&tx, &fresh, None).await.unwrap().len(), 3);
 
         // Superseded facts are never stale; unreadable ones are not listed.
         let mut closed = old.clone();
@@ -369,6 +379,22 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn rollback_undoes_confirmations() {
+        let mut tx = tx(0);
+        let f = fact(&mut tx, "alice", "Lunch is at noon").await;
+        let saved = tx.checkpoint();
+        record(&mut tx, &f.id, "bob", 1, None).await.unwrap();
+        assert_eq!(contributors(&tx, &f, None).await.unwrap().len(), 2);
+        tx.rollback(saved);
+        assert_eq!(contributors(&tx, &f, None).await.unwrap().len(), 1);
+        assert!(tx
+            .get(&confirm_key(&f.id, "bob").unwrap())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -401,6 +427,28 @@ mod tests {
             c.contributors.len(),
             1,
             "bob's restricted copy is not revealed"
+        );
+        // Merged entries carry the copy they came from, and are shown only
+        // while the reader can find it.
+        let kept = fact(&mut tx, "carol", "The VPN is at vpn.example.com").await;
+        merge(&mut tx, &f, &kept).await.unwrap();
+        assert_eq!(contributors(&tx, &kept, None).await.unwrap().len(), 3);
+        let mut private = f.clone();
+        private.visibility = Visibility::Private;
+        tx.update_vertex(&f, &private).await.unwrap();
+        let shown: Vec<_> = contributors(&tx, &kept, Some(&scope))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.principal)
+            .collect();
+        assert_eq!(shown, ["carol"], "alice's copy is private now");
+        assert_eq!(
+            contributors(&tx, &kept, Some(&reader("alice")))
+                .await
+                .unwrap()
+                .len(),
+            2
         );
         // A restricted memory itself is not found, not even by its owner.
         assert!(of(&tx, &reader("bob"), &copy.id).await.unwrap().is_none());

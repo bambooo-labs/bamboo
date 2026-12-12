@@ -1890,14 +1890,15 @@ impl<'a> Executor<'a> {
         match proc {
             Procedure::Confirm => {
                 let id = one_id(a.first().unwrap_or(&RtValue::Null))?;
-                let tx = self.tx()?;
-                let found = confirm::of(&*tx, &scope, &id).await?;
-                let Some(c) = found.filter(|c| c.fact.valid_to.is_none()) else {
+                // Reads count against the statement's scan budget.
+                let found = confirm::of(&self.kv(), &scope, &id).await?;
+                if !found.is_some_and(|c| c.fact.valid_to.is_none()) {
                     return Err(BambooError::NotFound(format!("current memory {id}")));
-                };
+                }
+                let tx = self.tx()?;
                 confirm::record(tx, &id, &scope.principal, now, None).await?;
                 tx.stats.properties_set += 1;
-                let c = confirm::of(&*tx, &scope, &c.fact.id)
+                let c = confirm::of(&self.kv(), &scope, &id)
                     .await?
                     .ok_or_else(|| BambooError::NotFound(format!("memory {id}")))?;
                 Ok(vec![row(c, days)])

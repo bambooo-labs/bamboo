@@ -452,3 +452,88 @@ async fn restricted_memories_do_not_leak() {
         "{c}"
     );
 }
+
+async fn set_visibility(e: &Engine, who: &ScopeSet, id: &str, vis: &str) {
+    exec(
+        e,
+        who,
+        "MATCH (f:Fact) WHERE id(f) = $id SET f.visibility = $v",
+        &[("id", s(id)), ("v", s(vis))],
+    )
+    .await
+    .unwrap();
+}
+
+fn names(c: Option<(i64, Vec<String>, bool)>) -> Vec<String> {
+    c.map(|(_, n, _)| n).unwrap_or_default()
+}
+
+/// Bob confirms alice's company memory with his own copy; what each reader
+/// is told depends on whether they can still find that copy.
+#[tokio::test]
+async fn contributors_are_scoped_to_the_reader() {
+    let e = engine().await;
+    let t = "The data warehouse refreshes its nightly snapshot at two in the morning UTC";
+    let a = fact(&e, "co:alice", t, "company").await;
+    let b = fact(&e, "co:bob", t, "company").await;
+    let both = vec!["alice".to_string(), "bob".to_string()];
+    assert_eq!(names(confirmations(&e, &who("co:eve"), &a).await), both);
+
+    // Made private: eve no longer learns that bob holds it; bob still does.
+    set_visibility(&e, &who("co:bob"), &b, "private").await;
+    assert_eq!(
+        names(confirmations(&e, &who("co:eve"), &a).await),
+        ["alice"]
+    );
+    assert_eq!(names(confirmations(&e, &who("co:bob"), &a).await), both);
+
+    // Shared with eve by name: she may find it again, frank still may not.
+    exec(
+        &e,
+        &who("co:bob"),
+        "CALL memory.share($id, 'eve', 'read') YIELD changed RETURN changed",
+        &[("id", s(&b))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(names(confirmations(&e, &who("co:eve"), &a).await), both);
+    assert_eq!(
+        names(confirmations(&e, &who("co:frank"), &a).await),
+        ["alice"]
+    );
+
+    // Moved to a team: only its members see bob.
+    let infra_bob = ScopeSet {
+        company: true,
+        ..ScopeSet::new("bob").with_team("infra")
+    };
+    set_visibility(&e, &infra_bob, &b, "team:infra").await;
+    let infra_carol = ScopeSet {
+        company: true,
+        ..ScopeSet::new("carol").with_team("infra")
+    };
+    assert_eq!(names(confirmations(&e, &infra_carol, &a).await), both);
+    assert_eq!(
+        names(confirmations(&e, &who("co:frank"), &a).await),
+        ["alice"]
+    );
+    // The console's confirmation count follows the same rule.
+    assert_eq!(confirmations(&e, &who("co:frank"), &a).await.unwrap().0, 1);
+}
+
+#[tokio::test]
+async fn confirmation_reads_count_against_the_scan_budget() {
+    let e = engine_with(|c| c.engine.limits.max_scanned_keys = 3).await;
+    let ids: Vec<Value> = (0..4)
+        .map(|_| s(&bamboo_core::ObjectId::new().as_string()))
+        .collect();
+    let err = exec(
+        &e,
+        &admin(),
+        "CALL memory.confirmations($ids) YIELD id RETURN id",
+        &[("ids", Value::List(ids))],
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("limit"), "{err}");
+}

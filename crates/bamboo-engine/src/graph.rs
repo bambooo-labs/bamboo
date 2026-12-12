@@ -1032,6 +1032,15 @@ pub struct TxObjects {
     pub housekeeping: BTreeSet<Vec<u8>>,
 }
 
+/// A saved [`GraphTx`] state ([`GraphTx::checkpoint`]).
+#[derive(Clone, Debug)]
+pub struct TxCheckpoint {
+    overlay: BTreeMap<Vec<u8>, Option<Bytes>>,
+    stats: WriteStats,
+    vectors_written: u64,
+    objects: TxObjects,
+}
+
 impl std::fmt::Debug for GraphTx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GraphTx")
@@ -1121,6 +1130,25 @@ impl GraphTx {
 
     pub fn is_empty(&self) -> bool {
         self.overlay.is_empty()
+    }
+
+    /// The transaction's state, to [`Self::rollback`] to if a later step
+    /// fails. Values are reference-counted, so this copies only the index.
+    pub fn checkpoint(&self) -> TxCheckpoint {
+        TxCheckpoint {
+            overlay: self.overlay.clone(),
+            stats: self.stats,
+            vectors_written: self.vectors_written,
+            objects: self.objects.clone(),
+        }
+    }
+
+    /// Undo everything written since `cp` was taken.
+    pub fn rollback(&mut self, cp: TxCheckpoint) {
+        self.overlay = cp.overlay;
+        self.stats = cp.stats;
+        self.vectors_written = cp.vectors_written;
+        self.objects = cp.objects;
     }
 
     /// Ids of the vertices this transaction created, oldest first.
