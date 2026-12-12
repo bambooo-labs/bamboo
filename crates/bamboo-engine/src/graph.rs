@@ -660,14 +660,27 @@ pub async fn pi_seek(
     Ok(out)
 }
 
-/// Is `v` readable by `scope` and admitted by `temporal`?
+/// Can `scope` find `v` (scans and traversals), and does `temporal` admit
+/// it? Restricted memories are never found (see [`crate::share`]).
 pub fn vertex_visible(
     v: &VertexRecord,
     scope: &ScopeSet,
     temporal: TemporalFilter,
     now: Micros,
 ) -> bool {
-    scope.can_read(&v.visibility, &v.owner) && temporal.admits(v.valid_from, v.valid_to, now)
+    scope.can_find(v) && temporal.admits(v.valid_from, v.valid_to, now)
+}
+
+/// Can `scope` read `v` when it names it by id, and does `temporal` admit
+/// it? Like [`vertex_visible`], plus the restricted memories `scope` may
+/// open.
+pub fn vertex_openable(
+    v: &VertexRecord,
+    scope: &ScopeSet,
+    temporal: TemporalFilter,
+    now: Micros,
+) -> bool {
+    scope.can_open(v) && temporal.admits(v.valid_from, v.valid_to, now)
 }
 
 // ----------------------------------------------------------------------------
@@ -1462,7 +1475,7 @@ impl GraphTx {
                     let other = if rec.src == *id { rec.dst } else { rec.src };
                     !get_vertex(self, &other)
                         .await?
-                        .is_some_and(|o| scope.can_read(&o.visibility, &o.owner))
+                        .is_some_and(|o| scope.can_open(&o))
                 }
                 _ => false,
             };
@@ -1478,6 +1491,7 @@ impl GraphTx {
         }
         self.apply_text(id, v.text(), None).await?;
         self.clear_vectors(id).await?;
+        crate::share::forget(self, id).await?;
         self.delete(enc(Key::Vertex(*id))?);
         self.stats.nodes_deleted += 1;
         Ok(true)

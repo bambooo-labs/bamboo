@@ -329,6 +329,7 @@ pub fn merge(results: Vec<Result<GatewayResponse>>) -> Result<GatewayResponse> {
                 }
                 acc.rows.extend(r.rows);
                 acc.partitions.extend(r.partitions);
+                acc.restricted.extend(r.restricted);
             }
         }
     }
@@ -392,6 +393,7 @@ pub async fn collect_stream(
         stats: WriteStats::default(),
         deduplicated: false,
         writes: false,
+        restricted: Vec::new(),
     };
     while let Some(chunk) = stream.message().await.map_err(status_to_error)? {
         if !chunk.columns.is_empty() {
@@ -411,6 +413,7 @@ pub async fn collect_stream(
                 .collect();
             resp.deduplicated = s.deduplicated;
             resp.writes = s.writes;
+            resp.restricted = s.restricted;
             if !s.stats_json.is_empty() {
                 resp.stats = serde_json::from_str(&s.stats_json)?;
             }
@@ -477,6 +480,7 @@ mod tests {
                 stats: WriteStats::default(),
                 deduplicated: false,
                 writes: false,
+                restricted: Vec::new(),
             })
         };
         let m = merge(vec![mk("a", &[0.5, 0.1]), mk("b", &[0.9])]).unwrap();
@@ -503,6 +507,7 @@ mod tests {
                 stats: WriteStats::default(),
                 deduplicated: false,
                 writes: false,
+                restricted: Vec::new(),
             })
         };
         let row = |id: &str, c: f64, t: &str| {

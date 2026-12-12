@@ -366,3 +366,9 @@ ul.plain li:last-child { border-bottom: 0; }
 .au-note:empty { display: none; }
 .au-note { padding: 0 16px 12px; }
 @media (max-width: 860px) { .au-ev { min-width: 240px; } }
+
+/* sharing */
+.who { margin-top: 8px; }
+.share-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.share-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.share-list li .ghost { margin-left: auto; }

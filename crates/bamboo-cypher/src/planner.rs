@@ -96,6 +96,11 @@ pub enum Procedure {
     OrgRemoveMember,
     OrgTeams,
     OrgMembers,
+    Share,
+    Unshare,
+    Shares,
+    Restrict,
+    Restricted,
 }
 
 impl Procedure {
@@ -117,6 +122,11 @@ impl Procedure {
             "org.removemember" => Some(Procedure::OrgRemoveMember),
             "org.teams" => Some(Procedure::OrgTeams),
             "org.members" => Some(Procedure::OrgMembers),
+            "memory.share" => Some(Procedure::Share),
+            "memory.unshare" => Some(Procedure::Unshare),
+            "memory.shares" => Some(Procedure::Shares),
+            "memory.restrict" => Some(Procedure::Restrict),
+            "memory.restricted" => Some(Procedure::Restricted),
             _ => None,
         }
     }
@@ -139,6 +149,11 @@ impl Procedure {
             Procedure::OrgRemoveMember => "org.removeMember",
             Procedure::OrgTeams => "org.teams",
             Procedure::OrgMembers => "org.members",
+            Procedure::Share => "memory.share",
+            Procedure::Unshare => "memory.unshare",
+            Procedure::Shares => "memory.shares",
+            Procedure::Restrict => "memory.restrict",
+            Procedure::Restricted => "memory.restricted",
         }
     }
 
@@ -153,6 +168,9 @@ impl Procedure {
                 | Procedure::OrgSetTeam
                 | Procedure::OrgAddMember
                 | Procedure::OrgRemoveMember
+                | Procedure::Share
+                | Procedure::Unshare
+                | Procedure::Restrict
         )
     }
 
@@ -174,6 +192,11 @@ impl Procedure {
             Procedure::OrgRemoveMember => "org.removeMember(principal :: STRING, team :: STRING)",
             Procedure::OrgTeams => "org.teams()",
             Procedure::OrgMembers => "org.members(team = null :: STRING?)",
+            Procedure::Share => "memory.share(id :: STRING, principal :: STRING, right = 'read' :: STRING)",
+            Procedure::Unshare => "memory.unshare(id :: STRING, principal :: STRING)",
+            Procedure::Shares => "memory.shares(id :: STRING)",
+            Procedure::Restrict => "memory.restrict(id :: STRING, restricted = true :: BOOLEAN)",
+            Procedure::Restricted => "memory.restricted()",
         }
     }
 
@@ -243,6 +266,11 @@ impl Procedure {
                 &["principal", "team", "changed"]
             }
             Procedure::OrgMembers => &["principal", "team"],
+            Procedure::Share => &["id", "principal", "right", "changed"],
+            Procedure::Unshare => &["id", "principal", "changed"],
+            Procedure::Shares => &["id", "owner", "visibility", "restricted", "shares"],
+            Procedure::Restrict => &["id", "restricted", "changed"],
+            Procedure::Restricted => &["id", "owner", "visibility", "shares"],
         }
     }
 
@@ -262,10 +290,15 @@ impl Procedure {
             Procedure::OrgAddMember | Procedure::OrgRemoveMember => (2, 2),
             Procedure::OrgTeams => (0, 0),
             Procedure::OrgMembers => (0, 1),
+            Procedure::Share => (2, 3),
+            Procedure::Unshare => (2, 2),
+            Procedure::Shares => (1, 1),
+            Procedure::Restrict => (1, 2),
+            Procedure::Restricted => (0, 0),
         }
     }
 
-    pub fn all() -> [Procedure; 16] {
+    pub fn all() -> [Procedure; 21] {
         [
             Procedure::Recall,
             Procedure::Keyword,
@@ -283,6 +316,11 @@ impl Procedure {
             Procedure::OrgRemoveMember,
             Procedure::OrgTeams,
             Procedure::OrgMembers,
+            Procedure::Share,
+            Procedure::Unshare,
+            Procedure::Shares,
+            Procedure::Restrict,
+            Procedure::Restricted,
         ]
     }
 }
@@ -1188,7 +1226,7 @@ impl Planner<'_> {
     }
 }
 
-/// Collect `var.id = <constant>` conjuncts.
+/// Collect `var.id = <constant>` and `id(var) = <constant>` conjuncts.
 fn collect_id_hints(e: &Expr, out: &mut Vec<(String, Expr)>) {
     match e {
         Expr::Binary(BinOp::And, a, b) => {
@@ -1197,12 +1235,25 @@ fn collect_id_hints(e: &Expr, out: &mut Vec<(String, Expr)>) {
         }
         Expr::Binary(BinOp::Eq, a, b) => {
             for (l, r) in [(a, b), (b, a)] {
-                if let Expr::Prop(base, key) = l.as_ref() {
-                    if let (Expr::Var(v), "id") = (base.as_ref(), key.as_str()) {
-                        if r.vars().is_empty() {
-                            out.push((v.clone(), r.as_ref().clone()));
-                            return;
-                        }
+                let var = match l.as_ref() {
+                    Expr::Prop(base, key) if key == "id" => match base.as_ref() {
+                        Expr::Var(v) => Some(v),
+                        _ => None,
+                    },
+                    Expr::Func {
+                        name,
+                        distinct: false,
+                        args,
+                    } if name.eq_ignore_ascii_case("id") && args.len() == 1 => match &args[0] {
+                        Expr::Var(v) => Some(v),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(v) = var {
+                    if r.vars().is_empty() {
+                        out.push((v.clone(), r.as_ref().clone()));
+                        return;
                     }
                 }
             }
@@ -1317,6 +1368,17 @@ mod tests {
         assert_eq!(scans, 4);
         let text = plan.explain();
         assert!(text.contains("VertexById"), "{text}");
+        for q in [
+            "MATCH (f) WHERE id(f) = $id RETURN f",
+            "MATCH (f) WHERE $id = id(f) AND f.text = $t RETURN f",
+        ] {
+            let seek = p(q).unwrap().explain();
+            assert!(seek.contains("VertexById"), "{q}: {seek}");
+        }
+        let joined = p("MATCH (f), (g) WHERE id(f) = id(g) RETURN f")
+            .unwrap()
+            .explain();
+        assert!(!joined.contains("VertexById"), "{joined}");
         assert!(text.contains("LabelScan(Fact)"), "{text}");
         assert!(
             text.matches("guard=Visible(principal=alice").count() >= 4,

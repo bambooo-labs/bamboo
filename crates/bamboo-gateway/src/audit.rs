@@ -15,6 +15,10 @@
 //! * an account is locked after repeated wrong passwords (every time),
 //! * one statement deletes at least `bulk_delete` nodes.
 //!
+//! Every read of a restricted memory is recorded as a `restricted_view`
+//! event (actor: the reader, subject: the memory id), from the ids the
+//! engine reports with each result.
+//!
 //! Each alert is logged at warn, recorded as an `alert` event by `system`
 //! (subject: the account, address or principal; detail: what happened, in
 //! words) and, with `webhook_url`, posted as a small JSON document with a
@@ -272,6 +276,18 @@ impl Auditor {
         }
     }
 
+    /// `actor` read restricted memories by id: one `restricted_view` event
+    /// per memory (subject: its id), recorded in the background.
+    pub fn restricted_views(&self, actor: &str, ids: &[String]) {
+        for id in ids {
+            self.record(
+                AuditEvent::new(actor, "restricted_view")
+                    .subject(id.as_str())
+                    .detail("read a restricted memory"),
+            );
+        }
+    }
+
     /// Raise an alert: log it, record it, post it.
     pub fn alert(&self, kind: &str, subject: &str, detail: String) {
         tracing::warn!(alert = kind, subject, "{detail}");
@@ -359,7 +375,8 @@ fn with_peer(text: String, peer: Option<IpAddr>) -> String {
 }
 
 /// A [`QueryService`] that tells the [`Auditor`] about each statement's
-/// effect (bulk deletes), whichever front end ran it.
+/// effect (bulk deletes, reads of restricted memories), whichever front
+/// end ran it.
 pub struct Watched {
     inner: Arc<dyn QueryService>,
     auditor: Arc<Auditor>,
@@ -378,6 +395,8 @@ impl QueryService for Watched {
         if let Ok(resp) = &r {
             self.auditor
                 .statement(&caller.scope.principal, resp.stats.nodes_deleted);
+            self.auditor
+                .restricted_views(&caller.scope.principal, &resp.restricted);
         }
         r
     }

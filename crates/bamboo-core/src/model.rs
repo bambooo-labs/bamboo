@@ -180,6 +180,11 @@ pub struct ScopeSet {
     /// Auditors may read the audit trail (every entry) and nothing else.
     #[serde(default)]
     pub auditor: bool,
+    /// Memories shared with this principal by name, and the right each
+    /// share grants. Loaded from the partition for every statement (see
+    /// `bamboo_engine::share`); never taken from a token or a request.
+    #[serde(skip)]
+    pub shared: BTreeMap<ObjectId, ShareRight>,
 }
 
 impl ScopeSet {
@@ -192,6 +197,7 @@ impl ScopeSet {
             inherited: BTreeSet::new(),
             read_only: false,
             auditor: false,
+            shared: BTreeMap::new(),
         }
     }
 
@@ -214,6 +220,7 @@ impl ScopeSet {
             inherited: BTreeSet::new(),
             read_only: false,
             auditor: false,
+            shared: BTreeMap::new(),
         }
     }
 
@@ -254,7 +261,120 @@ impl ScopeSet {
         self.can_modify(visibility, owner)
             || (self.can_read(visibility, owner) && self.can_publish(visibility))
     }
+
+    /// The right a share gives this caller on `id`, if it is shared with them.
+    pub fn share_right(&self, id: &ObjectId) -> Option<ShareRight> {
+        self.shared.get(id).copied()
+    }
+
+    /// May this caller *find* `v` (scans, traversals, recall, keyword and
+    /// vector search, expansion)? Restricted memories are never found,
+    /// whoever asks: they are read only by id ([`Self::can_open`]).
+    pub fn can_find(&self, v: &VertexRecord) -> bool {
+        !v.is_restricted()
+            && (self.can_read(&v.visibility, &v.owner) || self.shared.contains_key(&v.id))
+    }
+
+    /// May this caller read `v` when they name it by id? A restricted
+    /// memory is readable only by its owner and the people it is shared
+    /// with; its visibility and administrator rights do not apply.
+    pub fn can_open(&self, v: &VertexRecord) -> bool {
+        if v.is_restricted() {
+            v.owner == self.principal || self.shared.contains_key(&v.id)
+        } else {
+            self.can_find(v)
+        }
+    }
+
+    /// May this caller change `v`'s content (SET / REMOVE properties and
+    /// labels, `memory.invalidate`)? Its owner, an administrator (not on a
+    /// restricted memory), or someone it is shared with for editing.
+    pub fn can_edit(&self, v: &VertexRecord) -> bool {
+        let edit_share = self.share_right(&v.id) == Some(ShareRight::Edit);
+        if v.is_restricted() {
+            v.owner == self.principal || edit_share
+        } else {
+            self.can_modify(&v.visibility, &v.owner) || edit_share
+        }
+    }
+
+    /// May this caller delete `v` or change its owner or visibility? Its
+    /// owner, or an administrator unless it is restricted.
+    pub fn can_manage(&self, v: &VertexRecord) -> bool {
+        if v.is_restricted() {
+            v.owner == self.principal
+        } else {
+            self.can_modify(&v.visibility, &v.owner)
+        }
+    }
+
+    /// May this caller share `v` with someone? Its owner, someone it is
+    /// shared with for editing, or an administrator unless it is
+    /// restricted (an administrator could otherwise grant themselves a
+    /// restricted memory).
+    pub fn can_share(&self, v: &VertexRecord) -> bool {
+        v.owner == self.principal
+            || self.share_right(&v.id) == Some(ShareRight::Edit)
+            || (self.admin && !v.is_restricted())
+    }
+
+    /// May this caller remove `principal`'s share of `v`? Removing access
+    /// never reveals anything, so administrators may on any memory, and
+    /// anyone may give up their own share.
+    pub fn can_unshare(&self, v: &VertexRecord, principal: &str) -> bool {
+        self.admin
+            || principal == self.principal
+            || v.owner == self.principal
+            || self.share_right(&v.id) == Some(ShareRight::Edit)
+    }
 }
+
+/// What a share lets its named person do with a memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareRight {
+    /// Read it (wherever the caller could read a memory of their own).
+    Read,
+    /// Read it, change its content, and share it on.
+    Edit,
+}
+
+impl ShareRight {
+    /// `read` or `edit`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShareRight::Read => "read",
+            ShareRight::Edit => "edit",
+        }
+    }
+
+    /// Parse `read` / `edit` (case-insensitive).
+    pub fn parse(s: &str) -> Result<ShareRight> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "read" => Ok(ShareRight::Read),
+            "edit" => Ok(ShareRight::Edit),
+            _ => Err(BambooError::InvalidArgument(format!(
+                "share right must be `read` or `edit`, got `{s}`"
+            ))),
+        }
+    }
+}
+
+/// Value stored for a share (`MB/s/{principal}/{uuid}` and
+/// `MB/g/{uuid}/{principal}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareRecord {
+    pub right: ShareRight,
+    /// Who shared it.
+    pub by: String,
+    pub at: Micros,
+}
+
+/// Reserved property marking a restricted memory (`true`). Set only by
+/// `memory.restrict`; Cypher writes to it are refused. The `:` keeps it
+/// apart from ordinary property names (it is not a bare identifier), so
+/// data written before restriction existed never carries it.
+pub const RESTRICTED_PROPERTY: &str = "bamboo:restricted";
 
 /// A person's role, mapped onto a [`ScopeSet`] by [`Role::apply`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -355,6 +475,15 @@ impl VertexRecord {
 
     pub fn text(&self) -> Option<&str> {
         self.properties.get("text").and_then(Value::as_str)
+    }
+
+    /// Is this a restricted memory (readable only by id, by its owner and
+    /// the people it is shared with)?
+    pub fn is_restricted(&self) -> bool {
+        matches!(
+            self.properties.get(RESTRICTED_PROPERTY),
+            Some(Value::Bool(true))
+        )
     }
 }
 

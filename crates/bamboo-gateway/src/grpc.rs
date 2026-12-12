@@ -90,6 +90,7 @@ impl GrpcService {
                         inherited: Default::default(),
                         read_only: p.read_only,
                         auditor: p.auditor,
+                        shared: Default::default(),
                     },
                     partitions: None,
                 })
@@ -234,6 +235,7 @@ impl Bamboo for GrpcService {
             deduplicated: resp.deduplicated,
             writes: resp.writes,
             stats_json: serde_json::to_string(&resp.stats).unwrap_or_default(),
+            restricted: resp.restricted.clone(),
         };
         let mut first = true;
         if iter.peek().is_none() {

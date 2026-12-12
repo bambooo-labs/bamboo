@@ -53,6 +53,10 @@ pub struct QueryResponse {
     pub deduplicated: bool,
     #[serde(default)]
     pub writes: bool,
+    /// Restricted memories the statement read by id (see
+    /// [`crate::share`]); the gateway logs each read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restricted: Vec<String>,
 }
 
 /// Roles hosted for one partition in this process.
@@ -248,17 +252,22 @@ impl Engine {
     }
 
     /// `scope` with the memberships and inherited teams recorded in the
-    /// partition (see [`crate::org`]).
+    /// partition (see [`crate::org`]), and the memories shared with the
+    /// caller (see [`crate::share`]). Shares are always read here, never
+    /// taken from the caller.
     async fn membership_scope(&self, scope: &ScopeSet, h: &PartitionHandle) -> Result<ScopeSet> {
-        if scope.admin {
-            return Ok(scope.clone());
-        }
         let kv: Arc<dyn KvRead> = match (&h.writer, &h.reader) {
             (Some(w), _) => w.snapshot()?,
             (None, Some(r)) => r.kv(),
-            (None, None) => return Ok(scope.clone()),
+            (None, None) => {
+                let mut s = scope.clone();
+                s.shared.clear();
+                return Ok(s);
+            }
         };
-        crate::org::effective_scope(kv.as_ref(), scope).await
+        let mut s = crate::org::effective_scope(kv.as_ref(), scope).await?;
+        s.shared = crate::share::shared_with(kv.as_ref(), &s.principal).await?;
+        Ok(s)
     }
 
     async fn schema(&self, h: &PartitionHandle) -> Result<Schema> {
@@ -671,26 +680,44 @@ impl Engine {
                 .map(IdempotencyKey::new)
                 .transpose()?;
             let mut txn = match w.begin(idem).await? {
-                Begin::Duplicate(o) => return Ok(replay(&partition, o)),
+                Begin::Duplicate(o) => return self.replay(scope, &partition, w, o).await,
                 Begin::Fresh(t) => t,
+            };
+            // Shares read before the writer lock may be stale (an unshare
+            // can commit while this statement waits): read them again
+            // inside the transaction, and re-plan if they changed.
+            let fresh = crate::share::shared_with(&txn.tx, &scope.principal).await?;
+            let plan = if fresh == scope.shared {
+                plan
+            } else {
+                let mut s = scope.clone();
+                s.shared = fresh;
+                bamboo_cypher::planner::plan(&stmt, &self.plan_context(&s, &req, &schema))?
             };
             txn.audit = crate::audit::AuditContext::statement(scope, &req.query);
             txn.tx.actor.clone_from(&txn.audit.actor);
             // `begin` loaded the index; writes keep it current even while
             // searches are told not to use it.
             env.ivf.clone_from(&txn.tx.ivf);
-            let out = {
+            let (out, action) = {
                 let mut ex = Executor::new(Store::Write(&mut txn.tx), &env);
-                tokio::time::timeout(timeout, ex.execute(&plan))
+                let out = tokio::time::timeout(timeout, ex.execute(&plan))
                     .await
-                    .map_err(|_| BambooError::Timeout(self.cfg.limits.timeout_ms))??
+                    .map_err(|_| BambooError::Timeout(self.cfg.limits.timeout_ms))??;
+                (out, ex.audit_action())
             };
+            if let Some(a) = action {
+                // `share`, `unshare`, `restrict`, `unrestrict`.
+                txn.audit.action = a.into();
+            }
             let stats = txn.tx.stats;
             let rows = to_json_rows(&out.rows);
             let stored = StoredResult {
                 columns: out.columns.clone(),
                 rows: rows.clone(),
                 stats,
+                actor: Some(scope.principal.clone()),
+                restricted: ids(&out.restricted),
             };
             let committed = w.commit(txn, serde_json::to_string(&stored)?).await?;
             return Ok(QueryResponse {
@@ -701,6 +728,7 @@ impl Engine {
                 seq: committed.seq,
                 deduplicated: false,
                 writes: true,
+                restricted: ids(&out.restricted),
             });
         }
         // Read path: one pinned snapshot on the writer, or a stateless reader.
@@ -734,6 +762,7 @@ impl Engine {
             seq,
             deduplicated: false,
             writes: false,
+            restricted: ids(&out.restricted),
         })
     }
 
@@ -760,6 +789,7 @@ impl Engine {
             seq,
             deduplicated: false,
             writes,
+            restricted: Vec::new(),
         };
         match cmd {
             AdminCommand::ShowDatabases => {
@@ -833,7 +863,7 @@ impl Engine {
                     .map(IdempotencyKey::new)
                     .transpose()?;
                 let mut txn = match w.begin(idem).await? {
-                    Begin::Duplicate(o) => return Ok(replay(partition, o)),
+                    Begin::Duplicate(o) => return self.replay(scope, partition, w, o).await,
                     Begin::Fresh(t) => t,
                 };
                 txn.audit = crate::audit::AuditContext::admin(scope, &req.query);
@@ -907,6 +937,8 @@ impl Engine {
                     columns: plan.columns.clone(),
                     rows: rows.clone(),
                     stats,
+                    actor: Some(scope.principal.clone()),
+                    restricted: Vec::new(),
                 };
                 let c = w.commit(txn, serde_json::to_string(&stored)?).await?;
                 Ok(resp(rows, c.seq, true, stats))
@@ -921,15 +953,54 @@ fn to_json_rows(rows: &[Vec<RtValue>]) -> Vec<Vec<serde_json::Value>> {
         .collect()
 }
 
-fn replay(partition: &str, o: crate::writer::CommitOutcome) -> QueryResponse {
-    let stored: StoredResult = serde_json::from_str(&o.result_json).unwrap_or_default();
-    QueryResponse {
-        partition: partition.to_string(),
-        columns: stored.columns,
-        rows: stored.rows,
-        stats: stored.stats,
-        seq: o.seq,
-        deduplicated: true,
-        writes: true,
+impl Engine {
+    /// The stored result of an idempotent retry. Only the principal who
+    /// ran the statement may replay it, and only while they may still
+    /// read every restricted memory it read; those reads are reported
+    /// again, so the gateway logs them again.
+    async fn replay(
+        &self,
+        scope: &ScopeSet,
+        partition: &str,
+        w: &PartitionWriter,
+        o: crate::writer::CommitOutcome,
+    ) -> Result<QueryResponse> {
+        let stored: StoredResult = serde_json::from_str(&o.result_json).unwrap_or_default();
+        if stored.actor.as_ref().is_some_and(|a| *a != scope.principal) {
+            return Err(BambooError::Forbidden(
+                "this idempotency key was used by another principal".into(),
+            ));
+        }
+        if !stored.restricted.is_empty() {
+            let kv = w.snapshot()?;
+            let mut now = scope.clone();
+            now.shared = crate::share::shared_with(kv.as_ref(), &scope.principal).await?;
+            for id in &stored.restricted {
+                let id = bamboo_core::ObjectId::parse(id)?;
+                // A memory deleted since cannot be read again either way.
+                if let Some(v) = crate::graph::get_vertex(kv.as_ref(), &id).await? {
+                    if !now.can_open(&v) {
+                        return Err(BambooError::Forbidden(format!(
+                            "the stored result holds memory {id}, which `{}` may no longer read",
+                            scope.principal
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(QueryResponse {
+            partition: partition.to_string(),
+            columns: stored.columns,
+            rows: stored.rows,
+            stats: stored.stats,
+            seq: o.seq,
+            deduplicated: true,
+            writes: true,
+            restricted: stored.restricted,
+        })
     }
+}
+
+fn ids(v: &[bamboo_core::ObjectId]) -> Vec<String> {
+    v.iter().map(bamboo_core::ObjectId::as_string).collect()
 }

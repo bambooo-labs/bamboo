@@ -19,7 +19,7 @@
 //! | `SG/`   | `SG/{uuid}`                                       |
 //! | `VI/`   | `VI/meta`, `VI/{version}/…` (see [`Key`])          |
 //! | `AU/`   | `AU/t/{!seq}{uuid}`, `AU/a/{len}{actor}{!seq}{uuid}` |
-//! | `MB/`   | `MB/t/{team}`, `MB/m/{principal}/{team}`, `MB/r/{team}/{principal}` |
+//! | `MB/`   | `MB/t/{team}`, `MB/m/{principal}/{team}`, `MB/r/{team}/{principal}`, `MB/s/{principal}/{uuid}`, `MB/g/{uuid}/{principal}`, `MB/x/{uuid}` |
 //!
 //! Every UUID segment is the fixed 36-byte canonical encoding, so segments that
 //! may contain arbitrary bytes (sortable property values, idempotency keys) are
@@ -64,6 +64,12 @@ pub const P_MB_TEAM: &[u8] = b"MB/t/";
 pub const P_MB_MEMBER: &[u8] = b"MB/m/";
 /// Memberships by team: `MB/r/{team}/{principal}`.
 pub const P_MB_ROSTER: &[u8] = b"MB/r/";
+/// Memories shared with a principal: `MB/s/{principal}/{uuid}`.
+pub const P_MB_SHARED: &[u8] = b"MB/s/";
+/// Who a memory is shared with: `MB/g/{uuid}/{principal}`.
+pub const P_MB_GRANT: &[u8] = b"MB/g/";
+/// Restricted memories: `MB/x/{uuid}`.
+pub const P_MB_RESTRICTED: &[u8] = b"MB/x/";
 
 fn mb_key(prefix: &[u8], parts: &[(&str, &str)]) -> Result<Vec<u8>> {
     let mut out = prefix.to_vec();
@@ -104,6 +110,56 @@ pub fn roster_prefix(team: &str) -> Result<Vec<u8>> {
     let mut k = mb_key(P_MB_ROSTER, &[("team", team)])?;
     k.push(b'/');
     Ok(k)
+}
+
+/// `MB/s/{principal}/{uuid}`.
+pub fn shared_key(principal: &str, id: &ObjectId) -> Result<Vec<u8>> {
+    let mut k = shared_prefix(principal)?;
+    k.extend_from_slice(id.as_string().as_bytes());
+    Ok(k)
+}
+
+/// `MB/s/{principal}/`: the memories shared with a principal.
+pub fn shared_prefix(principal: &str) -> Result<Vec<u8>> {
+    let mut k = mb_key(P_MB_SHARED, &[("principal", principal)])?;
+    k.push(b'/');
+    Ok(k)
+}
+
+/// `MB/g/{uuid}/{principal}`.
+pub fn grant_key(id: &ObjectId, principal: &str) -> Result<Vec<u8>> {
+    let mut k = grant_prefix(id);
+    validate_token("principal", principal)?;
+    k.extend_from_slice(principal.as_bytes());
+    Ok(k)
+}
+
+/// `MB/g/{uuid}/`: the people a memory is shared with.
+pub fn grant_prefix(id: &ObjectId) -> Vec<u8> {
+    let mut k = P_MB_GRANT.to_vec();
+    k.extend_from_slice(id.as_string().as_bytes());
+    k.push(b'/');
+    k
+}
+
+/// `MB/x/{uuid}`.
+pub fn restricted_key(id: &ObjectId) -> Vec<u8> {
+    let mut k = P_MB_RESTRICTED.to_vec();
+    k.extend_from_slice(id.as_string().as_bytes());
+    k
+}
+
+/// The memory id of an `MB/g/` or `MB/x/` key.
+pub fn mb_object_id(key: &[u8]) -> Result<ObjectId> {
+    let rest = key
+        .strip_prefix(P_MB_GRANT)
+        .or_else(|| key.strip_prefix(P_MB_RESTRICTED))
+        .ok_or_else(|| BambooError::InvalidKey("not a share or restriction key".into()))?;
+    let uuid = rest
+        .get(..OBJECT_ID_LEN)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .ok_or_else(|| BambooError::InvalidKey("malformed share key".into()))?;
+    ObjectId::parse(uuid)
 }
 
 /// The last `/`-separated segment of an `MB/` key (the team of an

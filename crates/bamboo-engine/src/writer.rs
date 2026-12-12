@@ -571,4 +571,34 @@ pub struct StoredResult {
     pub rows: Vec<Vec<serde_json::Value>>,
     #[serde(default)]
     pub stats: WriteStats,
+    /// Who ran the statement: a replay by anyone else is refused. Absent
+    /// in results stored before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// Restricted memories the statement read: re-checked and reported
+    /// again when the result is replayed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restricted: Vec<String>,
+}
+
+#[cfg(test)]
+mod stored_result_tests {
+    use super::StoredResult;
+
+    #[test]
+    fn results_stored_before_actor_and_restricted_still_decode() {
+        let stats = crate::graph::WriteStats {
+            nodes_created: 1,
+            ..Default::default()
+        };
+        let old =
+            serde_json::json!({"columns": ["id"], "rows": [["x"]], "stats": stats}).to_string();
+        let r: StoredResult = serde_json::from_str(&old).unwrap();
+        assert_eq!(r.columns, vec!["id".to_string()]);
+        assert_eq!(r.stats.nodes_created, 1);
+        assert_eq!(r.actor, None);
+        assert!(r.restricted.is_empty());
+        let j = serde_json::to_string(&r).unwrap();
+        assert!(!j.contains("actor") && !j.contains("restricted"), "{j}");
+    }
 }

@@ -34,7 +34,9 @@
 use crate::graph::TxObjects;
 use crate::kv::KvRead;
 use bamboo_core::error::{BambooError, Result};
-use bamboo_core::keys::{audit_actor_prefix, Key, P_AUDIT_TIME};
+use bamboo_core::keys::{
+    audit_actor_prefix, mb_object_id, Key, P_AUDIT_TIME, P_MB_GRANT, P_MB_RESTRICTED,
+};
 use bamboo_core::model::{
     decode_audit, encode_audit, encode_record, AuditEvent, AuditRecord, Micros, AUDIT_MAX_IDS,
 };
@@ -153,10 +155,19 @@ pub fn entries(
     head: &mut Option<String>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let (mut mine, mut swept) = (Touched::default(), Touched::default());
-    // Vertices whose vectors alone changed (re-embedding): listed as updated
-    // unless the batch also writes the vertex itself.
+    // Vertices whose vectors alone (re-embedding) or shares changed: listed
+    // as updated unless the batch also writes the vertex itself.
     let mut listed: BTreeSet<ObjectId> = BTreeSet::new();
     let mut vectors_only: BTreeSet<ObjectId> = BTreeSet::new();
+    for k in pending.keys() {
+        // A share (`MB/g/`) or restriction (`MB/x/`) changes who can read a
+        // memory: the entry lists the memory as updated.
+        if k.starts_with(P_MB_GRANT) || k.starts_with(P_MB_RESTRICTED) {
+            if let Ok(id) = mb_object_id(k) {
+                vectors_only.insert(id);
+            }
+        }
+    }
     for (k, v) in pending {
         let id = match Key::decode(k) {
             Ok(Key::Vertex(id) | Key::Edge(id) | Key::Suggestion(id)) => id,

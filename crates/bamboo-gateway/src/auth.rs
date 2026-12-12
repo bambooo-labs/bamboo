@@ -412,6 +412,7 @@ impl Authenticator {
                 inherited: Default::default(),
                 read_only: false,
                 auditor: false,
+                shared: Default::default(),
             },
             partitions: None,
         });
