@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use bamboo_core::config::BambooConfig;
 use bamboo_core::error::Result;
 use bamboo_core::keys::{Key, P_AUDIT_TIME, P_VERTEX};
-use bamboo_core::model::{decode_record, encode_record, AuditRecord, SuggestionRecord, Value};
+use bamboo_core::model::{decode_audit, encode_record, AuditRecord, SuggestionRecord, Value};
 use bamboo_core::{ObjectId, ScopeSet};
 use bamboo_engine::audit::sha256_hex;
 use bamboo_engine::embed::Embedder;
@@ -101,7 +101,7 @@ async fn entries(e: &Engine) -> Vec<AuditRecord> {
         .await
         .unwrap()
         .iter()
-        .map(|(_, v)| decode_record(v).unwrap())
+        .map(|(_, v)| decode_audit(v).unwrap())
         .collect();
     v.sort_by_key(|r| r.seq);
     v
