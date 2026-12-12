@@ -6,9 +6,10 @@
 //! `(:Fact)-[:ABOUT]->(:Entity)`. Each visible fact counts once per subject
 //! for its owner (a person) and, when it is shared with a team
 //! (`visibility: team:<id>`), once for that team. Facts and entities the
-//! caller cannot see, and versions the time filter excludes, are skipped
-//! before anything is counted, so a hidden memory changes no count and
-//! adds no row.
+//! caller cannot find (other people's private memories, other teams',
+//! restricted memories, memories shared with someone else) and versions the
+//! time filter excludes are skipped before anything is counted, so a hidden
+//! memory changes no count and adds no row.
 //!
 //! Cost is bounded: at most [`MAX_SUBJECTS_SCANNED`] entities are read
 //! (in id order, oldest first), at most [`MAX_HOPS_PER_VERTEX`] `ABOUT`
@@ -99,9 +100,7 @@ impl WhoKnowsOptions {
         let text = |k: &str| -> Result<Option<String>> {
             match m.get(k) {
                 None | Some(Value::Null) => Ok(None),
-                Some(Value::String(s)) => {
-                    Ok(Some(s.trim().to_string()).filter(|s| !s.is_empty()))
-                }
+                Some(Value::String(s)) => Ok(Some(s.trim().to_string()).filter(|s| !s.is_empty())),
                 Some(other) => Err(BambooError::InvalidArgument(format!(
                     "org.whoKnows option `{k}` must be a string, got {}",
                     other.type_name()
@@ -153,9 +152,11 @@ pub async fn who_knows(
     opts: &WhoKnowsOptions,
 ) -> Result<Vec<WhoKnowsRow>> {
     let now = bamboo_core::model::now_micros();
-    let visible = |v: &VertexRecord| {
-        scope.can_read(&v.visibility, &v.owner) && temporal.admits(v.valid_from, v.valid_to, now)
-    };
+    // `can_find`: what a scan may return to this caller. Restricted
+    // memories are never found, and memories shared with someone else stay
+    // hidden; memories shared with the caller count.
+    let visible =
+        |v: &VertexRecord| scope.can_find(v) && temporal.admits(v.valid_from, v.valid_to, now);
     let needle = opts.subject.as_deref().map(str::to_lowercase);
     let about = [ABOUT.to_string()];
     let mut facts: HashMap<ObjectId, Option<VertexRecord>> = HashMap::new();

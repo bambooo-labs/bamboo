@@ -8,8 +8,8 @@
 
 use crate::graph::{
     all_vertex_ids, edge_property, get_edge, get_vertex, hops, label_scan, pi_seek,
-    set_edge_property, set_vertex_property, vertex_property, vertex_visible, Direction,
-    EmbeddingChange, GraphTx, NewEdge, NewVertex, EMBEDDING_PROPERTY,
+    set_edge_property, set_vertex_property, vertex_openable, vertex_property, vertex_visible,
+    Direction, EmbeddingChange, GraphTx, NewEdge, NewVertex, EMBEDDING_PROPERTY,
 };
 use crate::kv::{Budgeted, KvRead, ScanBudget};
 use crate::procedures::invalidate;
@@ -18,13 +18,15 @@ use crate::value::{cypher_cmp, cypher_eq, order_cmp, RtValue};
 use bamboo_core::config::QueryLimits;
 use bamboo_core::error::{BambooError, Result};
 use bamboo_core::keys::validate_token;
-use bamboo_core::model::{format_micros, Micros, TemporalFilter, Value, VertexRecord, Visibility};
+use bamboo_core::model::{
+    format_micros, Micros, TemporalFilter, Value, VertexRecord, Visibility, RESTRICTED_PROPERTY,
+};
 use bamboo_core::{ObjectId, ScopeSet};
 use bamboo_cypher::ast::{
     BinOp, Expr, Literal, NodePattern, PathPattern, RelDir, RemoveItem, SetItem, UnOp,
 };
 use bamboo_cypher::planner::{Guard, LogicalPlan, Op, Procedure, Seek};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -59,6 +61,11 @@ pub struct ExecEnv {
     /// Tag written vectors with `vector_model` (they came from the server's
     /// embedder); otherwise they are stored untagged.
     pub server_vectors: bool,
+    /// New objects without a visibility are `company` when the writer may
+    /// publish there (`[engine] organisation_mode`).
+    pub organisation_mode: bool,
+    /// The partition the statement runs in.
+    pub partition: String,
 }
 
 impl ExecEnv {
@@ -78,12 +85,27 @@ impl ExecEnv {
 pub struct ExecOutput {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<RtValue>>,
+    /// Restricted memories the statement read (by id), for the read log.
+    pub restricted: Vec<ObjectId>,
+}
+
+/// What a write needs to be allowed on a vertex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    /// Change its content ([`ScopeSet::can_edit`]).
+    Edit,
+    /// Delete it ([`ScopeSet::can_manage`]).
+    Manage,
 }
 
 pub struct Executor<'a> {
     store: Store<'a>,
     env: &'a ExecEnv,
     budget: ScanBudget,
+    /// Restricted memories read so far.
+    restricted: BTreeSet<ObjectId>,
+    /// Audit action for the statement, when a procedure names one.
+    audit_action: Option<&'static str>,
 }
 
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -94,6 +116,12 @@ fn plan_err(m: impl Into<String>) -> BambooError {
 
 fn type_err(m: impl Into<String>) -> BambooError {
     BambooError::Type(m.into())
+}
+
+fn restricted_err() -> BambooError {
+    BambooError::InvalidArgument(format!(
+        "`{RESTRICTED_PROPERTY}` is reserved: use CALL memory.restrict(id, true|false)"
+    ))
 }
 
 impl<'a> Executor<'a> {
@@ -109,11 +137,25 @@ impl<'a> Executor<'a> {
             store,
             env,
             budget: ScanBudget::new(env.limits.max_scanned_keys),
+            restricted: BTreeSet::new(),
+            audit_action: None,
         }
     }
 
     pub fn keys_scanned(&self) -> u64 {
         self.budget.used()
+    }
+
+    /// The audit action a procedure of the statement asked for (`share`,
+    /// `unshare`, `restrict`, `unrestrict`), if any.
+    pub fn audit_action(&self) -> Option<&'static str> {
+        self.audit_action
+    }
+
+    fn saw(&mut self, v: &VertexRecord) {
+        if v.is_restricted() {
+            self.restricted.insert(v.id);
+        }
     }
 
     fn raw(&self) -> &dyn KvRead {
@@ -154,6 +196,7 @@ impl<'a> Executor<'a> {
         Ok(ExecOutput {
             columns: plan.columns.clone(),
             rows: out,
+            restricted: self.restricted.iter().copied().collect(),
         })
     }
 
@@ -471,6 +514,8 @@ impl<'a> Executor<'a> {
             Seek::ById(e) | Seek::PropertyIndex { value: e, .. } => e.vars().is_empty(),
             _ => true,
         };
+        // Only a node named by id may be a restricted memory.
+        let by_id = matches!(seek, Seek::ById(_));
         let mut cached: Option<Vec<Arc<VertexRecord>>> = None;
         let mut out = Vec::new();
         for r in rows {
@@ -483,7 +528,12 @@ impl<'a> Executor<'a> {
                     for id in ids {
                         if let Some(v) = get_vertex(&kv, &id).await? {
                             // Mandatory visibility guard, independent of WHERE.
-                            if self.visible(&v, guard) {
+                            let ok = if by_id {
+                                vertex_openable(&v, &guard.scope, guard.temporal, self.env.now)
+                            } else {
+                                self.visible(&v, guard)
+                            };
+                            if ok {
                                 vs.push(Arc::new(v));
                             }
                         }
@@ -496,6 +546,7 @@ impl<'a> Executor<'a> {
             };
             for v in cands {
                 if self.node_matches(&v, labels, props, &r)? {
+                    self.saw(&v);
                     let mut nr = r.clone();
                     nr.insert(var.to_string(), RtValue::Node(v));
                     out.push(nr);
@@ -809,10 +860,20 @@ impl<'a> Executor<'a> {
                 "`id` is system-assigned (UUIDv7) and cannot be supplied".into(),
             ));
         }
+        // A `visibility` property, when given, replaces this default.
+        let visibility =
+            if self.env.organisation_mode && guard.scope.can_publish(&Visibility::Company) {
+                Visibility::Company
+            } else {
+                Visibility::Private
+            };
+        if props.contains_key(RESTRICTED_PROPERTY) {
+            return Err(restricted_err());
+        }
         let nv = NewVertex {
             labels: n.labels.clone(),
             properties: props,
-            visibility: Visibility::Private,
+            visibility,
             owner: guard.scope.principal.clone(),
             confidence: 1.0,
             valid_from: None,
@@ -1059,6 +1120,7 @@ impl<'a> Executor<'a> {
                         RtValue::Node(n) => n
                             .properties
                             .iter()
+                            .filter(|(k, _)| k.as_str() != RESTRICTED_PROPERTY)
                             .map(|(k, v)| (k.clone(), RtValue::from_value(v)))
                             .collect(),
                         RtValue::Null if replace => BTreeMap::new(),
@@ -1104,12 +1166,17 @@ impl<'a> Executor<'a> {
         &mut self,
         id: &ObjectId,
         guard: &Guard,
+        need: Need,
     ) -> Result<Option<VertexRecord>> {
         let tx = self.tx()?;
         let Some(v) = get_vertex(&*tx, id).await? else {
             return Ok(None);
         };
-        if !guard.scope.can_modify(&v.visibility, &v.owner) {
+        let allowed = match need {
+            Need::Edit => guard.scope.can_edit(&v),
+            Need::Manage => guard.scope.can_manage(&v),
+        };
+        if !allowed {
             return Err(BambooError::Forbidden(format!(
                 "`{}` may not modify {id}",
                 guard.scope.principal
@@ -1140,11 +1207,22 @@ impl<'a> Executor<'a> {
             ))
         })?;
         if is_node {
-            let Some(old) = self.load_modifiable_vertex(&id, guard).await? else {
+            if key == RESTRICTED_PROPERTY {
+                return Err(restricted_err());
+            }
+            let Some(old) = self.load_modifiable_vertex(&id, guard, Need::Edit).await? else {
                 return Ok(());
             };
             let mut new = old.clone();
             let change = set_vertex_property(&mut new, key, value)?;
+            if (new.owner != old.owner || new.visibility != old.visibility)
+                && !guard.scope.can_manage(&old)
+            {
+                return Err(BambooError::Forbidden(format!(
+                    "`{}` may not change who can read {id}",
+                    guard.scope.principal
+                )));
+            }
             if new.owner != old.owner && !guard.scope.admin {
                 return Err(BambooError::Forbidden(
                     "only administrators may change `owner`".into(),
@@ -1196,11 +1274,12 @@ impl<'a> Executor<'a> {
             return Ok(());
         };
         if is_node {
-            let Some(old) = self.load_modifiable_vertex(&id, guard).await? else {
+            let Some(old) = self.load_modifiable_vertex(&id, guard, Need::Edit).await? else {
                 return Ok(());
             };
             let mut new = old.clone();
-            new.properties.clear();
+            // The restricted marker is not a property a statement may drop.
+            new.properties.retain(|k, _| k == RESTRICTED_PROPERTY);
             let tx = self.tx()?;
             tx.update_vertex(&old, &new).await?;
             if drop_embedding {
@@ -1232,7 +1311,14 @@ impl<'a> Executor<'a> {
         if !is_node {
             return Err(type_err("labels can only be set on nodes"));
         }
-        let Some(old) = self.load_modifiable_vertex(&id, guard).await? else {
+        // Removing `:Fact` takes a memory out of sharing: only those who
+        // may delete it may do that.
+        let need = if !add && labels.iter().any(|l| l == crate::share::MEMORY_LABEL) {
+            Need::Manage
+        } else {
+            Need::Edit
+        };
+        let Some(old) = self.load_modifiable_vertex(&id, guard, need).await? else {
             return Ok(());
         };
         let mut new = old.clone();
@@ -1266,7 +1352,11 @@ impl<'a> Executor<'a> {
             match v {
                 RtValue::Null => Ok(()),
                 RtValue::Node(n) => {
-                    if self.load_modifiable_vertex(&n.id, guard).await?.is_some() {
+                    if self
+                        .load_modifiable_vertex(&n.id, guard, Need::Manage)
+                        .await?
+                        .is_some()
+                    {
                         self.tx()?
                             .delete_vertex_for(&n.id, detach, Some(&guard.scope))
                             .await?;
@@ -1383,11 +1473,20 @@ impl<'a> Executor<'a> {
                 | Procedure::Dismiss => self.call_suggestion(proc, &a, guard).await?,
                 Procedure::Consolidate => self.call_consolidate(&a, guard).await?,
                 Procedure::Audit => self.call_audit(&a, guard).await?,
+                Procedure::Confirm | Procedure::Confirmations | Procedure::Stale => {
+                    self.call_confirm(proc, &a, guard).await?
+                }
+                Procedure::AuditVerify => self.call_audit_verify(guard).await?,
                 Procedure::OrgSetTeam
                 | Procedure::OrgAddMember
                 | Procedure::OrgRemoveMember
                 | Procedure::OrgTeams
                 | Procedure::OrgMembers => self.call_org(proc, &a, guard).await?,
+                Procedure::Share
+                | Procedure::Unshare
+                | Procedure::Shares
+                | Procedure::Restrict
+                | Procedure::Restricted => self.call_share(proc, &a, guard).await?,
                 Procedure::OrgWhoKnows => self.call_who_knows(&a, guard).await?,
             };
             for res in results {
@@ -1483,10 +1582,11 @@ impl<'a> Executor<'a> {
             &self.budget,
         )
         .await?;
-        Ok(res
-            .hits
-            .into_iter()
-            .map(|h| {
+        let mut rows = Vec::with_capacity(res.hits.len());
+        for h in res.hits {
+            // Who stated or confirmed it, as far as this reader may learn.
+            let people = crate::confirm::contributors(&kv, &h.record, Some(&guard.scope)).await?;
+            rows.push({
                 let via = RtValue::List(
                     h.via()
                         .into_iter()
@@ -1524,10 +1624,41 @@ impl<'a> Executor<'a> {
                     "created_at",
                     RtValue::Str(format_micros(h.record.created_at)),
                 );
+                let stamp = |k: &str| match h.record.properties.get(k) {
+                    Some(Value::String(v)) => Some(v.clone()),
+                    _ => None,
+                };
+                m.insert(
+                    "updated_by",
+                    RtValue::Str(
+                        stamp(crate::graph::UPDATED_BY).unwrap_or_else(|| h.record.owner.clone()),
+                    ),
+                );
+                m.insert(
+                    "updated_at",
+                    RtValue::Str(
+                        stamp(crate::graph::UPDATED_AT)
+                            .unwrap_or_else(|| format_micros(h.record.created_at)),
+                    ),
+                );
+                m.insert(
+                    "confirmations",
+                    RtValue::Int(i64::try_from(people.len()).unwrap_or(i64::MAX)),
+                );
+                m.insert(
+                    "contributors",
+                    RtValue::List(
+                        people
+                            .into_iter()
+                            .map(|c| RtValue::Str(c.principal))
+                            .collect(),
+                    ),
+                );
                 m.insert("fact", RtValue::Node(Arc::new(h.record)));
                 m
-            })
-            .collect())
+            });
+        }
+        Ok(rows)
     }
 
     async fn call_single(
@@ -1619,6 +1750,9 @@ impl<'a> Executor<'a> {
         let edge = invalidate(tx, &scope, old, new, at).await?;
         let old_v = get_vertex(&*tx, &old).await?;
         let new_v = get_vertex(&*tx, &new).await?;
+        for v in old_v.iter().chain(new_v.iter()) {
+            self.saw(v);
+        }
         let mut m = BTreeMap::new();
         m.insert("at", RtValue::Str(format_micros(edge.valid_from)));
         m.insert("edge", RtValue::Rel(Arc::new(edge)));
@@ -1718,6 +1852,282 @@ impl<'a> Executor<'a> {
                 m
             })
             .collect())
+    }
+
+    /// `memory.confirm`, `memory.confirmations` and `memory.stale`.
+    async fn call_confirm(
+        &mut self,
+        proc: Procedure,
+        a: &[RtValue],
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        use crate::confirm;
+        let name = proc.name();
+        let scope: ScopeSet = (*guard.scope).clone();
+        let now = self.env.now;
+        let days = self.env.consolidation.stale_after_days;
+        let one_id = |v: &RtValue| -> Result<ObjectId> {
+            match v {
+                RtValue::Str(s) => ObjectId::parse(s),
+                RtValue::Node(n) => Ok(n.id),
+                _ => Err(type_err(format!("{name} needs memory ids or nodes"))),
+            }
+        };
+        let row = |c: confirm::Confirmed, days: u32| {
+            let mut m = BTreeMap::new();
+            m.insert("id", RtValue::Str(c.fact.id.as_string()));
+            m.insert(
+                "text",
+                c.fact
+                    .text()
+                    .map_or(RtValue::Null, |t| RtValue::Str(t.to_string())),
+            );
+            m.insert("owner", RtValue::Str(c.fact.owner.clone()));
+            m.insert("created_at", RtValue::Str(format_micros(c.fact.created_at)));
+            m.insert(
+                "confirmations",
+                RtValue::Int(i64::try_from(c.contributors.len()).unwrap_or(i64::MAX)),
+            );
+            m.insert(
+                "contributors",
+                RtValue::List(
+                    c.contributors
+                        .iter()
+                        .map(|p| {
+                            let mut e = BTreeMap::new();
+                            e.insert("principal".to_string(), RtValue::Str(p.principal.clone()));
+                            e.insert(
+                                "first_at".to_string(),
+                                RtValue::Str(format_micros(p.first_at)),
+                            );
+                            e.insert(
+                                "last_at".to_string(),
+                                RtValue::Str(format_micros(p.last_at)),
+                            );
+                            e.insert(
+                                "via".to_string(),
+                                p.via.map_or(RtValue::Null, |v| RtValue::Str(v.as_string())),
+                            );
+                            RtValue::Map(e)
+                        })
+                        .collect(),
+                ),
+            );
+            m.insert(
+                "last_confirmed",
+                RtValue::Str(format_micros(c.last_confirmed)),
+            );
+            m.insert(
+                "stale",
+                RtValue::Bool(
+                    c.fact.valid_to.is_none() && confirm::is_stale(c.last_confirmed, now, days),
+                ),
+            );
+            m
+        };
+        match proc {
+            Procedure::Confirm => {
+                let id = one_id(a.first().unwrap_or(&RtValue::Null))?;
+                // Reads count against the statement's scan budget.
+                let found = confirm::of(&self.kv(), &scope, &id).await?;
+                if !found.is_some_and(|c| c.fact.valid_to.is_none()) {
+                    return Err(BambooError::NotFound(format!("current memory {id}")));
+                }
+                let tx = self.tx()?;
+                confirm::record(tx, &id, &scope.principal, now, None).await?;
+                tx.stats.properties_set += 1;
+                let c = confirm::of(&self.kv(), &scope, &id)
+                    .await?
+                    .ok_or_else(|| BambooError::NotFound(format!("memory {id}")))?;
+                Ok(vec![row(c, days)])
+            }
+            Procedure::Confirmations => {
+                let ids = match a.first() {
+                    Some(RtValue::List(items)) => {
+                        items.iter().map(one_id).collect::<Result<Vec<_>>>()?
+                    }
+                    Some(v) => vec![one_id(v)?],
+                    None => Vec::new(),
+                };
+                if ids.len() > crate::confirm::MAX_CONFIRMATIONS {
+                    return Err(BambooError::InvalidArgument(format!(
+                        "{name} takes at most {} ids",
+                        crate::confirm::MAX_CONFIRMATIONS
+                    )));
+                }
+                let kv = self.kv();
+                let mut out = Vec::new();
+                for id in ids {
+                    if let Some(c) = confirm::of(&kv, &scope, &id).await? {
+                        out.push(row(c, days));
+                    }
+                }
+                Ok(out)
+            }
+            _ => {
+                let m = match a.first() {
+                    None | Some(RtValue::Null) => BTreeMap::new(),
+                    Some(v) => match v.to_value() {
+                        Some(Value::Map(m)) => m,
+                        _ => return Err(type_err("memory.stale options must be a map")),
+                    },
+                };
+                if let Some(bad) = m.keys().find(|k| !["days", "limit"].contains(&k.as_str())) {
+                    return Err(BambooError::InvalidArgument(format!(
+                        "unknown memory.stale option `{bad}`"
+                    )));
+                }
+                let days = match m.get("days") {
+                    None | Some(Value::Null) => days,
+                    Some(Value::Int(d)) if *d > 0 => u32::try_from(*d).unwrap_or(u32::MAX),
+                    Some(_) => return Err(type_err("days must be a positive integer")),
+                };
+                if days == 0 {
+                    return Err(BambooError::Config(
+                        "stale memories are not flagged; set [engine.consolidation] \
+                         stale_after_days (or BAMBOO_STALE_AFTER_DAYS), or pass {days: N}"
+                            .into(),
+                    ));
+                }
+                let limit = match m.get("limit") {
+                    None | Some(Value::Null) => self.env.limits.max_rows,
+                    Some(Value::Int(l)) if *l > 0 => usize::try_from(*l).unwrap_or(usize::MAX),
+                    Some(_) => return Err(type_err("limit must be a positive integer")),
+                };
+                let kv = self.kv();
+                Ok(confirm::stale(&kv, &scope, now, days, limit)
+                    .await?
+                    .into_iter()
+                    .map(|c| row(c, days))
+                    .collect())
+            }
+        }
+    }
+
+    /// `memory.share`, `memory.unshare`, `memory.shares`, `memory.restrict`
+    /// and `memory.restricted` (see [`crate::share`]).
+    async fn call_share(
+        &mut self,
+        proc: Procedure,
+        a: &[RtValue],
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        use crate::share;
+        use bamboo_core::ShareRight;
+        let name = proc.name();
+        let id = || -> Result<ObjectId> {
+            match a.first() {
+                Some(RtValue::Str(s)) => ObjectId::parse(s),
+                Some(RtValue::Node(n)) => Ok(n.id),
+                _ => Err(type_err(format!("{name} needs a memory id or node"))),
+            }
+        };
+        let principal = || -> Result<String> {
+            match a.get(1) {
+                Some(RtValue::Str(s)) => Ok(s.clone()),
+                _ => Err(type_err(format!("{name} needs a principal name"))),
+            }
+        };
+        let scope: ScopeSet = (*guard.scope).clone();
+        let now = self.env.now;
+        let mut rows = Vec::new();
+        match proc {
+            Procedure::Share => {
+                let (id, who) = (id()?, principal()?);
+                let right = match a.get(2) {
+                    None | Some(RtValue::Null) => ShareRight::Read,
+                    Some(RtValue::Str(s)) => ShareRight::parse(s)?,
+                    Some(_) => return Err(type_err("memory.share right must be a string")),
+                };
+                let changed = share::share(self.tx()?, &scope, &id, &who, right, now).await?;
+                self.audit_action = Some("share");
+                rows.push(BTreeMap::from([
+                    ("id", RtValue::Str(id.as_string())),
+                    ("principal", RtValue::Str(who)),
+                    ("right", RtValue::Str(right.as_str().into())),
+                    ("changed", RtValue::Bool(changed)),
+                ]));
+            }
+            Procedure::Unshare => {
+                let (id, who) = (id()?, principal()?);
+                let changed = share::unshare(self.tx()?, &scope, &id, &who).await?;
+                self.audit_action = Some("unshare");
+                rows.push(BTreeMap::from([
+                    ("id", RtValue::Str(id.as_string())),
+                    ("principal", RtValue::Str(who)),
+                    ("changed", RtValue::Bool(changed)),
+                ]));
+            }
+            Procedure::Restrict => {
+                let id = id()?;
+                let on = match a.get(1) {
+                    None | Some(RtValue::Null) => true,
+                    Some(RtValue::Bool(b)) => *b,
+                    Some(_) => return Err(type_err("memory.restrict flag must be a boolean")),
+                };
+                let changed = share::restrict(self.tx()?, &scope, &id, on).await?;
+                self.audit_action = Some(if on { "restrict" } else { "unrestrict" });
+                rows.push(BTreeMap::from([
+                    ("id", RtValue::Str(id.as_string())),
+                    ("restricted", RtValue::Bool(on)),
+                    ("changed", RtValue::Bool(changed)),
+                ]));
+            }
+            Procedure::Shares => {
+                let id = id()?;
+                let kv = self.kv();
+                let v = share::memory(&kv, &scope, &id, false).await?;
+                // The full list is for the owner, editors and administrators;
+                // anyone else it is shared with sees their own share.
+                let all = scope.admin
+                    || v.owner == scope.principal
+                    || scope.share_right(&v.id) == Some(ShareRight::Edit);
+                let people = share::grants(&kv, &id).await?;
+                let list = people
+                    .into_iter()
+                    .filter(|(p, _)| all || *p == scope.principal)
+                    .map(|(p, rec)| {
+                        RtValue::Map(BTreeMap::from([
+                            ("principal".to_string(), RtValue::Str(p)),
+                            ("right".to_string(), RtValue::Str(rec.right.as_str().into())),
+                            ("by".to_string(), RtValue::Str(rec.by)),
+                            ("at".to_string(), RtValue::Str(format_micros(rec.at))),
+                        ]))
+                    })
+                    .collect();
+                rows.push(BTreeMap::from([
+                    ("id", RtValue::Str(id.as_string())),
+                    ("owner", RtValue::Str(v.owner.clone())),
+                    ("visibility", RtValue::Str(v.visibility.to_string())),
+                    ("restricted", RtValue::Bool(v.is_restricted())),
+                    ("shares", RtValue::List(list)),
+                ]));
+            }
+            _ => {
+                if !scope.admin {
+                    return Err(BambooError::Forbidden(format!(
+                        "{name} needs an administrator"
+                    )));
+                }
+                let kv = self.kv();
+                for id in share::restricted(&kv).await? {
+                    let Some(v) = get_vertex(&kv, &id).await? else {
+                        continue;
+                    };
+                    let shares = share::grants(&kv, &id).await?.len();
+                    rows.push(BTreeMap::from([
+                        ("id", RtValue::Str(id.as_string())),
+                        ("owner", RtValue::Str(v.owner)),
+                        ("visibility", RtValue::Str(v.visibility.to_string())),
+                        (
+                            "shares",
+                            RtValue::Int(i64::try_from(shares).unwrap_or(i64::MAX)),
+                        ),
+                    ]));
+                }
+            }
+        }
+        Ok(rows)
     }
 
     /// `org.*`: the team tree and memberships under `MB/` (administrators only).
@@ -1820,7 +2230,10 @@ impl<'a> Executor<'a> {
                     ("subject", RtValue::Str(r.subject)),
                     ("holder", RtValue::Str(r.holder)),
                     ("kind", RtValue::Str(r.kind.as_str().into())),
-                    ("facts", RtValue::Int(i64::try_from(r.facts).unwrap_or(i64::MAX))),
+                    (
+                        "facts",
+                        RtValue::Int(i64::try_from(r.facts).unwrap_or(i64::MAX)),
+                    ),
                     ("latest", RtValue::Str(format_micros(r.latest))),
                 ])
             })
@@ -1832,7 +2245,7 @@ impl<'a> Executor<'a> {
         a: &[RtValue],
         guard: &Guard,
     ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
-        use crate::audit::{list, AuditFilter};
+        use crate::audit::{list, list_oldest_first, AuditFilter};
         let m = match a.first() {
             None | Some(RtValue::Null) => BTreeMap::new(),
             Some(v) => match v.to_value() {
@@ -1840,7 +2253,15 @@ impl<'a> Executor<'a> {
                 _ => return Err(type_err("memory.audit options must be a map")),
             },
         };
-        const KNOWN: [&str; 5] = ["since", "until", "actor", "object", "limit"];
+        const KNOWN: [&str; 7] = [
+            "since",
+            "until",
+            "actor",
+            "object",
+            "action",
+            "limit",
+            "after_seq",
+        ];
         if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
             return Err(BambooError::InvalidArgument(format!(
                 "unknown memory.audit option `{bad}`"
@@ -1862,6 +2283,11 @@ impl<'a> Executor<'a> {
             Some(Value::String(s)) => f.actor = Some(s.clone()),
             Some(_) => return Err(type_err("memory.audit actor must be a string")),
         }
+        match m.get("action") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => f.action = Some(s.clone()),
+            Some(_) => return Err(type_err("memory.audit action must be a string")),
+        }
         match m.get("object") {
             None | Some(Value::Null) => {}
             Some(Value::String(s)) => f.object = Some(ObjectId::parse(s)?),
@@ -1872,12 +2298,30 @@ impl<'a> Executor<'a> {
             Some(Value::Int(i)) if *i > 0 => f.limit = usize::try_from(*i).unwrap_or(usize::MAX),
             Some(_) => return Err(type_err("memory.audit limit must be a positive integer")),
         }
-        let kv = self.kv();
+        // `after_seq`: oldest first, continuing after a commit (exports).
+        let after_seq = match m.get("after_seq") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(i)) if *i >= 0 => Some(u64::try_from(*i).unwrap_or(0)),
+            Some(_) => {
+                return Err(type_err(
+                    "memory.audit after_seq must be a non-negative integer",
+                ))
+            }
+        };
         let ids = |v: Vec<ObjectId>| {
             RtValue::List(v.iter().map(|i| RtValue::Str(i.as_string())).collect())
         };
-        Ok(list(&kv, &guard.scope, &f)
-            .await?
+        let found = match after_seq {
+            None => list(&self.kv(), &guard.scope, &f).await?,
+            Some(_) if !(guard.scope.admin || guard.scope.auditor) => {
+                return Err(BambooError::Forbidden(
+                    "reading the audit trail oldest first (after_seq) is for administrators and auditors"
+                        .into(),
+                ))
+            }
+            Some(s) => list_oldest_first(self.raw(), &guard.scope, &f, s).await?,
+        };
+        Ok(found
             .into_iter()
             .map(|r| {
                 let mut m = BTreeMap::new();
@@ -1905,9 +2349,63 @@ impl<'a> Executor<'a> {
                     "ids_omitted",
                     RtValue::Int(i64::try_from(r.ids_omitted).unwrap_or(i64::MAX)),
                 );
+                let opt = |v: Option<String>| v.map_or(RtValue::Null, RtValue::Str);
+                m.insert("subject", opt(r.subject));
+                m.insert("detail", opt(r.detail));
+                m.insert("prev_hash", opt(r.prev_hash));
+                m.insert("hash", opt(r.hash));
                 m
             })
             .collect())
+    }
+
+    /// `memory.auditVerify()`: check the hash chain of the whole trail
+    /// (administrators and auditors only). It reads every entry, so it is
+    /// not charged to the statement's scan budget.
+    async fn call_audit_verify(
+        &mut self,
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        if !(guard.scope.admin || guard.scope.auditor) {
+            return Err(BambooError::Forbidden(
+                "memory.auditVerify is for administrators and auditors".into(),
+            ));
+        }
+        let r = crate::audit::verify(self.raw()).await?;
+        let int = |n: u64| RtValue::Int(i64::try_from(n).unwrap_or(i64::MAX));
+        let mut m = BTreeMap::new();
+        m.insert("partition", RtValue::Str(self.env.partition.clone()));
+        m.insert("ok", RtValue::Bool(r.broken.is_none()));
+        m.insert("entries", int(r.entries));
+        m.insert("verified", int(r.verified));
+        m.insert("unchained", int(r.unchained));
+        m.insert("head", r.head.map_or(RtValue::Null, RtValue::Str));
+        m.insert(
+            "starts_after_removed",
+            RtValue::Bool(r.starts_after_removed),
+        );
+        let b = r.broken;
+        m.insert(
+            "broken_seq",
+            b.as_ref().map_or(RtValue::Null, |b| int(b.seq)),
+        );
+        m.insert(
+            "broken_id",
+            b.as_ref()
+                .and_then(|b| b.id)
+                .map_or(RtValue::Null, |i| RtValue::Str(i.as_string())),
+        );
+        m.insert(
+            "broken_at",
+            b.as_ref()
+                .and_then(|b| b.at)
+                .map_or(RtValue::Null, |t| RtValue::Str(format_micros(t))),
+        );
+        m.insert(
+            "reason",
+            b.map_or(RtValue::Null, |b| RtValue::Str(b.reason)),
+        );
+        Ok(vec![m])
     }
 
     async fn call_suggestion(

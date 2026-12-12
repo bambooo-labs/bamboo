@@ -132,7 +132,7 @@ pub fn tools() -> J {
                     "text": {"type": "string", "description": "The fact, as one or two complete sentences."},
                     "about": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "People, services or topics the fact concerns."},
                     "source": {"type": "string", "description": "Where it came from, e.g. a URL or ticket id."},
-                    "visibility": {"type": "string", "description": "private (default), team:<id> or company."},
+                    "visibility": {"type": "string", "description": "private, team:<id> or company. Default: private, or company when the server runs in organisation mode."},
                     "confidence": {"type": "number", "minimum": 0, "maximum": 1},
                     "valid_from": {"type": "string", "format": "date-time", "description": "When the fact became true (default now)."},
                     "supersedes": {"type": "string", "description": "Id of an older fact this one replaces."}

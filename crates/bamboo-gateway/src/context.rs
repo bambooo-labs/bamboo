@@ -38,7 +38,7 @@ pub const DEFAULT_TOKEN_BUDGET: usize = 1_500;
 /// Upper bound on `k` (the engine's `max_rows` also applies).
 pub const MAX_K: usize = 200;
 
-const COLUMNS: [&str; 12] = [
+const COLUMNS: [&str; 16] = [
     "id",
     "text",
     "score",
@@ -51,6 +51,10 @@ const COLUMNS: [&str; 12] = [
     "tokens",
     "owner",
     "created_at",
+    "updated_by",
+    "updated_at",
+    "confirmations",
+    "contributors",
 ];
 
 /// A prompt-ready recall request.
@@ -95,6 +99,23 @@ pub struct RecallFact {
     /// When the fact was written (RFC 3339).
     #[serde(default)]
     pub created_at: String,
+    /// Who last changed it (the owner when nobody has).
+    #[serde(default)]
+    pub updated_by: String,
+    /// When it was last changed (RFC 3339).
+    #[serde(default)]
+    pub updated_at: String,
+    /// How many people stated or confirmed it (the owner included), as far
+    /// as the caller may know.
+    #[serde(default)]
+    pub confirmations: u64,
+    /// Who they are, owner first (principals).
+    #[serde(default)]
+    pub contributors: Vec<String>,
+    /// Display names of the people above, where the gateway knows them
+    /// (principal → name).
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
 }
 
 /// The result: the rendered block plus the facts behind it.
@@ -248,29 +269,53 @@ fn fact_of_row(columns: &[String], row: &[serde_json::Value]) -> Result<RecallFa
         owner: get("owner").as_str().unwrap_or_default().to_string(),
         owner_name: None,
         created_at: get("created_at").as_str().unwrap_or_default().to_string(),
+        updated_by: get("updated_by").as_str().unwrap_or_default().to_string(),
+        updated_at: get("updated_at").as_str().unwrap_or_default().to_string(),
+        confirmations: get("confirmations").as_u64().unwrap_or(0),
+        contributors: strings("contributors"),
+        names: BTreeMap::new(),
     })
 }
 
-/// Fill `owner_name` from the people the gateway knows (one lookup per
-/// distinct owner). A lookup that fails leaves the principal.
+/// Fill display names from the people the gateway knows (one lookup per
+/// distinct principal). A lookup that fails leaves the principal.
 async fn name_owners(people: &UserStore, facts: &mut [RecallFact]) {
     let mut names: HashMap<String, Option<String>> = HashMap::new();
     for f in facts.iter_mut() {
-        if f.owner.is_empty() {
-            continue;
+        let mut wanted: Vec<String> = vec![f.owner.clone(), f.updated_by.clone()];
+        wanted.extend(f.contributors.iter().cloned());
+        for p in wanted.into_iter().filter(|p| !p.is_empty()) {
+            if !names.contains_key(&p) {
+                let name = match people.get(&p).await {
+                    Ok(Some(u)) => {
+                        Some(u.display_name.trim().to_string()).filter(|n| !n.is_empty())
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        tracing::debug!("recall: no display name for a principal: {e}");
+                        None
+                    }
+                };
+                names.insert(p.clone(), name);
+            }
+            if let Some(Some(n)) = names.get(&p) {
+                f.names.insert(p, n.clone());
+            }
         }
-        if !names.contains_key(&f.owner) {
-            let name = match people.get(&f.owner).await {
-                Ok(Some(u)) => Some(u.display_name.trim().to_string()).filter(|n| !n.is_empty()),
-                Ok(None) => None,
-                Err(e) => {
-                    tracing::debug!("recall: no display name for an owner: {e}");
-                    None
-                }
-            };
-            names.insert(f.owner.clone(), name);
-        }
-        f.owner_name = names.get(&f.owner).cloned().flatten();
+        f.owner_name = f.names.get(&f.owner).cloned();
+    }
+}
+
+/// Most contributors named in the block; the rest are counted.
+const MAX_NAMED: usize = 5;
+
+impl RecallFact {
+    /// A principal as shown in the block: the display name when known.
+    fn name<'a>(&'a self, principal: &'a str) -> &'a str {
+        self.names
+            .get(principal)
+            .map(String::as_str)
+            .unwrap_or(principal)
     }
 }
 
@@ -281,6 +326,37 @@ fn who(f: &RecallFact) -> Option<&str> {
         .as_deref()
         .or(Some(f.owner.as_str()))
         .filter(|w| !w.trim().is_empty())
+}
+
+/// "edited by …" and "confirmed by N: …" parts of a fact's line.
+fn provenance(f: &RecallFact) -> Vec<String> {
+    let mut out = Vec::new();
+    if !f.updated_by.is_empty() && !f.owner.is_empty() && f.updated_by != f.owner {
+        out.push(format!(
+            "edited by {}, {}",
+            inline(f.name(&f.updated_by)),
+            day(&f.updated_at)
+        ));
+    }
+    if f.confirmations > 1 {
+        let mut named: Vec<&str> = f
+            .contributors
+            .iter()
+            .take(MAX_NAMED)
+            .map(|p| f.name(p))
+            .collect();
+        let rest = f.contributors.len().saturating_sub(MAX_NAMED);
+        let more = format!("+{rest}");
+        if rest > 0 {
+            named.push(&more);
+        }
+        out.push(format!(
+            "confirmed by {}: {}",
+            f.confirmations,
+            inline(&named.join(", "))
+        ));
+    }
+    out
 }
 
 /// Render facts as a prompt block. `reference` is the `as_of` instant shown
@@ -312,6 +388,7 @@ pub fn render(query: &str, facts: &[RecallFact], reference: i64) -> String {
             Some(w) => format!("{}, {when}", inline(w)),
             None => when,
         }];
+        meta.extend(provenance(f));
         if f.confidence < 1.0 {
             meta.push(format!("confidence {:.2}", f.confidence));
         }
@@ -455,6 +532,11 @@ mod tests {
             owner: String::new(),
             owner_name: None,
             created_at: String::new(),
+            updated_by: String::new(),
+            updated_at: String::new(),
+            confirmations: 0,
+            contributors: vec![],
+            names: BTreeMap::new(),
         }
     }
 
@@ -510,6 +592,78 @@ mod tests {
             format_micros(T)
         );
         assert_eq!(out, want);
+    }
+
+    #[test]
+    fn names_who_edited_and_who_confirmed() {
+        let mut f = fact(1, "vault rotates keys nightly");
+        f.owner = "ana".into();
+        f.updated_by = "ben".into();
+        f.updated_at = "2026-04-01T09:00:00Z".into();
+        f.confirmations = 8;
+        f.contributors = ["ana", "cara", "dev", "eli", "fay", "gus", "hal", "ivy"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        f.names.insert("ana".into(), "Ana Lima".into());
+        f.names.insert("cara".into(), "Cara <b>".into());
+        f.owner_name = Some("Ana Lima".into());
+        let out = render("q", &[f.clone()], T);
+        assert!(
+            out.contains(
+                "Ana Lima, 2026-03-04 · edited by ben, 2026-04-01 · \
+                 confirmed by 8: Ana Lima, Cara &lt;b>, dev, eli, fay, +3"
+            ),
+            "{out}"
+        );
+        // One person, never edited: no extra parts.
+        f.updated_by = "ana".into();
+        f.confirmations = 1;
+        f.contributors = vec!["ana".into()];
+        assert_eq!(provenance(&f), Vec::<String>::new());
+        // No owner at all (an old server): only the date.
+        let mut old = fact(1, "t");
+        old.updated_by = "x".into();
+        assert!(render("q", &[old], T).contains("\n    2026-03-04\n"));
+    }
+
+    #[test]
+    fn facts_from_an_older_server_still_decode() {
+        let j = serde_json::json!({
+            "n": 1, "id": "a", "text": "t", "score": 1.0, "valid_from": "2026-01-01T00:00:00Z",
+            "valid_to": null, "confidence": 1.0, "entities": [], "sources": [], "via": [], "tokens": 1
+        });
+        let f: RecallFact = serde_json::from_value(j).unwrap();
+        assert_eq!((f.owner.as_str(), f.confirmations), ("", 0));
+        assert!(f.contributors.is_empty() && f.names.is_empty());
+    }
+
+    #[tokio::test]
+    async fn display_names_come_from_the_people_store() {
+        use bamboo_storage::users::NewUser;
+        let store: std::sync::Arc<dyn slatedb::object_store::ObjectStore> =
+            std::sync::Arc::new(slatedb::object_store::memory::InMemory::new());
+        let people = UserStore::new(store);
+        people
+            .create(NewUser {
+                username: "ana".into(),
+                display_name: Some("Ana Lima".into()),
+                role: Default::default(),
+                teams: vec![],
+                company: true,
+                password: "a long enough password".into(),
+            })
+            .await
+            .unwrap();
+        let mut f = fact(1, "t");
+        f.owner = "ana".into();
+        f.updated_by = "ana".into();
+        f.contributors = vec!["ana".into(), "bot".into()];
+        let mut facts = vec![f];
+        name_owners(&people, &mut facts).await;
+        assert_eq!(facts[0].owner_name.as_deref(), Some("Ana Lima"));
+        assert_eq!(facts[0].name("bot"), "bot");
+        assert_eq!(facts[0].names.len(), 1);
     }
 
     #[test]
@@ -590,8 +744,16 @@ mod tests {
             serde_json::json!(["s"]),
             serde_json::json!(["bm25", "vector"]),
             serde_json::json!(3),
+            serde_json::json!("ana"),
+            serde_json::json!("2026-01-01T00:00:00Z"),
+            serde_json::json!("ben"),
+            serde_json::json!("2026-02-01T00:00:00Z"),
+            serde_json::json!(2),
+            serde_json::json!(["ana", "cara"]),
         ];
         let f = fact_of_row(&cols, &row).unwrap();
+        assert_eq!((f.owner.as_str(), f.updated_by.as_str()), ("ana", "ben"));
+        assert_eq!((f.confirmations, f.contributors.len()), (2, 2));
         assert_eq!(
             (f.id.as_str(), f.tokens, f.valid_to.clone(), f.via.len()),
             ("abc", 3, None, 2)

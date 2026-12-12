@@ -90,11 +90,20 @@ pub enum Procedure {
     Dismiss,
     Consolidate,
     Audit,
+    Confirm,
+    Confirmations,
+    Stale,
+    AuditVerify,
     OrgSetTeam,
     OrgAddMember,
     OrgRemoveMember,
     OrgTeams,
     OrgMembers,
+    Share,
+    Unshare,
+    Shares,
+    Restrict,
+    Restricted,
     OrgWhoKnows,
 }
 
@@ -111,11 +120,20 @@ impl Procedure {
             "memory.dismiss" => Some(Procedure::Dismiss),
             "memory.consolidate" => Some(Procedure::Consolidate),
             "memory.audit" => Some(Procedure::Audit),
+            "memory.confirm" => Some(Procedure::Confirm),
+            "memory.confirmations" => Some(Procedure::Confirmations),
+            "memory.stale" => Some(Procedure::Stale),
+            "memory.auditverify" => Some(Procedure::AuditVerify),
             "org.setteam" => Some(Procedure::OrgSetTeam),
             "org.addmember" => Some(Procedure::OrgAddMember),
             "org.removemember" => Some(Procedure::OrgRemoveMember),
             "org.teams" => Some(Procedure::OrgTeams),
             "org.members" => Some(Procedure::OrgMembers),
+            "memory.share" => Some(Procedure::Share),
+            "memory.unshare" => Some(Procedure::Unshare),
+            "memory.shares" => Some(Procedure::Shares),
+            "memory.restrict" => Some(Procedure::Restrict),
+            "memory.restricted" => Some(Procedure::Restricted),
             "org.whoknows" => Some(Procedure::OrgWhoKnows),
             _ => None,
         }
@@ -133,11 +151,20 @@ impl Procedure {
             Procedure::Dismiss => "memory.dismiss",
             Procedure::Consolidate => "memory.consolidate",
             Procedure::Audit => "memory.audit",
+            Procedure::Confirm => "memory.confirm",
+            Procedure::Confirmations => "memory.confirmations",
+            Procedure::Stale => "memory.stale",
+            Procedure::AuditVerify => "memory.auditVerify",
             Procedure::OrgSetTeam => "org.setTeam",
             Procedure::OrgAddMember => "org.addMember",
             Procedure::OrgRemoveMember => "org.removeMember",
             Procedure::OrgTeams => "org.teams",
             Procedure::OrgMembers => "org.members",
+            Procedure::Share => "memory.share",
+            Procedure::Unshare => "memory.unshare",
+            Procedure::Shares => "memory.shares",
+            Procedure::Restrict => "memory.restrict",
+            Procedure::Restricted => "memory.restricted",
             Procedure::OrgWhoKnows => "org.whoKnows",
         }
     }
@@ -150,9 +177,13 @@ impl Procedure {
                 | Procedure::Approve
                 | Procedure::Dismiss
                 | Procedure::Consolidate
+                | Procedure::Confirm
                 | Procedure::OrgSetTeam
                 | Procedure::OrgAddMember
                 | Procedure::OrgRemoveMember
+                | Procedure::Share
+                | Procedure::Unshare
+                | Procedure::Restrict
         )
     }
 
@@ -168,11 +199,20 @@ impl Procedure {
             Procedure::Dismiss => "memory.dismiss(suggestion_id :: STRING)",
             Procedure::Consolidate => "memory.consolidate(options = {} :: MAP)",
             Procedure::Audit => "memory.audit(options = {} :: MAP)",
+            Procedure::Confirm => "memory.confirm(id :: STRING|NODE)",
+            Procedure::Confirmations => "memory.confirmations(ids :: LIST<STRING>|STRING|NODE)",
+            Procedure::Stale => "memory.stale(options = {} :: MAP)",
+            Procedure::AuditVerify => "memory.auditVerify()",
             Procedure::OrgSetTeam => "org.setTeam(team :: STRING, parent = null :: STRING?)",
             Procedure::OrgAddMember => "org.addMember(principal :: STRING, team :: STRING)",
             Procedure::OrgRemoveMember => "org.removeMember(principal :: STRING, team :: STRING)",
             Procedure::OrgTeams => "org.teams()",
             Procedure::OrgMembers => "org.members(team = null :: STRING?)",
+            Procedure::Share => "memory.share(id :: STRING, principal :: STRING, right = 'read' :: STRING)",
+            Procedure::Unshare => "memory.unshare(id :: STRING, principal :: STRING)",
+            Procedure::Shares => "memory.shares(id :: STRING)",
+            Procedure::Restrict => "memory.restrict(id :: STRING, restricted = true :: BOOLEAN)",
+            Procedure::Restricted => "memory.restricted()",
             Procedure::OrgWhoKnows => "org.whoKnows(options = {} :: MAP)",
         }
     }
@@ -193,6 +233,10 @@ impl Procedure {
                 "confidence",
                 "owner",
                 "created_at",
+                "updated_by",
+                "updated_at",
+                "confirmations",
+                "contributors",
             ],
             Procedure::Keyword | Procedure::Vector => &["node", "id", "score"],
             Procedure::Invalidate => &["edge", "old", "new", "at"],
@@ -222,12 +266,44 @@ impl Procedure {
                 "updated",
                 "deleted",
                 "ids_omitted",
+                "subject",
+                "detail",
+                "prev_hash",
+                "hash",
+            ],
+            Procedure::AuditVerify => &[
+                "partition",
+                "ok",
+                "entries",
+                "verified",
+                "unchained",
+                "head",
+                "starts_after_removed",
+                "broken_seq",
+                "broken_id",
+                "broken_at",
+                "reason",
+            ],
+            Procedure::Confirm | Procedure::Confirmations | Procedure::Stale => &[
+                "id",
+                "text",
+                "owner",
+                "created_at",
+                "confirmations",
+                "contributors",
+                "last_confirmed",
+                "stale",
             ],
             Procedure::OrgSetTeam | Procedure::OrgTeams => &["team", "parent"],
             Procedure::OrgAddMember | Procedure::OrgRemoveMember => {
                 &["principal", "team", "changed"]
             }
             Procedure::OrgMembers => &["principal", "team"],
+            Procedure::Share => &["id", "principal", "right", "changed"],
+            Procedure::Unshare => &["id", "principal", "changed"],
+            Procedure::Shares => &["id", "owner", "visibility", "restricted", "shares"],
+            Procedure::Restrict => &["id", "restricted", "changed"],
+            Procedure::Restricted => &["id", "owner", "visibility", "shares"],
             Procedure::OrgWhoKnows => &["subject", "holder", "kind", "facts", "latest"],
         }
     }
@@ -243,15 +319,23 @@ impl Procedure {
             Procedure::Dismiss => (1, 1),
             Procedure::Consolidate => (0, 1),
             Procedure::Audit => (0, 1),
+            Procedure::Confirm | Procedure::Confirmations => (1, 1),
+            Procedure::Stale => (0, 1),
+            Procedure::AuditVerify => (0, 0),
             Procedure::OrgSetTeam => (1, 2),
             Procedure::OrgAddMember | Procedure::OrgRemoveMember => (2, 2),
             Procedure::OrgTeams => (0, 0),
             Procedure::OrgMembers => (0, 1),
+            Procedure::Share => (2, 3),
+            Procedure::Unshare => (2, 2),
+            Procedure::Shares => (1, 1),
+            Procedure::Restrict => (1, 2),
+            Procedure::Restricted => (0, 0),
             Procedure::OrgWhoKnows => (0, 1),
         }
     }
 
-    pub fn all() -> [Procedure; 16] {
+    pub fn all() -> [Procedure; 25] {
         [
             Procedure::Recall,
             Procedure::Keyword,
@@ -263,11 +347,20 @@ impl Procedure {
             Procedure::Dismiss,
             Procedure::Consolidate,
             Procedure::Audit,
+            Procedure::Confirm,
+            Procedure::Confirmations,
+            Procedure::Stale,
+            Procedure::AuditVerify,
             Procedure::OrgSetTeam,
             Procedure::OrgAddMember,
             Procedure::OrgRemoveMember,
             Procedure::OrgTeams,
             Procedure::OrgMembers,
+            Procedure::Share,
+            Procedure::Unshare,
+            Procedure::Shares,
+            Procedure::Restrict,
+            Procedure::Restricted,
             Procedure::OrgWhoKnows,
         ]
     }
@@ -1174,7 +1267,7 @@ impl Planner<'_> {
     }
 }
 
-/// Collect `var.id = <constant>` conjuncts.
+/// Collect `var.id = <constant>` and `id(var) = <constant>` conjuncts.
 fn collect_id_hints(e: &Expr, out: &mut Vec<(String, Expr)>) {
     match e {
         Expr::Binary(BinOp::And, a, b) => {
@@ -1183,12 +1276,25 @@ fn collect_id_hints(e: &Expr, out: &mut Vec<(String, Expr)>) {
         }
         Expr::Binary(BinOp::Eq, a, b) => {
             for (l, r) in [(a, b), (b, a)] {
-                if let Expr::Prop(base, key) = l.as_ref() {
-                    if let (Expr::Var(v), "id") = (base.as_ref(), key.as_str()) {
-                        if r.vars().is_empty() {
-                            out.push((v.clone(), r.as_ref().clone()));
-                            return;
-                        }
+                let var = match l.as_ref() {
+                    Expr::Prop(base, key) if key == "id" => match base.as_ref() {
+                        Expr::Var(v) => Some(v),
+                        _ => None,
+                    },
+                    Expr::Func {
+                        name,
+                        distinct: false,
+                        args,
+                    } if name.eq_ignore_ascii_case("id") && args.len() == 1 => match &args[0] {
+                        Expr::Var(v) => Some(v),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(v) = var {
+                    if r.vars().is_empty() {
+                        out.push((v.clone(), r.as_ref().clone()));
+                        return;
                     }
                 }
             }
@@ -1303,6 +1409,17 @@ mod tests {
         assert_eq!(scans, 4);
         let text = plan.explain();
         assert!(text.contains("VertexById"), "{text}");
+        for q in [
+            "MATCH (f) WHERE id(f) = $id RETURN f",
+            "MATCH (f) WHERE $id = id(f) AND f.text = $t RETURN f",
+        ] {
+            let seek = p(q).unwrap().explain();
+            assert!(seek.contains("VertexById"), "{q}: {seek}");
+        }
+        let joined = p("MATCH (f), (g) WHERE id(f) = id(g) RETURN f")
+            .unwrap()
+            .explain();
+        assert!(!joined.contains("VertexById"), "{joined}");
         assert!(text.contains("LabelScan(Fact)"), "{text}");
         assert!(
             text.matches("guard=Visible(principal=alice").count() >= 4,

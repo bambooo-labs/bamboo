@@ -2114,7 +2114,7 @@ async fn admin_console_and_api() {
         j["record"].get("hash").is_none(),
         "the hash is not sent: {j}"
     );
-    let who = json!({"query": "CREATE (f:Fact {text: 'from laptop'}) RETURN f.owner AS owner"});
+    let who = json!({"query": "CREATE (f:Fact {text: 'from laptop'}) RETURN f.owner AS owner, f.updated_by AS by"});
     let (s, j) = http(
         &app,
         "POST",
@@ -2124,9 +2124,21 @@ async fn admin_console_and_api() {
         &[],
     )
     .await;
-    assert_eq!((s, &j["rows"]), (200, &json!([["alex"]])), "{j}");
+    assert_eq!(
+        (s, &j["rows"]),
+        (200, &json!([["alex", "alex"]])),
+        "the token's principal is the memory's owner and its last editor: {j}"
+    );
 
     let (_, j) = http(&app, "GET", "/v1/admin/tokens", Some(&admin), None, &[]).await;
+    assert!(
+        j["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t.get("owner").is_some()),
+        "each token says who made it: {j}"
+    );
     let names: Vec<&str> = j["tokens"]
         .as_array()
         .unwrap()
@@ -2242,4 +2254,108 @@ async fn admin_tokens_need_a_token_store() {
         "{j}"
     );
     engine.close().await.unwrap();
+}
+
+/// `/v1/remember` and MCP `remember` without a visibility: private, or
+/// company-wide in organisation mode for writers who may publish there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remember_default_visibility_follows_organisation_mode() {
+    for org in [false, true] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut c = cfg(&["part-01"]);
+        c.engine.organisation_mode = org;
+        let engine = open_writer_engine(&store, &c, "", &c.engine.partitions).await;
+        let router = Arc::new(Router::new(
+            Some(engine.clone()),
+            Some(store.clone()),
+            c.engine.partitions.clone(),
+            vec![],
+            String::new(),
+        ));
+        let token = |token: &str, principal: &str, company: bool, admin: bool| TokenConfig {
+            token: token.into(),
+            principal: principal.into(),
+            teams: vec![],
+            company,
+            admin,
+            partitions: vec![],
+        };
+        let gw = GatewayConfig {
+            allow_anonymous: false,
+            tokens: vec![
+                token("co-token", "alice", true, false),
+                token("me-token", "bob", false, false),
+                token("admin-token", "root", false, true),
+            ],
+            ..GatewayConfig::default()
+        };
+        let app = app(AppState {
+            svc: router,
+            auth: Arc::new(Authenticator::from_config(&gw)),
+            metrics: Arc::new(Metrics::default()),
+            embedder: None,
+            oauth: None,
+            oidc: None,
+            info: Default::default(),
+        });
+        let rest = |tok: &'static str, body: J| {
+            let app = app.clone();
+            async move {
+                let (s, j) = http(&app, "POST", "/v1/remember", Some(tok), Some(body), &[]).await;
+                assert_eq!(s, 200, "{j}");
+            }
+        };
+        rest(
+            "co-token",
+            json!({"text": "rest by alice", "about": ["ci"]}),
+        )
+        .await;
+        rest("me-token", json!({"text": "rest by bob"})).await;
+        rest(
+            "co-token",
+            json!({"text": "rest by alice, private", "visibility": "private"}),
+        )
+        .await;
+        let mcp = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "remember", "arguments": {"text": "mcp by alice"}}});
+        let (s, j) = http(&app, "POST", "/mcp", Some("co-token"), Some(mcp), &[]).await;
+        assert_eq!(s, 200, "{j}");
+
+        let (_, r) = http(
+            &app,
+            "POST",
+            "/v1/cypher",
+            Some("admin-token"),
+            Some(
+                json!({"query": "MATCH (n) WHERE n.text IS NOT NULL OR n.name IS NOT NULL \
+                RETURN coalesce(n.text, n.name) AS what, n.visibility AS vis ORDER BY what"}),
+            ),
+            &[],
+        )
+        .await;
+        let got: Vec<(String, String)> = r["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row[0].as_str().unwrap().into(),
+                    row[1].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        let shared = if org { "company" } else { "private" };
+        let want: Vec<(String, String)> = [
+            ("ci", shared),
+            ("mcp by alice", shared),
+            ("rest by alice", shared),
+            ("rest by alice, private", "private"),
+            ("rest by bob", "private"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        assert_eq!(got, want, "organisation mode {org}");
+        engine.close().await.unwrap();
+    }
 }

@@ -31,7 +31,12 @@ async fn engine() -> Engine {
     .unwrap()
 }
 
-async fn run(e: &Engine, who: &ScopeSet, q: &str, params: &[(&str, Value)]) -> Result<QueryResponse> {
+async fn run(
+    e: &Engine,
+    who: &ScopeSet,
+    q: &str,
+    params: &[(&str, Value)],
+) -> Result<QueryResponse> {
     e.execute(
         who,
         QueryRequest {
@@ -84,12 +89,54 @@ fn cara() -> ScopeSet {
 /// ana, ben and cara write; see the module docs for who can see what.
 async fn seeded() -> Engine {
     let e = engine().await;
-    remember(&e, &ana(), "vault rotates keys nightly", "company", &["vault", "checkout-api"]).await;
-    remember(&e, &ben(), "vault tokens last one hour", "company", &["vault"]).await;
-    remember(&e, &ana(), "vault unseal keys sit with ops", "team:ops", &["vault"]).await;
-    remember(&e, &cara(), "checkout-api pages ops on 504s", "team:ops", &["checkout-api"]).await;
-    remember(&e, &ana(), "vault root token is in my drawer", "private", &["vault"]).await;
-    remember(&e, &ana(), "payroll runs on the 25th", "private", &["payroll"]).await;
+    remember(
+        &e,
+        &ana(),
+        "vault rotates keys nightly",
+        "company",
+        &["vault", "checkout-api"],
+    )
+    .await;
+    remember(
+        &e,
+        &ben(),
+        "vault tokens last one hour",
+        "company",
+        &["vault"],
+    )
+    .await;
+    remember(
+        &e,
+        &ana(),
+        "vault unseal keys sit with ops",
+        "team:ops",
+        &["vault"],
+    )
+    .await;
+    remember(
+        &e,
+        &cara(),
+        "checkout-api pages ops on 504s",
+        "team:ops",
+        &["checkout-api"],
+    )
+    .await;
+    remember(
+        &e,
+        &ana(),
+        "vault root token is in my drawer",
+        "private",
+        &["vault"],
+    )
+    .await;
+    remember(
+        &e,
+        &ana(),
+        "payroll runs on the 25th",
+        "private",
+        &["payroll"],
+    )
+    .await;
     e
 }
 
@@ -172,7 +219,9 @@ async fn who_knows_counts_only_what_the_caller_can_see() {
         ])
     );
     // An administrator sees everything, like any other read.
-    let all = who_knows(&e, &ScopeSet::admin("root"), "", &[]).await.unwrap();
+    let all = who_knows(&e, &ScopeSet::admin("root"), "", &[])
+        .await
+        .unwrap();
     assert_eq!(all, who_knows(&e, &ana(), "", &[]).await.unwrap());
 }
 
@@ -203,15 +252,19 @@ async fn who_knows_filters_and_limits() {
         ])
     );
     // ben cannot reach the ops team's memories by naming the team.
-    assert!(who_knows(&e, &ben(), "$o", &[("o", m(&[("team", s("ops"))]))])
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        who_knows(&e, &ben(), "$o", &[("o", m(&[("team", s("ops"))]))])
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // Nor ana's private subject by naming it.
-    assert!(who_knows(&e, &ben(), "$o", &[("o", m(&[("subject", s("payroll"))]))])
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        who_knows(&e, &ben(), "$o", &[("o", m(&[("subject", s("payroll"))]))])
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         who_knows(&e, &ana(), "$o", &[("o", m(&[("person", s("ben"))]))])
             .await
@@ -229,8 +282,17 @@ async fn who_knows_filters_and_limits() {
     .unwrap();
     assert_eq!(top.rows, vec![vec![json!("vault"), json!("ana"), json!(3)]]);
     for bad in ["{limit: 0}", "{limit: 5000}", "{colour: 'red'}", "'vault'"] {
-        let r = run(&e, &ana(), &format!("CALL org.whoKnows({bad}) YIELD subject RETURN subject"), &[]).await;
-        assert!(matches!(r, Err(BambooError::InvalidArgument(_))), "{bad}: {r:?}");
+        let r = run(
+            &e,
+            &ana(),
+            &format!("CALL org.whoKnows({bad}) YIELD subject RETURN subject"),
+            &[],
+        )
+        .await;
+        assert!(
+            matches!(r, Err(BambooError::InvalidArgument(_))),
+            "{bad}: {r:?}"
+        );
     }
 }
 
@@ -285,7 +347,13 @@ async fn who_knows_follows_roles() {
     let r = who_knows(&e, &auditor, "", &[]).await;
     assert!(matches!(r, Err(BambooError::Forbidden(_))), "{r:?}");
     // As for every other memory read.
-    let r = run(&e, &auditor, "CALL memory.recall('vault') YIELD id RETURN id", &[]).await;
+    let r = run(
+        &e,
+        &auditor,
+        "CALL memory.recall('vault') YIELD id RETURN id",
+        &[],
+    )
+    .await;
     assert!(matches!(r, Err(BambooError::Forbidden(_))), "{r:?}");
 }
 
@@ -299,10 +367,20 @@ async fn recall_names_the_owner_and_time() {
         .iter()
         .map(|row| (row[0].as_str().unwrap(), row[1].as_str().unwrap()))
         .collect();
-    assert!(got.contains(&("vault rotates keys nightly", "ana")), "{got:?}");
-    assert!(got.contains(&("vault tokens last one hour", "ben")), "{got:?}");
+    assert!(
+        got.contains(&("vault rotates keys nightly", "ana")),
+        "{got:?}"
+    );
+    assert!(
+        got.contains(&("vault tokens last one hour", "ben")),
+        "{got:?}"
+    );
     // ana's private and team memories never reach ben.
-    assert!(got.iter().all(|(t, _)| !t.contains("drawer") && !t.contains("unseal")), "{got:?}");
+    assert!(
+        got.iter()
+            .all(|(t, _)| !t.contains("drawer") && !t.contains("unseal")),
+        "{got:?}"
+    );
     for row in &r.rows {
         let created = row[2].as_str().unwrap();
         let from = row[3].as_str().unwrap();
@@ -316,7 +394,141 @@ async fn recall_names_the_owner_and_time() {
         .iter()
         .any(|row| row[0] == json!("vault root token is in my drawer") && row[1] == json!("ana")));
     // Existing columns are unchanged and still come first in the signature.
-    let cols = bamboo_cypher::Procedure::Recall.columns();
+    let cols = bamboo_cypher::planner::Procedure::Recall.columns();
     assert_eq!(&cols[..4], &["fact", "id", "text", "score"]);
-    assert_eq!(&cols[cols.len() - 2..], &["owner", "created_at"]);
+    assert_eq!(
+        &cols[cols.len() - 6..],
+        &[
+            "owner",
+            "created_at",
+            "updated_by",
+            "updated_at",
+            "confirmations",
+            "contributors"
+        ]
+    );
+}
+
+async fn id_of(e: &Engine, who: &ScopeSet, text: &str) -> String {
+    let r = run(
+        e,
+        who,
+        "MATCH (f:Fact) WHERE f.text = $t RETURN id(f)",
+        &[("t", s(text))],
+    )
+    .await
+    .unwrap();
+    r.rows[0][0].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn who_knows_hides_restricted_and_follows_shares() {
+    let e = seeded().await;
+    // ana restricts her company fact: nobody finds it any more, not even an
+    // administrator, so it leaves every count.
+    let id = id_of(&e, &ana(), "vault rotates keys nightly").await;
+    run(
+        &e,
+        &ana(),
+        "CALL memory.restrict($id) YIELD changed RETURN changed",
+        &[("id", s(&id))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        who_knows(&e, &ben(), "", &[]).await.unwrap(),
+        rows(&[("vault", "person", "ben", 1)])
+    );
+    let admin = who_knows(&e, &ScopeSet::admin("root"), "", &[])
+        .await
+        .unwrap();
+    assert!(
+        !admin.iter().any(|r| r.0 == "checkout-api" && r.2 == "ana"),
+        "{admin:?}"
+    );
+
+    // A private memory shared with ben counts for ben once the share exists,
+    // and still not for cara.
+    let secret = id_of(&e, &ana(), "payroll runs on the 25th").await;
+    run(
+        &e,
+        &ana(),
+        "CALL memory.share($id, 'ben') YIELD changed RETURN changed",
+        &[("id", s(&secret))],
+    )
+    .await
+    .unwrap();
+    // The private `payroll` subject itself stays hidden from ben, so the
+    // shared memory is not attributed to a subject he cannot see.
+    assert!(!who_knows(&e, &ben(), "", &[])
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.0 == "payroll"));
+    assert!(!who_knows(&e, &cara(), "", &[])
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.0 == "payroll"));
+}
+
+#[tokio::test]
+async fn shared_memory_about_a_visible_subject_counts_only_for_the_reader() {
+    let e = seeded().await;
+    // ana's private vault fact is linked to the company `vault` subject.
+    let id = id_of(&e, &ana(), "vault root token is in my drawer").await;
+    run(
+        &e,
+        &ana(),
+        "CALL memory.share($id, 'ben') YIELD changed RETURN changed",
+        &[("id", s(&id))],
+    )
+    .await
+    .unwrap();
+    // Shares are read by the engine for every statement.
+    let got = who_knows(&e, &ben(), "", &[]).await.unwrap();
+    assert!(
+        got.contains(&("vault".into(), "person".into(), "ana".into(), 2)),
+        "{got:?}"
+    );
+    // cara (who shares ops with ana) still counts ana's vault facts as 2:
+    // the company and the ops one, never the private one shared with ben.
+    let got = who_knows(&e, &cara(), "", &[]).await.unwrap();
+    assert!(
+        got.contains(&("vault".into(), "person".into(), "ana".into(), 2)),
+        "{got:?}"
+    );
+}
+
+#[tokio::test]
+async fn recall_names_who_confirmed_and_hides_the_rest() {
+    let e = seeded().await;
+    let id = id_of(&e, &ana(), "vault rotates keys nightly").await;
+    run(
+        &e,
+        &cara(),
+        "CALL memory.confirm($id) YIELD confirmations RETURN confirmations",
+        &[("id", s(&id))],
+    )
+    .await
+    .unwrap();
+    let q = "CALL memory.recall('vault rotates keys', null, {}) YIELD id, owner, updated_by, updated_at, confirmations, contributors RETURN id, owner, updated_by, updated_at, confirmations, contributors";
+    let r = run(&e, &ben(), q, &[]).await.unwrap();
+    let row = r.rows.iter().find(|row| row[0] == json!(id)).unwrap();
+    assert_eq!(row[1], json!("ana"));
+    assert_eq!(row[2], json!("ana"));
+    assert!(row[3].as_str().unwrap().ends_with('Z'));
+    assert_eq!(row[4], json!(2));
+    assert_eq!(row[5], json!(["ana", "cara"]));
+    // Restricted: recall no longer returns it at all, so no attribution leaks.
+    run(
+        &e,
+        &ana(),
+        "CALL memory.restrict($id) YIELD changed RETURN changed",
+        &[("id", s(&id))],
+    )
+    .await
+    .unwrap();
+    let r = run(&e, &ben(), q, &[]).await.unwrap();
+    assert!(r.rows.iter().all(|row| row[0] != json!(id)));
 }
