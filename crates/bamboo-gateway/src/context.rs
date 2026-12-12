@@ -57,6 +57,19 @@ const COLUMNS: [&str; 16] = [
     "contributors",
 ];
 
+/// How many of [`COLUMNS`] every reader yields; the rest came with
+/// attribution.
+const LEGACY_COLUMNS: usize = 10;
+
+/// Did an older reader refuse one of the attribution columns?
+fn older_reader(e: &BambooError) -> bool {
+    let m = e.to_string();
+    m.contains("memory.recall does not yield")
+        && COLUMNS[LEGACY_COLUMNS..]
+            .iter()
+            .any(|c| m.contains(&format!("`{c}`")))
+}
+
 /// A prompt-ready recall request.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecallCall {
@@ -179,24 +192,31 @@ pub async fn recall_named(
         },
     );
     params.insert("o".to_string(), Value::Map(opts));
-    let cols = COLUMNS.join(", ");
-    let resp = svc
-        .execute(
-            caller,
-            CypherCall {
-                query: format!("CALL memory.recall($q, $v, $o) YIELD {cols} RETURN {cols}"),
-                params,
-                partitions: call.partitions,
-                idempotency_key: None,
-                temporal: match as_of {
-                    Some(t) => TemporalFilter::AsOf(t),
-                    None => TemporalFilter::Current,
-                },
-                min_seq: call.min_seq,
-                server_vectors: false,
+    let call_with = |cols: &[&str]| {
+        let cols = cols.join(", ");
+        CypherCall {
+            query: format!("CALL memory.recall($q, $v, $o) YIELD {cols} RETURN {cols}"),
+            params: params.clone(),
+            partitions: call.partitions.clone(),
+            idempotency_key: None,
+            temporal: match as_of {
+                Some(t) => TemporalFilter::AsOf(t),
+                None => TemporalFilter::Current,
             },
-        )
-        .await?;
+            min_seq: call.min_seq,
+            server_vectors: false,
+        }
+    };
+    let resp = match svc.execute(caller, call_with(&COLUMNS)).await {
+        // A reader from before the attribution columns (gateways may be
+        // upgraded first): ask again for what it has; the facts then carry
+        // no attribution.
+        Err(e) if older_reader(&e) => {
+            svc.execute(caller, call_with(&COLUMNS[..LEGACY_COLUMNS]))
+                .await?
+        }
+        r => r?,
+    };
 
     let mut facts = Vec::with_capacity(resp.rows.len());
     for row in &resp.rows {
@@ -664,6 +684,85 @@ mod tests {
         assert_eq!(facts[0].owner_name.as_deref(), Some("Ana Lima"));
         assert_eq!(facts[0].name("bot"), "bot");
         assert_eq!(facts[0].names.len(), 1);
+    }
+
+    /// A reader from before the attribution columns.
+    struct OldReader(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl QueryService for OldReader {
+        async fn execute(
+            &self,
+            _: &Caller,
+            c: CypherCall,
+        ) -> Result<crate::service::GatewayResponse> {
+            self.0.lock().unwrap().push(c.query.clone());
+            let old = &COLUMNS[..LEGACY_COLUMNS];
+            if let Some(extra) = COLUMNS[LEGACY_COLUMNS..].iter().find(|x| {
+                c.query.contains(&format!(" {x},")) || c.query.contains(&format!(" {x} "))
+            }) {
+                return Err(BambooError::Plan(format!(
+                    "memory.recall does not yield `{extra}` (available: {old:?})"
+                )));
+            }
+            Ok(crate::service::GatewayResponse {
+                columns: old.iter().map(|c| c.to_string()).collect(),
+                rows: vec![vec![
+                    serde_json::json!("abc"),
+                    serde_json::json!("vault rotates keys"),
+                    serde_json::json!(0.5),
+                    serde_json::json!("2026-01-01T00:00:00Z"),
+                    serde_json::Value::Null,
+                    serde_json::json!(1.0),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                    serde_json::json!(["bm25"]),
+                    serde_json::json!(4),
+                ]],
+                partitions: vec![],
+                stats: Default::default(),
+                deduplicated: false,
+                writes: false,
+                restricted: vec![],
+            })
+        }
+        async fn health(&self) -> crate::service::HealthInfo {
+            crate::service::HealthInfo {
+                status: "ok".into(),
+                role: "test".into(),
+                partitions: vec![],
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_reader_still_answers() {
+        let svc = OldReader(Default::default());
+        let caller = Caller {
+            scope: bamboo_core::ScopeSet::new("ben"),
+            partitions: None,
+        };
+        let call = RecallCall {
+            query: "vault".into(),
+            ..RecallCall::default()
+        };
+        let r = recall(&svc, &caller, call).await.unwrap();
+        assert_eq!(r.facts.len(), 1);
+        assert_eq!(
+            (r.facts[0].owner.as_str(), r.facts[0].confirmations),
+            ("", 0)
+        );
+        assert!(r.context.contains("\n    2026-01-01\n"), "{}", r.context);
+        let asked = svc.0.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[0].contains("owner") && !asked[1].contains("owner"));
+        // Other errors are not retried.
+        assert!(!older_reader(&BambooError::Plan(
+            "x does not yield `owner`".into()
+        )));
+        assert!(!older_reader(&BambooError::Plan(
+            "memory.recall does not yield `bogus`".into()
+        )));
     }
 
     #[test]

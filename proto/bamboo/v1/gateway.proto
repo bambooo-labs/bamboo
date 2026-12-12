@@ -119,6 +119,8 @@ message RecallFact {
   // People who stated or confirmed it, owner first, as far as the caller may know.
   uint32 confirmations = 17;
   repeated string contributors = 18;
+  // Display names the gateway knows for the people above: principal -> name.
+  map<string, string> names = 19;
 }
 
 message RecallResponse {

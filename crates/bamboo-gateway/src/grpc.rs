@@ -160,6 +160,7 @@ fn recall_response(r: crate::context::RecallContext) -> pb::RecallResponse {
                 updated_at: f.updated_at,
                 confirmations: u32::try_from(f.confirmations).unwrap_or(u32::MAX),
                 contributors: f.contributors,
+                names: f.names.into_iter().collect(),
             })
             .collect(),
         partitions: r

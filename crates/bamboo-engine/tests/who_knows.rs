@@ -15,7 +15,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 async fn engine() -> Engine {
-    let cfg = BambooConfig::in_memory();
+    engine_with(|_| {}).await
+}
+
+async fn engine_with(f: impl FnOnce(&mut BambooConfig)) -> Engine {
+    let mut cfg = BambooConfig::in_memory();
+    f(&mut cfg);
     Engine::open_writers(
         Arc::new(slatedb::object_store::memory::InMemory::new()),
         &cfg,
@@ -236,10 +241,21 @@ async fn who_knows_filters_and_limits() {
                 .collect::<BTreeMap<_, _>>(),
         )
     };
-    let by_subject = who_knows(&e, &ana(), "$o", &[("o", m(&[("subject", s("VAU"))]))])
+    let by_subject = who_knows(&e, &ana(), "$o", &[("o", m(&[("match", s("VAU"))]))])
         .await
         .unwrap();
     assert!(by_subject.iter().all(|r| r.0 == "vault") && by_subject.len() == 3);
+    // `subject` is the exact name, found through the name index.
+    let exact = who_knows(&e, &ana(), "$o", &[("o", m(&[("subject", s("vault"))]))])
+        .await
+        .unwrap();
+    assert_eq!(exact, by_subject);
+    assert!(
+        who_knows(&e, &ana(), "$o", &[("o", m(&[("subject", s("VAU"))]))])
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         who_knows(&e, &ana(), "$o", &[("o", m(&[("team", s("ops"))]))])
             .await
@@ -531,4 +547,147 @@ async fn recall_names_who_confirmed_and_hides_the_rest() {
     .unwrap();
     let r = run(&e, &ben(), q, &[]).await.unwrap();
     assert!(r.rows.iter().all(|row| row[0] != json!(id)));
+}
+
+fn kv(e: &Engine) -> Arc<slatedb::Db> {
+    e.handle("part-01").unwrap().writer.clone().unwrap().db()
+}
+
+#[tokio::test]
+async fn caps_read_newest_first_and_say_so() {
+    use bamboo_core::model::TemporalFilter;
+    use bamboo_engine::whoknows::{who_knows as wk, Caps, WhoKnowsOptions};
+    let e = seeded().await;
+    // Many older subjects nobody can see: a subject created after them is
+    // still found by name, and newest first.
+    for i in 0..40 {
+        remember(
+            &e,
+            &ben(),
+            &format!("note {i}"),
+            "private",
+            &[&format!("old-{i}")],
+        )
+        .await;
+    }
+    remember(
+        &e,
+        &ana(),
+        "kafka lag alert at 5 minutes",
+        "company",
+        &["kafka"],
+    )
+    .await;
+    let db = kv(&e);
+    let opts = |caps: Caps| WhoKnowsOptions {
+        caps,
+        ..WhoKnowsOptions::default()
+    };
+    let all = wk(
+        &*db,
+        &cara(),
+        TemporalFilter::Current,
+        &opts(Caps::default()),
+    )
+    .await
+    .unwrap();
+    assert!(!all.truncated);
+    // Hidden subjects do not use up the subject cap, and the newest comes first.
+    let one = wk(
+        &*db,
+        &cara(),
+        TemporalFilter::Current,
+        &opts(Caps {
+            subjects: 1,
+            ..Caps::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(one.truncated);
+    assert_eq!(one.rows.len(), 1);
+    assert_eq!(one.rows[0].subject, "kafka");
+    // Listing only the newest ids still finds the newest subject.
+    let ids = wk(
+        &*db,
+        &cara(),
+        TemporalFilter::Current,
+        &opts(Caps {
+            ids: 1,
+            ..Caps::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(ids.truncated);
+    assert_eq!(ids.rows[0].subject, "kafka");
+    // Link caps are reported too.
+    for caps in [
+        Caps {
+            links_per_subject: 1,
+            ..Caps::default()
+        },
+        Caps {
+            links: 1,
+            ..Caps::default()
+        },
+    ] {
+        assert!(
+            wk(&*db, &ana(), TemporalFilter::Current, &opts(caps))
+                .await
+                .unwrap()
+                .truncated
+        );
+    }
+    // By name, through the index, whatever the id caps.
+    let named = wk(
+        &*db,
+        &cara(),
+        TemporalFilter::Current,
+        &WhoKnowsOptions {
+            subject: Some("kafka".into()),
+            caps: Caps {
+                ids: 1,
+                subjects: 1,
+                ..Caps::default()
+            },
+            ..WhoKnowsOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((named.rows.len(), named.truncated), (1, false));
+    // The flag is a column on every row.
+    let r = run(
+        &e,
+        &cara(),
+        "CALL org.whoKnows() YIELD subject, truncated RETURN DISTINCT truncated",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.rows, vec![vec![json!(false)]]);
+}
+
+#[tokio::test]
+async fn who_knows_counts_against_the_scan_budget() {
+    let e = engine_with(|c| c.engine.limits.max_scanned_keys = 20).await;
+    for i in 0..10 {
+        remember(
+            &e,
+            &ana(),
+            &format!("fact {i}"),
+            "company",
+            &[&format!("s{i}")],
+        )
+        .await;
+    }
+    let r = run(
+        &e,
+        &ana(),
+        "CALL org.whoKnows() YIELD subject RETURN subject",
+        &[],
+    )
+    .await;
+    assert!(matches!(r, Err(BambooError::ResourceLimit(_))), "{r:?}");
 }

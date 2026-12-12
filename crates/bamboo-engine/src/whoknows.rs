@@ -11,29 +11,53 @@
 //! time filter excludes are skipped before anything is counted, so a hidden
 //! memory changes no count and adds no row.
 //!
-//! Cost is bounded: at most [`MAX_SUBJECTS_SCANNED`] entities are read
-//! (in id order, oldest first), at most [`MAX_HOPS_PER_VERTEX`] `ABOUT`
-//! links per entity and at most [`MAX_FACTS_SCANNED`] links in all, on top
-//! of the statement's own scan budget.
+//! Subjects are found by exact name through the `entity_name` index
+//! (`subject`), or by reading `:Entity` ids newest first (all subjects, or
+//! those whose name contains `match`). Cost is bounded by [`Caps`]; when a
+//! cap stops the reading early the result says so (`truncated`), and every
+//! read counts against the statement's scan budget.
 
-use crate::graph::{get_vertex, hops, label_scan, Direction};
+use crate::graph::{get_vertex, hops, pi_seek, Direction};
 use crate::kv::KvRead;
-use crate::recall::{ENTITY_LABEL, FACT_LABEL, MAX_HOPS_PER_VERTEX};
+use crate::recall::{ENTITY_LABEL, FACT_LABEL};
 use bamboo_core::error::{BambooError, Result};
+use bamboo_core::keys::{label_prefix, Key};
 use bamboo_core::model::{Micros, TemporalFilter, Value, VertexRecord, Visibility};
 use bamboo_core::{ObjectId, ScopeSet};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Relationship from a fact to a subject.
 pub const ABOUT: &str = "ABOUT";
-/// Most entities read per call.
-pub const MAX_SUBJECTS_SCANNED: usize = 5_000;
-/// Most fact links examined per call.
-pub const MAX_FACTS_SCANNED: usize = 50_000;
+/// Index of entities by name.
+pub const ENTITY_NAME_INDEX: &str = "entity_name";
 /// Default number of rows.
 pub const DEFAULT_LIMIT: usize = 100;
 /// Most rows per call.
 pub const MAX_LIMIT: usize = 1_000;
+
+/// How much one call may read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Caps {
+    /// `:Entity` ids listed (keys only) when subjects are not named.
+    pub ids: usize,
+    /// Subjects the caller can find that are examined.
+    pub subjects: usize,
+    /// `ABOUT` links read per subject.
+    pub links_per_subject: usize,
+    /// `ABOUT` links read in all.
+    pub links: usize,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Caps {
+            ids: 100_000,
+            subjects: 5_000,
+            links_per_subject: 4_096,
+            links: 50_000,
+        }
+    }
+}
 
 /// Who holds the knowledge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -56,24 +80,30 @@ impl HolderKind {
 /// Filters and limits for [`who_knows`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct WhoKnowsOptions {
-    /// Only subjects whose name contains this (case-insensitive).
+    /// Only the subject with exactly this name (index lookup).
     pub subject: Option<String>,
+    /// Only subjects whose name contains this (case-insensitive).
+    pub matching: Option<String>,
     /// Only memories shared with this team.
     pub team: Option<String>,
     /// Only memories owned by this principal.
     pub person: Option<String>,
     pub limit: usize,
     pub as_of: Option<Micros>,
+    /// Not settable from Cypher.
+    pub caps: Caps,
 }
 
 impl Default for WhoKnowsOptions {
     fn default() -> Self {
         WhoKnowsOptions {
             subject: None,
+            matching: None,
             team: None,
             person: None,
             limit: DEFAULT_LIMIT,
             as_of: None,
+            caps: Caps::default(),
         }
     }
 }
@@ -91,7 +121,7 @@ impl WhoKnowsOptions {
                 )))
             }
         };
-        const KNOWN: [&str; 5] = ["subject", "team", "person", "limit", "as_of"];
+        const KNOWN: [&str; 6] = ["subject", "match", "team", "person", "limit", "as_of"];
         if let Some(bad) = m.keys().find(|k| !KNOWN.contains(&k.as_str())) {
             return Err(BambooError::InvalidArgument(format!(
                 "unknown org.whoKnows option `{bad}`"
@@ -124,10 +154,12 @@ impl WhoKnowsOptions {
         };
         Ok(WhoKnowsOptions {
             subject: text("subject")?,
+            matching: text("match")?,
             team: text("team")?,
             person: text("person")?,
             limit,
             as_of,
+            caps: Caps::default(),
         })
     }
 }
@@ -144,43 +176,108 @@ pub struct WhoKnowsRow {
     pub latest: Micros,
 }
 
-/// Aggregate who knows what over what `scope` can see under `temporal`.
+/// The rows, and whether a cap stopped the reading early (the counts may
+/// then be low, and some subjects missing).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WhoKnows {
+    pub rows: Vec<WhoKnowsRow>,
+    pub truncated: bool,
+}
+
+/// Keys listed per page when looking for the newest entities.
+const PAGE: usize = 1_024;
+
+/// The newest `cap` `:Entity` ids, newest first, and whether there were
+/// more. UUIDv7 ids sort oldest first and the store reads forwards only, so
+/// every id is listed (keys only, counted against the scan budget) and the
+/// last `cap` are kept.
+async fn newest_entities(kv: &dyn KvRead, cap: usize) -> Result<(Vec<ObjectId>, bool)> {
+    let prefix = label_prefix(ENTITY_LABEL)?;
+    let mut keep: std::collections::VecDeque<ObjectId> = std::collections::VecDeque::new();
+    let mut more = false;
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page = kv.scan_range(&prefix, after.as_deref(), PAGE).await?;
+        for (k, _) in &page {
+            if let Key::Label { id, .. } = Key::decode(k)? {
+                keep.push_back(id);
+                if keep.len() > cap {
+                    keep.pop_front();
+                    more = true;
+                }
+            }
+        }
+        if page.len() < PAGE {
+            break;
+        }
+        after = page.last().map(|(k, _)| k.to_vec());
+    }
+    Ok((keep.into_iter().rev().collect(), more))
+}
+
+/// Aggregate who knows what over what `scope` can find under `temporal`.
 pub async fn who_knows(
     kv: &dyn KvRead,
     scope: &ScopeSet,
     temporal: TemporalFilter,
     opts: &WhoKnowsOptions,
-) -> Result<Vec<WhoKnowsRow>> {
+) -> Result<WhoKnows> {
     let now = bamboo_core::model::now_micros();
+    let caps = opts.caps;
     // `can_find`: what a scan may return to this caller. Restricted
     // memories are never found, and memories shared with someone else stay
     // hidden; memories shared with the caller count.
     let visible =
         |v: &VertexRecord| scope.can_find(v) && temporal.admits(v.valid_from, v.valid_to, now);
-    let needle = opts.subject.as_deref().map(str::to_lowercase);
+    let mut truncated = false;
+    let ids: Vec<ObjectId> = match &opts.subject {
+        Some(name) => {
+            pi_seek(
+                kv,
+                ENTITY_NAME_INDEX,
+                &Value::String(name.clone()),
+                caps.ids,
+            )
+            .await?
+        }
+        None => {
+            let (ids, more) = newest_entities(kv, caps.ids).await?;
+            truncated |= more;
+            ids
+        }
+    };
+    let needle = opts.matching.as_deref().map(str::to_lowercase);
     let about = [ABOUT.to_string()];
     let mut facts: HashMap<ObjectId, Option<VertexRecord>> = HashMap::new();
     let mut counted: HashSet<(String, ObjectId)> = HashSet::new();
     let mut agg: HashMap<(String, HolderKind, String), (u64, Micros)> = HashMap::new();
-    let mut examined = 0usize;
-    'entities: for eid in label_scan(kv, ENTITY_LABEL, MAX_SUBJECTS_SCANNED).await? {
+    let (mut subjects, mut links) = (0usize, 0usize);
+    'entities: for eid in ids {
         let Some(e) = get_vertex(kv, &eid).await?.filter(|e| visible(e)) else {
             continue;
         };
         let Some(Value::String(name)) = e.properties.get("name") else {
             continue;
         };
-        if needle
-            .as_deref()
-            .is_some_and(|n| !name.to_lowercase().contains(n))
+        if opts.subject.as_deref().is_some_and(|s| s != name)
+            || needle
+                .as_deref()
+                .is_some_and(|n| !name.to_lowercase().contains(n))
         {
             continue;
         }
-        for h in hops(kv, &eid, Direction::In, &about, MAX_HOPS_PER_VERTEX).await? {
-            if examined >= MAX_FACTS_SCANNED {
-                break 'entities;
-            }
-            examined += 1;
+        if subjects >= caps.subjects {
+            truncated = true;
+            break;
+        }
+        subjects += 1;
+        let per = caps.links_per_subject.min(caps.links - links);
+        let adj = hops(kv, &eid, Direction::In, &about, per.saturating_add(1)).await?;
+        if adj.len() > per {
+            truncated = true;
+        }
+        for h in adj.into_iter().take(per) {
+            links += 1;
             if !temporal.admits(h.header.valid_from, h.header.valid_to, now) {
                 continue;
             }
@@ -219,6 +316,10 @@ pub async fn who_knows(
                 credit(HolderKind::Team, t);
             }
         }
+        if links >= caps.links {
+            truncated = true;
+            break 'entities;
+        }
     }
     let mut rows: Vec<WhoKnowsRow> = agg
         .into_iter()
@@ -239,7 +340,7 @@ pub async fn who_knows(
             .then(a.holder.cmp(&b.holder))
     });
     rows.truncate(opts.limit);
-    Ok(rows)
+    Ok(WhoKnows { rows, truncated })
 }
 
 /// Map form of a row (for tests and JSON).
@@ -279,6 +380,7 @@ mod tests {
         );
         let o = WhoKnowsOptions::from_value(&map(&[
             ("subject", Value::String(" vault ".into())),
+            ("match", Value::String("VA".into())),
             ("team", Value::String("ops".into())),
             ("person", Value::String("".into())),
             ("limit", Value::Int(5)),
@@ -286,6 +388,7 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(o.subject.as_deref(), Some("vault"));
+        assert_eq!(o.matching.as_deref(), Some("VA"));
         assert_eq!(o.team.as_deref(), Some("ops"));
         assert_eq!(o.person, None);
         assert_eq!((o.limit, o.as_of), (5, Some(7)));

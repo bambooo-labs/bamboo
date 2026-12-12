@@ -1464,7 +1464,13 @@ impl<'a> Executor<'a> {
                 .map(|e| self.eval(e, &r))
                 .collect::<Result<Vec<_>>>()?;
             let results: Vec<BTreeMap<&'static str, RtValue>> = match proc {
-                Procedure::Recall => self.call_recall(&a, guard).await?,
+                Procedure::Recall => {
+                    // Confirmations cost a scan per fact: only when asked for.
+                    let people = yields
+                        .iter()
+                        .any(|(c, _)| c == "confirmations" || c == "contributors");
+                    self.call_recall(&a, guard, people).await?
+                }
                 Procedure::Keyword | Procedure::Vector => self.call_single(proc, &a, guard).await?,
                 Procedure::Invalidate => self.call_invalidate(&a, guard).await?,
                 Procedure::Suggest
@@ -1539,6 +1545,7 @@ impl<'a> Executor<'a> {
         &mut self,
         a: &[RtValue],
         guard: &Guard,
+        people: bool,
     ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
         let text = match a.first() {
             Some(RtValue::Str(s)) => s.clone(),
@@ -1585,7 +1592,13 @@ impl<'a> Executor<'a> {
         let mut rows = Vec::with_capacity(res.hits.len());
         for h in res.hits {
             // Who stated or confirmed it, as far as this reader may learn.
-            let people = crate::confirm::contributors(&kv, &h.record, Some(&guard.scope)).await?;
+            // Reads go through `kv`, so they count against the scan budget.
+            let people = match people {
+                true => {
+                    Some(crate::confirm::contributors(&kv, &h.record, Some(&guard.scope)).await?)
+                }
+                false => None,
+            };
             rows.push({
                 let via = RtValue::List(
                     h.via()
@@ -1641,19 +1654,21 @@ impl<'a> Executor<'a> {
                             .unwrap_or_else(|| format_micros(h.record.created_at)),
                     ),
                 );
-                m.insert(
-                    "confirmations",
-                    RtValue::Int(i64::try_from(people.len()).unwrap_or(i64::MAX)),
-                );
-                m.insert(
-                    "contributors",
-                    RtValue::List(
-                        people
-                            .into_iter()
-                            .map(|c| RtValue::Str(c.principal))
-                            .collect(),
-                    ),
-                );
+                if let Some(people) = people {
+                    m.insert(
+                        "confirmations",
+                        RtValue::Int(i64::try_from(people.len()).unwrap_or(i64::MAX)),
+                    );
+                    m.insert(
+                        "contributors",
+                        RtValue::List(
+                            people
+                                .into_iter()
+                                .map(|c| RtValue::Str(c.principal))
+                                .collect(),
+                        ),
+                    );
+                }
                 m.insert("fact", RtValue::Node(Arc::new(h.record)));
                 m
             });
@@ -2222,8 +2237,10 @@ impl<'a> Executor<'a> {
         let opts = WhoKnowsOptions::from_value(&val)?;
         let temporal = self.temporal_for(guard, opts.as_of);
         let kv = self.kv();
-        Ok(who_knows(&kv, &guard.scope, temporal, &opts)
-            .await?
+        let found = who_knows(&kv, &guard.scope, temporal, &opts).await?;
+        let truncated = found.truncated;
+        Ok(found
+            .rows
             .into_iter()
             .map(|r| {
                 BTreeMap::from([
@@ -2235,6 +2252,7 @@ impl<'a> Executor<'a> {
                         RtValue::Int(i64::try_from(r.facts).unwrap_or(i64::MAX)),
                     ),
                     ("latest", RtValue::Str(format_micros(r.latest))),
+                    ("truncated", RtValue::Bool(truncated)),
                 ])
             })
             .collect())

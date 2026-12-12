@@ -2557,20 +2557,22 @@ async function viewKnows(main, params) {
 
   async function run() {
     const o = { limit: Number(limit.value) };
-    if (subject.value.trim()) o.subject = subject.value.trim();
+    if (subject.value.trim()) o.match = subject.value.trim();
     if (team.value.trim()) o.team = team.value.trim();
     if (person.value.trim()) o.person = person.value.trim();
     const q = new URLSearchParams();
-    for (const k of ['subject', 'team', 'person']) if (o[k]) q.set(k, o[k]);
+    if (o.match) q.set('subject', o.match);
+    for (const k of ['team', 'person']) if (o[k]) q.set(k, o[k]);
     if (o.limit !== 250) q.set('limit', o.limit);
     window.history.replaceState(null, '', '#/knows' + (q.toString() ? '?' + q : ''));
     fill(results, loading());
     try {
-      const r = await cypher('CALL org.whoKnows($o) YIELD subject, holder, kind, facts, latest RETURN subject, holder, kind, facts, latest', { o });
+      const r = await cypher('CALL org.whoKnows($o) YIELD subject, holder, kind, facts, latest, truncated RETURN subject, holder, kind, facts, latest, truncated', { o });
       fill(results, knowsGrid(mergeKnows(r.objs)));
       const n = new Set(r.objs.map(x => x.subject)).size;
       const who = new Set(r.objs.map(x => x.kind + ':' + x.holder)).size;
-      fill(summary, r.objs.length ? `${num(n)} subjects · ${num(who)} people and teams` : '');
+      fill(summary, r.objs.length ? `${num(n)} subjects · ${num(who)} people and teams` : '',
+        r.objs.some(x => x.truncated) ? h('span', { class: 'badge warn', title: 'Bamboo stopped reading at its limits; counts may be low. Filter by subject to see one in full.' }, 'partial') : null);
     } catch (e) { fill(results, errorBox(e)); }
   }
 

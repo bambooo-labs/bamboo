@@ -304,7 +304,9 @@ impl Procedure {
             Procedure::Shares => &["id", "owner", "visibility", "restricted", "shares"],
             Procedure::Restrict => &["id", "restricted", "changed"],
             Procedure::Restricted => &["id", "owner", "visibility", "shares"],
-            Procedure::OrgWhoKnows => &["subject", "holder", "kind", "facts", "latest"],
+            Procedure::OrgWhoKnows => {
+                &["subject", "holder", "kind", "facts", "latest", "truncated"]
+            }
         }
     }
 
