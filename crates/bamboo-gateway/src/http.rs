@@ -293,7 +293,7 @@ async fn recall(
         if let Some(p) = body.partition {
             partitions.push(p);
         }
-        crate::context::recall(
+        crate::context::recall_named(
             st.svc.as_ref(),
             &caller,
             crate::context::RecallCall {
@@ -306,6 +306,7 @@ async fn recall(
                 as_of: body.as_of,
                 min_seq: body.min_seq,
             },
+            st.auth.user_store(),
         )
         .await
     }
@@ -531,7 +532,15 @@ async fn mcp(
                 .into_response()
         }
     };
-    match crate::mcp::handle(st.svc.as_ref(), st.embedder.as_deref(), &caller, msg).await {
+    match crate::mcp::handle(
+        st.svc.as_ref(),
+        st.embedder.as_deref(),
+        st.auth.user_store(),
+        &caller,
+        msg,
+    )
+    .await
+    {
         Some(r) => (StatusCode::OK, Json(r)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }

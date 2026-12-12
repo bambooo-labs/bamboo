@@ -107,6 +107,19 @@ class ClientTest(unittest.TestCase):
         r = self.client.recall("why?", k=3, partitions=["*"])
         self.assertEqual(str(r), "<memory ...>")
         self.assertEqual(r.facts[0].entities, ["checkout-api"])
+        # A fact from an older server has no attribution fields.
+        self.assertEqual((r.facts[0].owner, r.facts[0].confirmations), ("", 0))
+        named = dict(FACT, owner="ana", owner_name="Ana Lima", confirmations=2,
+                     contributors=["ana", "cara"], names={"ana": "Ana Lima"})
+        self.mock.replies = [(200, {"context": "", "facts": [named], "tokens": 1, "partitions": []})]
+        f = self.client.recall("why?").facts[0]
+        self.assertEqual((f.owner_name, f.contributors, f.names["ana"]), ("Ana Lima", ["ana", "cara"], "Ana Lima"))
+        self.mock.replies = [
+            (200, {"context": "<memory ...>", "facts": [FACT], "tokens": 40, "partitions": [{"partition": "part-01", "seq": 3}]}),
+            (200, "<memory query=\"q\">\n</memory>"),
+        ]
+        self.mock.requests.clear()
+        r = self.client.recall("why?", k=3, partitions=["*"])
         self.assertEqual(self.mock.requests[0]["json"], {"query": "why?", "k": 3, "partitions": ["*"]})
         text = self.client.context("q", k=2)
         self.assertTrue(text.startswith("<memory"))

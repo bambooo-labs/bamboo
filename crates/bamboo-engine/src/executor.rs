@@ -1464,7 +1464,13 @@ impl<'a> Executor<'a> {
                 .map(|e| self.eval(e, &r))
                 .collect::<Result<Vec<_>>>()?;
             let results: Vec<BTreeMap<&'static str, RtValue>> = match proc {
-                Procedure::Recall => self.call_recall(&a, guard).await?,
+                Procedure::Recall => {
+                    // Confirmations cost a scan per fact: only when asked for.
+                    let people = yields
+                        .iter()
+                        .any(|(c, _)| c == "confirmations" || c == "contributors");
+                    self.call_recall(&a, guard, people).await?
+                }
                 Procedure::Keyword | Procedure::Vector => self.call_single(proc, &a, guard).await?,
                 Procedure::Invalidate => self.call_invalidate(&a, guard).await?,
                 Procedure::Suggest
@@ -1487,6 +1493,7 @@ impl<'a> Executor<'a> {
                 | Procedure::Shares
                 | Procedure::Restrict
                 | Procedure::Restricted => self.call_share(proc, &a, guard).await?,
+                Procedure::OrgWhoKnows => self.call_who_knows(&a, guard).await?,
             };
             for res in results {
                 let mut nr = r.clone();
@@ -1538,6 +1545,7 @@ impl<'a> Executor<'a> {
         &mut self,
         a: &[RtValue],
         guard: &Guard,
+        people: bool,
     ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
         let text = match a.first() {
             Some(RtValue::Str(s)) => s.clone(),
@@ -1581,10 +1589,17 @@ impl<'a> Executor<'a> {
             &self.budget,
         )
         .await?;
-        Ok(res
-            .hits
-            .into_iter()
-            .map(|h| {
+        let mut rows = Vec::with_capacity(res.hits.len());
+        for h in res.hits {
+            // Who stated or confirmed it, as far as this reader may learn.
+            // Reads go through `kv`, so they count against the scan budget.
+            let people = match people {
+                true => {
+                    Some(crate::confirm::contributors(&kv, &h.record, Some(&guard.scope)).await?)
+                }
+                false => None,
+            };
+            rows.push({
                 let via = RtValue::List(
                     h.via()
                         .into_iter()
@@ -1617,10 +1632,48 @@ impl<'a> Executor<'a> {
                         .unwrap_or(RtValue::Null),
                 );
                 m.insert("confidence", RtValue::Float(h.record.confidence));
+                m.insert("owner", RtValue::Str(h.record.owner.clone()));
+                m.insert(
+                    "created_at",
+                    RtValue::Str(format_micros(h.record.created_at)),
+                );
+                let stamp = |k: &str| match h.record.properties.get(k) {
+                    Some(Value::String(v)) => Some(v.clone()),
+                    _ => None,
+                };
+                m.insert(
+                    "updated_by",
+                    RtValue::Str(
+                        stamp(crate::graph::UPDATED_BY).unwrap_or_else(|| h.record.owner.clone()),
+                    ),
+                );
+                m.insert(
+                    "updated_at",
+                    RtValue::Str(
+                        stamp(crate::graph::UPDATED_AT)
+                            .unwrap_or_else(|| format_micros(h.record.created_at)),
+                    ),
+                );
+                if let Some(people) = people {
+                    m.insert(
+                        "confirmations",
+                        RtValue::Int(i64::try_from(people.len()).unwrap_or(i64::MAX)),
+                    );
+                    m.insert(
+                        "contributors",
+                        RtValue::List(
+                            people
+                                .into_iter()
+                                .map(|c| RtValue::Str(c.principal))
+                                .collect(),
+                        ),
+                    );
+                }
                 m.insert("fact", RtValue::Node(Arc::new(h.record)));
                 m
-            })
-            .collect())
+            });
+        }
+        Ok(rows)
     }
 
     async fn call_single(
@@ -2167,6 +2220,44 @@ impl<'a> Executor<'a> {
 
     /// `memory.audit(options)`: committed writes visible to the caller
     /// (every write for an administrator, otherwise their own), newest first.
+    /// `org.whoKnows`: people and teams against subjects, over what the
+    /// caller can see (see [`crate::whoknows`]).
+    async fn call_who_knows(
+        &mut self,
+        a: &[RtValue],
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        use crate::whoknows::{who_knows, WhoKnowsOptions};
+        let val = match a.first() {
+            None => Value::Null,
+            Some(v) => v
+                .to_value()
+                .ok_or_else(|| type_err("org.whoKnows options must be a map"))?,
+        };
+        let opts = WhoKnowsOptions::from_value(&val)?;
+        let temporal = self.temporal_for(guard, opts.as_of);
+        let kv = self.kv();
+        let found = who_knows(&kv, &guard.scope, temporal, &opts).await?;
+        let truncated = found.truncated;
+        Ok(found
+            .rows
+            .into_iter()
+            .map(|r| {
+                BTreeMap::from([
+                    ("subject", RtValue::Str(r.subject)),
+                    ("holder", RtValue::Str(r.holder)),
+                    ("kind", RtValue::Str(r.kind.as_str().into())),
+                    (
+                        "facts",
+                        RtValue::Int(i64::try_from(r.facts).unwrap_or(i64::MAX)),
+                    ),
+                    ("latest", RtValue::Str(format_micros(r.latest))),
+                    ("truncated", RtValue::Bool(truncated)),
+                ])
+            })
+            .collect())
+    }
+
     async fn call_audit(
         &mut self,
         a: &[RtValue],

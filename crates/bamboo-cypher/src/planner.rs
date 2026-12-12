@@ -104,6 +104,7 @@ pub enum Procedure {
     Shares,
     Restrict,
     Restricted,
+    OrgWhoKnows,
 }
 
 impl Procedure {
@@ -133,6 +134,7 @@ impl Procedure {
             "memory.shares" => Some(Procedure::Shares),
             "memory.restrict" => Some(Procedure::Restrict),
             "memory.restricted" => Some(Procedure::Restricted),
+            "org.whoknows" => Some(Procedure::OrgWhoKnows),
             _ => None,
         }
     }
@@ -163,6 +165,7 @@ impl Procedure {
             Procedure::Shares => "memory.shares",
             Procedure::Restrict => "memory.restrict",
             Procedure::Restricted => "memory.restricted",
+            Procedure::OrgWhoKnows => "org.whoKnows",
         }
     }
 
@@ -210,6 +213,7 @@ impl Procedure {
             Procedure::Shares => "memory.shares(id :: STRING)",
             Procedure::Restrict => "memory.restrict(id :: STRING, restricted = true :: BOOLEAN)",
             Procedure::Restricted => "memory.restricted()",
+            Procedure::OrgWhoKnows => "org.whoKnows(options = {} :: MAP)",
         }
     }
 
@@ -227,6 +231,12 @@ impl Procedure {
                 "valid_from",
                 "valid_to",
                 "confidence",
+                "owner",
+                "created_at",
+                "updated_by",
+                "updated_at",
+                "confirmations",
+                "contributors",
             ],
             Procedure::Keyword | Procedure::Vector => &["node", "id", "score"],
             Procedure::Invalidate => &["edge", "old", "new", "at"],
@@ -294,6 +304,9 @@ impl Procedure {
             Procedure::Shares => &["id", "owner", "visibility", "restricted", "shares"],
             Procedure::Restrict => &["id", "restricted", "changed"],
             Procedure::Restricted => &["id", "owner", "visibility", "shares"],
+            Procedure::OrgWhoKnows => {
+                &["subject", "holder", "kind", "facts", "latest", "truncated"]
+            }
         }
     }
 
@@ -320,10 +333,11 @@ impl Procedure {
             Procedure::Shares => (1, 1),
             Procedure::Restrict => (1, 2),
             Procedure::Restricted => (0, 0),
+            Procedure::OrgWhoKnows => (0, 1),
         }
     }
 
-    pub fn all() -> [Procedure; 24] {
+    pub fn all() -> [Procedure; 25] {
         [
             Procedure::Recall,
             Procedure::Keyword,
@@ -349,6 +363,7 @@ impl Procedure {
             Procedure::Shares,
             Procedure::Restrict,
             Procedure::Restricted,
+            Procedure::OrgWhoKnows,
         ]
     }
 }

@@ -42,6 +42,19 @@ export interface Fact {
   sources: string[];
   via: string[];
   tokens: number;
+  /** Principal that recorded the fact (absent from older servers). */
+  owner?: string;
+  /** The owner's display name, when the server knows the person. */
+  owner_name?: string | null;
+  created_at?: string;
+  /** Who last changed it, and when (the owner and `created_at` when nobody has). */
+  updated_by?: string;
+  updated_at?: string;
+  /** People who stated or confirmed it, owner first, as far as the caller may know. */
+  confirmations?: number;
+  contributors?: string[];
+  /** Display names the server knows: principal -> name. */
+  names?: Record<string, string>;
 }
 
 export interface PartitionSeq {

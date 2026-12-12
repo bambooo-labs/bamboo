@@ -107,6 +107,20 @@ message RecallFact {
   repeated string sources = 9;
   repeated string via = 10;
   uint32 tokens = 11;
+  // Principal that recorded the fact.
+  string owner = 12;
+  // The owner's display name, when the gateway knows the person.
+  string owner_name = 13;
+  // When the fact was written (RFC 3339).
+  string created_at = 14;
+  // Who last changed it, and when (RFC 3339).
+  string updated_by = 15;
+  string updated_at = 16;
+  // People who stated or confirmed it, owner first, as far as the caller may know.
+  uint32 confirmations = 17;
+  repeated string contributors = 18;
+  // Display names the gateway knows for the people above: principal -> name.
+  map<string, string> names = 19;
 }
 
 message RecallResponse {

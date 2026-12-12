@@ -307,6 +307,7 @@ const PAGES = [
   ['overview', 'Overview', 'Memory'],
   ['memories', 'Memories', 'Memory'],
   ['graph', 'Graph', 'Memory'],
+  ['knows', 'Who knows what', 'Memory'],
   ['review', 'Review', 'Memory'],
   ['access', 'Access', 'Administration'],
   ['people', 'People', 'Administration'],
@@ -317,6 +318,7 @@ const PAGES = [
 
 /* Line icons (24 × 24, stroked). */
 const ICONS = {
+  knows: [['circle', { cx: 8, cy: 8, r: 3 }], ['path', { d: 'M2.5 19a5.5 5.5 0 0 1 11 0M14 6h7M14 10h7M16 14h5' }]],
   overview: [['path', { d: 'M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z' }]],
   memories: [['path', { d: 'M6 3h9l4 4v14H6zM14 3v5h5M9 13h7M9 17h5' }]],
   graph: [['circle', { cx: 6, cy: 7, r: 2.5 }], ['circle', { cx: 18, cy: 6, r: 2.5 }], ['circle', { cx: 12, cy: 18, r: 2.5 }], ['path', { d: 'M7.2 9.2l3.6 6.6M16.8 8.2l-3.6 7.6M8.5 6.8h7' }]],
@@ -629,6 +631,7 @@ async function viewMemories(main, params) {
     subject: params.get('subject') || '',
     owner: params.get('owner') || '',
     vis: params.get('vis') || '',
+    team: params.get('team') || '',
     history: params.get('history') === '1',
     stale: params.get('stale') === '1',
     asOf: params.get('as_of') || '',
@@ -696,6 +699,7 @@ async function viewMemories(main, params) {
     const p = { skip: st.skip, limit };
     if (st.q) { conds.push('toLower(f.text) CONTAINS toLower($q)'); p.q = st.q; }
     if (owner.value.trim()) { conds.push('f.owner = $owner'); p.owner = owner.value.trim(); }
+    if (st.team) { conds.push('f.visibility = $team'); p.team = 'team:' + st.team; }
     if (vis.value === 'team') conds.push("f.visibility STARTS WITH 'team:'");
     else if (vis.value) { conds.push('f.visibility = $vis'); p.vis = vis.value; }
     const subject = subj.value.trim();
@@ -2521,12 +2525,112 @@ async function viewGraph(main, params) {
   await load();
 }
 
+/* ---------- Who knows what ---------- */
+
+const KNOWS_LIMITS = [50, 100, 250, 1000];
+
+/** Merge org.whoKnows rows from several partitions: counts add up, the latest time wins. */
+function mergeKnows(rows) {
+  const m = new Map();
+  for (const r of rows) {
+    const key = [r.subject, r.kind, r.holder].join('\u0000');
+    const x = m.get(key);
+    if (!x) m.set(key, Object.assign({}, r));
+    else { x.facts += r.facts || 0; if (String(r.latest) > String(x.latest)) x.latest = r.latest; }
+  }
+  return [...m.values()];
+}
+
+function knowsLink(subject, r) {
+  const q = new URLSearchParams({ subject });
+  q.set(r.kind === 'team' ? 'team' : 'owner', r.holder);
+  return '#/memories?' + q;
+}
+
+async function viewKnows(main, params) {
+  const subject = h('input', { type: 'search', placeholder: 'e.g. vault', value: params.get('subject') || '', 'aria-label': 'Subject' });
+  const team = h('input', { placeholder: 'e.g. ops', value: params.get('team') || '', 'aria-label': 'Team' });
+  const person = h('input', { placeholder: 'principal', value: params.get('person') || '', 'aria-label': 'Person' });
+  const limit = h('select', { 'aria-label': 'Rows' }, KNOWS_LIMITS.map(n => h('option', { value: n, selected: String(n) === (params.get('limit') || '250') }, n)));
+  const results = h('div', { class: 'card pad0 section' }, loading());
+  const summary = h('div', { class: 'muted small' });
+
+  async function run() {
+    const o = { limit: Number(limit.value) };
+    if (subject.value.trim()) o.match = subject.value.trim();
+    if (team.value.trim()) o.team = team.value.trim();
+    if (person.value.trim()) o.person = person.value.trim();
+    const q = new URLSearchParams();
+    if (o.match) q.set('subject', o.match);
+    for (const k of ['team', 'person']) if (o[k]) q.set(k, o[k]);
+    if (o.limit !== 250) q.set('limit', o.limit);
+    window.history.replaceState(null, '', '#/knows' + (q.toString() ? '?' + q : ''));
+    fill(results, loading());
+    try {
+      const r = await cypher('CALL org.whoKnows($o) YIELD subject, holder, kind, facts, latest, truncated RETURN subject, holder, kind, facts, latest, truncated', { o });
+      fill(results, knowsGrid(mergeKnows(r.objs)));
+      const n = new Set(r.objs.map(x => x.subject)).size;
+      const who = new Set(r.objs.map(x => x.kind + ':' + x.holder)).size;
+      fill(summary, r.objs.length ? `${num(n)} subjects · ${num(who)} people and teams` : '',
+        r.objs.some(x => x.truncated) ? h('span', { class: 'badge warn', title: 'Bamboo stopped reading at its limits; counts may be low. Filter by subject to see one in full.' }, 'partial') : null);
+    } catch (e) { fill(results, errorBox(e)); }
+  }
+
+  const form = h('form', { class: 'form cols', onsubmit: (e) => { e.preventDefault(); run(); } },
+    h('label', { class: 'field' }, 'Subject', subject),
+    h('label', { class: 'field' }, 'Shared with team', team),
+    h('label', { class: 'field' }, 'Person', person),
+    h('label', { class: 'field' }, 'Rows', limit),
+    h('button', { class: 'primary', type: 'submit' }, 'Show'));
+  limit.addEventListener('change', run);
+  fill(main,
+    header('Who knows what', 'Which people and teams hold memories about which subjects. Counts cover only memories you can see.'),
+    h('div', { class: 'card' }, form, summary),
+    results);
+  run();
+}
+
+/** Subjects down the side, people and teams across; each cell opens those memories. */
+function knowsGrid(rows) {
+  if (!rows.length) return h('div', { class: 'empty' }, 'No subjects yet. Memories saved with “about” show up here.');
+  const subjects = new Map();
+  const holders = new Map();
+  for (const r of rows) {
+    subjects.set(r.subject, (subjects.get(r.subject) || 0) + (r.kind === 'person' ? r.facts : 0));
+    const key = r.kind + ':' + r.holder;
+    if (!holders.has(key)) holders.set(key, { kind: r.kind, holder: r.holder, total: 0 });
+    holders.get(key).total += r.facts;
+  }
+  const cols = [...holders.values()].sort((a, b) => (a.kind === b.kind ? 0 : a.kind === 'person' ? -1 : 1) || b.total - a.total || a.holder.localeCompare(b.holder));
+  const subs = [...subjects.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([s]) => s);
+  const cell = new Map(rows.map(r => [r.subject + '\u0000' + r.kind + ':' + r.holder, r]));
+  const max = Math.max(1, ...rows.map(r => r.facts));
+  return h('div', { class: 'table-wrap' }, h('table', { class: 'knows' },
+    h('thead', null, h('tr', null, h('th', { class: 'sticky' }, 'Subject'),
+      cols.map(c => h('th', { class: 'num', title: c.kind === 'team' ? 'Team ' + c.holder : c.holder },
+        c.kind === 'team' ? badge(c.holder, 'violet') : c.holder)))),
+    h('tbody', null, subs.map(sub => h('tr', null,
+      h('th', { class: 'sticky', scope: 'row' }, h('a', { href: '#/memories?subject=' + encodeURIComponent(sub) }, sub)),
+      cols.map(c => {
+        const r = cell.get(sub + '\u0000' + c.kind + ':' + c.holder);
+        if (!r) return h('td', { class: 'num muted' }, '·');
+        const level = Math.min(4, Math.ceil((r.facts / max) * 4));
+        return h('td', { class: 'num' }, h('a', {
+          class: 'heat l' + level,
+          href: knowsLink(sub, r),
+          title: `${r.facts} ${r.facts === 1 ? 'memory' : 'memories'} · latest ${when(r.latest)}`,
+          'aria-label': `${c.holder}: ${r.facts} about ${sub}`,
+        }, num(r.facts)));
+      }))))));
+}
+
 /* ---------- start ---------- */
 
 const VIEWS = {
   overview: viewOverview,
   memories: viewMemories,
   graph: viewGraph,
+  knows: viewKnows,
   review: viewReview,
   access: viewAccess,
   people: viewPeople,
