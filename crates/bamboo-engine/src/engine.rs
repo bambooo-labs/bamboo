@@ -4,8 +4,8 @@
 //! execute under resource caps → commit atomically with idempotency.
 
 use crate::executor::{ExecEnv, Executor, Store};
-use crate::graph::WriteStats;
 use crate::graph::{load_schema, Schema};
+use crate::graph::{GraphTx, WriteStats};
 use crate::kv::KvRead;
 use crate::reader::PartitionReader;
 use crate::value::RtValue;
@@ -460,6 +460,66 @@ impl Engine {
         }))
     }
 
+    /// Compare the facts a statement created with their nearest memories
+    /// (see [`crate::consolidate::check_on_write`]) and record what it
+    /// finds in the same write. Bounded by `check_neighbours`, the scan
+    /// limit and `left` (what remains of the statement's timeout). All of
+    /// its changes are recorded or none: a failure is logged, undone and
+    /// never fails the write.
+    async fn check_on_write(
+        &self,
+        tx: &mut GraphTx,
+        scope: &ScopeSet,
+        env: &ExecEnv,
+        left: Duration,
+    ) {
+        let co = &self.cfg.consolidation;
+        if !co.check_on_write || co.check_neighbours == 0 {
+            return;
+        }
+        let created = tx.created_vertices();
+        if created.is_empty() || left.is_zero() {
+            return;
+        }
+        let opts = crate::consolidate::WriteCheck {
+            similarity: co.similarity,
+            neighbours: co.check_neighbours,
+            max_keys: self.cfg.limits.max_scanned_keys,
+        };
+        let found = tokio::time::timeout(
+            left,
+            crate::consolidate::check_on_write(
+                &*tx,
+                scope,
+                &created,
+                &opts,
+                env.dims,
+                env.vector_model,
+                env.ivf_search(),
+            ),
+        )
+        .await;
+        let changes = match found {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                tracing::warn!("check on write skipped: {e}");
+                return;
+            }
+            Err(_) => {
+                tracing::warn!("check on write skipped: timed out");
+                return;
+            }
+        };
+        if changes.is_empty() {
+            return;
+        }
+        let saved = tx.checkpoint();
+        if let Err(e) = crate::consolidate::apply(tx, scope, &changes).await {
+            tx.rollback(saved);
+            tracing::warn!("check on write not recorded: {e}");
+        }
+    }
+
     /// Take up to `max` pending security events from `inbox` into the
     /// audit trail of the home partition (the first configured one), when
     /// this process writes it. Each event keeps the id it has in the inbox,
@@ -660,6 +720,7 @@ impl Engine {
             vector_index: self.cfg.vector_index.clone(),
             consolidation: self.cfg.consolidation.clone(),
             server_vectors: req.server_vectors,
+            organisation_mode: self.cfg.organisation_mode,
             partition: partition.clone(),
         };
         let timeout = Duration::from_millis(self.cfg.limits.timeout_ms.max(1));
@@ -687,18 +748,21 @@ impl Engine {
             // can commit while this statement waits): read them again
             // inside the transaction, and re-plan if they changed.
             let fresh = crate::share::shared_with(&txn.tx, &scope.principal).await?;
+            // The scope with the shares read under the lock, for the check
+            // on write as well as the plan.
+            let mut current = scope.clone();
             let plan = if fresh == scope.shared {
                 plan
             } else {
-                let mut s = scope.clone();
-                s.shared = fresh;
-                bamboo_cypher::planner::plan(&stmt, &self.plan_context(&s, &req, &schema))?
+                current.shared = fresh;
+                bamboo_cypher::planner::plan(&stmt, &self.plan_context(&current, &req, &schema))?
             };
             txn.audit = crate::audit::AuditContext::statement(scope, &req.query);
             txn.tx.actor.clone_from(&txn.audit.actor);
             // `begin` loaded the index; writes keep it current even while
             // searches are told not to use it.
             env.ivf.clone_from(&txn.tx.ivf);
+            let started = std::time::Instant::now();
             let (out, action) = {
                 let mut ex = Executor::new(Store::Write(&mut txn.tx), &env);
                 let out = tokio::time::timeout(timeout, ex.execute(&plan))
@@ -706,6 +770,14 @@ impl Engine {
                     .map_err(|_| BambooError::Timeout(self.cfg.limits.timeout_ms))??;
                 (out, ex.audit_action())
             };
+            // The check gets only the time the statement has left.
+            self.check_on_write(
+                &mut txn.tx,
+                &current,
+                &env,
+                timeout.saturating_sub(started.elapsed()),
+            )
+            .await;
             if let Some(a) = action {
                 // `share`, `unshare`, `restrict`, `unrestrict`.
                 txn.audit.action = a.into();

@@ -61,6 +61,9 @@ pub struct ExecEnv {
     /// Tag written vectors with `vector_model` (they came from the server's
     /// embedder); otherwise they are stored untagged.
     pub server_vectors: bool,
+    /// New objects without a visibility are `company` when the writer may
+    /// publish there (`[engine] organisation_mode`).
+    pub organisation_mode: bool,
     /// The partition the statement runs in.
     pub partition: String,
 }
@@ -857,13 +860,20 @@ impl<'a> Executor<'a> {
                 "`id` is system-assigned (UUIDv7) and cannot be supplied".into(),
             ));
         }
+        // A `visibility` property, when given, replaces this default.
+        let visibility =
+            if self.env.organisation_mode && guard.scope.can_publish(&Visibility::Company) {
+                Visibility::Company
+            } else {
+                Visibility::Private
+            };
         if props.contains_key(RESTRICTED_PROPERTY) {
             return Err(restricted_err());
         }
         let nv = NewVertex {
             labels: n.labels.clone(),
             properties: props,
-            visibility: Visibility::Private,
+            visibility,
             owner: guard.scope.principal.clone(),
             confidence: 1.0,
             valid_from: None,
@@ -1463,6 +1473,9 @@ impl<'a> Executor<'a> {
                 | Procedure::Dismiss => self.call_suggestion(proc, &a, guard).await?,
                 Procedure::Consolidate => self.call_consolidate(&a, guard).await?,
                 Procedure::Audit => self.call_audit(&a, guard).await?,
+                Procedure::Confirm | Procedure::Confirmations | Procedure::Stale => {
+                    self.call_confirm(proc, &a, guard).await?
+                }
                 Procedure::AuditVerify => self.call_audit_verify(guard).await?,
                 Procedure::OrgSetTeam
                 | Procedure::OrgAddMember
@@ -1801,6 +1814,156 @@ impl<'a> Executor<'a> {
                 m
             })
             .collect())
+    }
+
+    /// `memory.confirm`, `memory.confirmations` and `memory.stale`.
+    async fn call_confirm(
+        &mut self,
+        proc: Procedure,
+        a: &[RtValue],
+        guard: &Guard,
+    ) -> Result<Vec<BTreeMap<&'static str, RtValue>>> {
+        use crate::confirm;
+        let name = proc.name();
+        let scope: ScopeSet = (*guard.scope).clone();
+        let now = self.env.now;
+        let days = self.env.consolidation.stale_after_days;
+        let one_id = |v: &RtValue| -> Result<ObjectId> {
+            match v {
+                RtValue::Str(s) => ObjectId::parse(s),
+                RtValue::Node(n) => Ok(n.id),
+                _ => Err(type_err(format!("{name} needs memory ids or nodes"))),
+            }
+        };
+        let row = |c: confirm::Confirmed, days: u32| {
+            let mut m = BTreeMap::new();
+            m.insert("id", RtValue::Str(c.fact.id.as_string()));
+            m.insert(
+                "text",
+                c.fact
+                    .text()
+                    .map_or(RtValue::Null, |t| RtValue::Str(t.to_string())),
+            );
+            m.insert("owner", RtValue::Str(c.fact.owner.clone()));
+            m.insert("created_at", RtValue::Str(format_micros(c.fact.created_at)));
+            m.insert(
+                "confirmations",
+                RtValue::Int(i64::try_from(c.contributors.len()).unwrap_or(i64::MAX)),
+            );
+            m.insert(
+                "contributors",
+                RtValue::List(
+                    c.contributors
+                        .iter()
+                        .map(|p| {
+                            let mut e = BTreeMap::new();
+                            e.insert("principal".to_string(), RtValue::Str(p.principal.clone()));
+                            e.insert(
+                                "first_at".to_string(),
+                                RtValue::Str(format_micros(p.first_at)),
+                            );
+                            e.insert(
+                                "last_at".to_string(),
+                                RtValue::Str(format_micros(p.last_at)),
+                            );
+                            e.insert(
+                                "via".to_string(),
+                                p.via.map_or(RtValue::Null, |v| RtValue::Str(v.as_string())),
+                            );
+                            RtValue::Map(e)
+                        })
+                        .collect(),
+                ),
+            );
+            m.insert(
+                "last_confirmed",
+                RtValue::Str(format_micros(c.last_confirmed)),
+            );
+            m.insert(
+                "stale",
+                RtValue::Bool(
+                    c.fact.valid_to.is_none() && confirm::is_stale(c.last_confirmed, now, days),
+                ),
+            );
+            m
+        };
+        match proc {
+            Procedure::Confirm => {
+                let id = one_id(a.first().unwrap_or(&RtValue::Null))?;
+                // Reads count against the statement's scan budget.
+                let found = confirm::of(&self.kv(), &scope, &id).await?;
+                if !found.is_some_and(|c| c.fact.valid_to.is_none()) {
+                    return Err(BambooError::NotFound(format!("current memory {id}")));
+                }
+                let tx = self.tx()?;
+                confirm::record(tx, &id, &scope.principal, now, None).await?;
+                tx.stats.properties_set += 1;
+                let c = confirm::of(&self.kv(), &scope, &id)
+                    .await?
+                    .ok_or_else(|| BambooError::NotFound(format!("memory {id}")))?;
+                Ok(vec![row(c, days)])
+            }
+            Procedure::Confirmations => {
+                let ids = match a.first() {
+                    Some(RtValue::List(items)) => {
+                        items.iter().map(one_id).collect::<Result<Vec<_>>>()?
+                    }
+                    Some(v) => vec![one_id(v)?],
+                    None => Vec::new(),
+                };
+                if ids.len() > crate::confirm::MAX_CONFIRMATIONS {
+                    return Err(BambooError::InvalidArgument(format!(
+                        "{name} takes at most {} ids",
+                        crate::confirm::MAX_CONFIRMATIONS
+                    )));
+                }
+                let kv = self.kv();
+                let mut out = Vec::new();
+                for id in ids {
+                    if let Some(c) = confirm::of(&kv, &scope, &id).await? {
+                        out.push(row(c, days));
+                    }
+                }
+                Ok(out)
+            }
+            _ => {
+                let m = match a.first() {
+                    None | Some(RtValue::Null) => BTreeMap::new(),
+                    Some(v) => match v.to_value() {
+                        Some(Value::Map(m)) => m,
+                        _ => return Err(type_err("memory.stale options must be a map")),
+                    },
+                };
+                if let Some(bad) = m.keys().find(|k| !["days", "limit"].contains(&k.as_str())) {
+                    return Err(BambooError::InvalidArgument(format!(
+                        "unknown memory.stale option `{bad}`"
+                    )));
+                }
+                let days = match m.get("days") {
+                    None | Some(Value::Null) => days,
+                    Some(Value::Int(d)) if *d > 0 => u32::try_from(*d).unwrap_or(u32::MAX),
+                    Some(_) => return Err(type_err("days must be a positive integer")),
+                };
+                if days == 0 {
+                    return Err(BambooError::Config(
+                        "stale memories are not flagged; set [engine.consolidation] \
+                         stale_after_days (or BAMBOO_STALE_AFTER_DAYS), or pass {days: N}"
+                            .into(),
+                    ));
+                }
+                let limit = match m.get("limit") {
+                    None | Some(Value::Null) => self.env.limits.max_rows,
+                    Some(Value::Int(l)) if *l > 0 => usize::try_from(*l).unwrap_or(usize::MAX),
+                    Some(_) => return Err(type_err("limit must be a positive integer")),
+                };
+                let kv = self.kv();
+                Ok(confirm::stale(&kv, &scope, now, days, limit)
+                    .await?
+                    .into_iter()
+                    .map(|c| row(c, days))
+                    .collect())
+            }
+        }
     }
 
     /// `memory.share`, `memory.unshare`, `memory.shares`, `memory.restrict`

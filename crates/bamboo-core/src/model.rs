@@ -694,6 +694,19 @@ pub struct SuggestionRecord {
     pub expires_at: Micros,
 }
 
+/// One person's confirmation of a memory (`CF/{uuid}/{principal}`): they
+/// wrote the same fact, or confirmed it. Kept once per person; written only
+/// by the engine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConfirmationRecord {
+    /// When this person first said or confirmed it.
+    pub first_at: Micros,
+    /// When they most recently did.
+    pub last_at: Micros,
+    /// Their own copy of the fact, when the confirmation came from one.
+    pub via: Option<crate::ObjectId>,
+}
+
 /// What one committed write changed (`AU/t/{!seq}{uuid}`, listed for its
 /// principal under `AU/a/{len}{actor}{!seq}{uuid}`). Written by the partition
 /// writer in the same atomic batch as the change, so a write that fails

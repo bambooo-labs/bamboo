@@ -336,6 +336,16 @@ impl BambooConfig {
         if let Some(v) = take("BAMBOO_SUGGESTIONS") {
             self.engine.suggestions.enabled = parse_bool("BAMBOO_SUGGESTIONS", &v)?;
         }
+        if let Some(v) = take("BAMBOO_ORGANISATION_MODE") {
+            self.engine.organisation_mode = parse_bool("BAMBOO_ORGANISATION_MODE", &v)?;
+        }
+        if let Some(v) = take("BAMBOO_STALE_AFTER_DAYS") {
+            self.engine.consolidation.stale_after_days = v.parse().map_err(|_| {
+                BambooError::Config(format!(
+                    "BAMBOO_STALE_AFTER_DAYS must be a whole number of days, got `{v}`"
+                ))
+            })?;
+        }
         let cache_gb = take("BAMBOO_CACHE_GB");
         if let Some(dir) = take("BAMBOO_CACHE_DIR") {
             self.cache.foyer.nvme_path = Some(dir);
@@ -567,7 +577,7 @@ impl BambooConfig {
 pub const DEFAULT_CACHE_GB: u64 = 10;
 
 /// Environment variables understood by [`BambooConfig::apply_env`].
-pub const ENV_VARS: [(&str, &str); 20] = [
+pub const ENV_VARS: [(&str, &str); 22] = [
     ("BAMBOO_CONFIG", "path of the TOML config file (optional)"),
     (
         "BAMBOO_STORAGE_URL",
@@ -629,6 +639,14 @@ pub const ENV_VARS: [(&str, &str); 20] = [
     (
         "BAMBOO_SUGGESTIONS",
         "on lets AI agents suggest memories for a person to approve",
+    ),
+    (
+        "BAMBOO_ORGANISATION_MODE",
+        "on makes new memories company-wide unless the writer names a visibility",
+    ),
+    (
+        "BAMBOO_STALE_AFTER_DAYS",
+        "flag memories nobody has confirmed for this many days (0 = off)",
     ),
 ];
 
@@ -860,6 +878,11 @@ pub struct EngineConfig {
     /// IVF vector index (`[engine.vector_index]`).
     #[serde(default)]
     pub vector_index: VectorIndexConfig,
+    /// Organisation mode: a new object whose writer names no visibility is
+    /// `company` (when the writer may publish there) instead of `private`.
+    /// An explicit visibility always wins.
+    #[serde(default, alias = "organization_mode")]
+    pub organisation_mode: bool,
 }
 
 /// The audit trail: how long entries are kept and how often security
@@ -943,6 +966,22 @@ pub struct ConsolidationConfig {
     /// Seconds between automatic runs while enabled; 0 = only on request.
     #[serde(default = "default_consolidation_interval")]
     pub interval_secs: u64,
+    /// Compare each new fact with its nearest memories as it is written:
+    /// a contradiction is flagged for review and a repeat by another person
+    /// counts as a confirmation. Works whether or not `enabled` is set.
+    #[serde(default = "default_true")]
+    pub check_on_write: bool,
+    /// Nearest memories compared with a new fact on write.
+    #[serde(default = "default_check_neighbours")]
+    pub check_neighbours: usize,
+    /// Days after which a memory nobody has written or confirmed since is
+    /// flagged as stale; 0 = never.
+    #[serde(default)]
+    pub stale_after_days: u32,
+}
+
+fn default_check_neighbours() -> usize {
+    5
 }
 
 fn default_consolidation_similarity() -> f64 {
@@ -966,6 +1005,9 @@ impl Default for ConsolidationConfig {
             neighbours: default_consolidation_neighbours(),
             batch: default_consolidation_batch(),
             interval_secs: default_consolidation_interval(),
+            check_on_write: true,
+            check_neighbours: default_check_neighbours(),
+            stale_after_days: 0,
         }
     }
 }
@@ -1080,6 +1122,7 @@ impl Default for EngineConfig {
             suggestions: SuggestionsConfig::default(),
             vector_index: VectorIndexConfig::default(),
             consolidation: ConsolidationConfig::default(),
+            organisation_mode: false,
         }
     }
 }
@@ -1664,6 +1707,26 @@ requests_per_minute = 600
         assert!(!c.engine.suggestions.enabled, "off by default");
         c.apply_env(&env(&[("BAMBOO_SUGGESTIONS", "on")])).unwrap();
         assert!(c.engine.suggestions.enabled);
+        assert!(!c.engine.organisation_mode, "private by default");
+        assert_eq!(c.engine.consolidation.stale_after_days, 0);
+        assert!(c.engine.consolidation.check_on_write);
+        c.apply_env(&env(&[
+            ("BAMBOO_ORGANISATION_MODE", "on"),
+            ("BAMBOO_STALE_AFTER_DAYS", "90"),
+        ]))
+        .unwrap();
+        assert!(c.engine.organisation_mode);
+        assert_eq!(c.engine.consolidation.stale_after_days, 90);
+        assert!(c
+            .apply_env(&env(&[("BAMBOO_STALE_AFTER_DAYS", "soon")]))
+            .is_err());
+        let t: BambooConfig = toml::from_str(
+            "[engine]\norganization_mode = true\n[engine.consolidation]\ncheck_on_write = false\nstale_after_days = 30\n",
+        )
+        .unwrap();
+        assert!(t.engine.organisation_mode);
+        assert!(!t.engine.consolidation.check_on_write);
+        assert_eq!(t.engine.consolidation.stale_after_days, 30);
     }
 
     #[test]

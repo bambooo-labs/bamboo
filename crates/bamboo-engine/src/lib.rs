@@ -23,6 +23,7 @@
 
 pub mod audit;
 pub mod compactor;
+pub mod confirm;
 pub mod consolidate;
 pub mod embed;
 pub mod engine;
