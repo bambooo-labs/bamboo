@@ -1226,7 +1226,7 @@ impl Planner<'_> {
     }
 }
 
-/// Collect `var.id = <constant>` conjuncts.
+/// Collect `var.id = <constant>` and `id(var) = <constant>` conjuncts.
 fn collect_id_hints(e: &Expr, out: &mut Vec<(String, Expr)>) {
     match e {
         Expr::Binary(BinOp::And, a, b) => {
@@ -1235,12 +1235,25 @@ fn collect_id_hints(e: &Expr, out: &mut Vec<(String, Expr)>) {
         }
         Expr::Binary(BinOp::Eq, a, b) => {
             for (l, r) in [(a, b), (b, a)] {
-                if let Expr::Prop(base, key) = l.as_ref() {
-                    if let (Expr::Var(v), "id") = (base.as_ref(), key.as_str()) {
-                        if r.vars().is_empty() {
-                            out.push((v.clone(), r.as_ref().clone()));
-                            return;
-                        }
+                let var = match l.as_ref() {
+                    Expr::Prop(base, key) if key == "id" => match base.as_ref() {
+                        Expr::Var(v) => Some(v),
+                        _ => None,
+                    },
+                    Expr::Func {
+                        name,
+                        distinct: false,
+                        args,
+                    } if name.eq_ignore_ascii_case("id") && args.len() == 1 => match &args[0] {
+                        Expr::Var(v) => Some(v),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(v) = var {
+                    if r.vars().is_empty() {
+                        out.push((v.clone(), r.as_ref().clone()));
+                        return;
                     }
                 }
             }
@@ -1355,6 +1368,17 @@ mod tests {
         assert_eq!(scans, 4);
         let text = plan.explain();
         assert!(text.contains("VertexById"), "{text}");
+        for q in [
+            "MATCH (f) WHERE id(f) = $id RETURN f",
+            "MATCH (f) WHERE $id = id(f) AND f.text = $t RETURN f",
+        ] {
+            let text = p(q).unwrap().explain();
+            assert!(text.contains("VertexById"), "{q}: {text}");
+        }
+        let text = p("MATCH (f), (g) WHERE id(f) = id(g) RETURN f")
+            .unwrap()
+            .explain();
+        assert!(!text.contains("VertexById"), "{text}");
         assert!(text.contains("LabelScan(Fact)"), "{text}");
         assert!(
             text.matches("guard=Visible(principal=alice").count() >= 4,

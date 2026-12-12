@@ -179,7 +179,11 @@ pub async fn restrict(tx: &mut GraphTx, scope: &ScopeSet, id: &ObjectId, on: boo
             "`{}` may not {} {id}: only its owner{}",
             scope.principal,
             if on { "restrict" } else { "unrestrict" },
-            if on { " or an administrator may" } else { " may" }
+            if on {
+                " or an administrator may"
+            } else {
+                " may"
+            }
         )));
     }
     if old.is_restricted() == on {

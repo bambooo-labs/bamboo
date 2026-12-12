@@ -226,10 +226,7 @@ async fn current_fact(
     id: &ObjectId,
 ) -> Result<Option<VertexRecord>> {
     Ok(get_vertex(kv, id).await?.filter(|v| {
-        v.valid_to.is_none()
-            && v.has_label(FACT_LABEL)
-            && v.text().is_some()
-            && scope.can_find(v)
+        v.valid_to.is_none() && v.has_label(FACT_LABEL) && v.text().is_some() && scope.can_find(v)
     }))
 }
 

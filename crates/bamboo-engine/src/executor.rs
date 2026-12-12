@@ -9,8 +9,7 @@
 use crate::graph::{
     all_vertex_ids, edge_property, get_edge, get_vertex, hops, label_scan, pi_seek,
     set_edge_property, set_vertex_property, vertex_openable, vertex_property, vertex_visible,
-    Direction,
-    EmbeddingChange, GraphTx, NewEdge, NewVertex, EMBEDDING_PROPERTY,
+    Direction, EmbeddingChange, GraphTx, NewEdge, NewVertex, EMBEDDING_PROPERTY,
 };
 use crate::kv::{Budgeted, KvRead, ScanBudget};
 use crate::procedures::invalidate;

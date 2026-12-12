@@ -409,3 +409,92 @@ async fn security_events_reach_the_trail_and_export() {
     assert_eq!(r.status, 200, "{}", r.text);
     assert!(lines(&r.text).len() >= all.len());
 }
+
+async fn cypher(s: &Server, who: &str, q: &str, params: J) -> J {
+    let r = call(
+        s,
+        "POST",
+        "/v1/cypher",
+        Some(who.into()),
+        Some(json!({"query": q, "params": params})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    r.json()
+}
+
+#[tokio::test]
+async fn restricted_reads_are_logged_and_kept_out_of_recall() {
+    let s = server().await;
+    let r = cypher(
+        &s,
+        MEMBER,
+        "CREATE (f:Fact {text: 'orion salary bands'}) RETURN id(f) AS id",
+        json!({}),
+    )
+    .await;
+    let id = r["rows"][0][0].as_str().unwrap().to_string();
+    cypher(
+        &s,
+        MEMBER,
+        "CALL memory.restrict($id) YIELD changed RETURN changed",
+        json!({"id": id}),
+    )
+    .await;
+    // Recall and search never return it, and report no read.
+    let r = call(
+        &s,
+        "POST",
+        "/v1/recall",
+        Some(MEMBER.into()),
+        Some(json!({"query": "orion salary bands"})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.json()["facts"], json!([]));
+    let r = cypher(
+        &s,
+        MEMBER,
+        "CALL memory.keyword('orion', 10) YIELD id RETURN id",
+        json!({}),
+    )
+    .await;
+    assert_eq!(r["rows"], json!([]));
+    assert!(r.get("restricted").is_none());
+    // A read by id is returned, reported and logged.
+    let r = cypher(
+        &s,
+        MEMBER,
+        "MATCH (f) WHERE id(f) = $id RETURN f.text",
+        json!({"id": id}),
+    )
+    .await;
+    assert_eq!(r["rows"][0][0], json!("orion salary bands"));
+    assert_eq!(r["restricted"], json!([id]));
+    // The administrator cannot read it by id (and so logs nothing).
+    let r = cypher(
+        &s,
+        ROOT,
+        "MATCH (f) WHERE id(f) = $id RETURN f.text",
+        json!({"id": id}),
+    )
+    .await;
+    assert_eq!(r["rows"], json!([]));
+    fold(&s).await;
+    let r = cypher(
+        &s,
+        ROOT,
+        "CALL memory.audit({action: 'restricted_view'}) YIELD actor, subject RETURN actor, subject",
+        json!({}),
+    )
+    .await;
+    assert_eq!(r["rows"], json!([["mo", id]]));
+    let r = cypher(
+        &s,
+        ROOT,
+        "CALL memory.audit({action: 'restrict'}) YIELD actor, updated RETURN actor, updated",
+        json!({}),
+    )
+    .await;
+    assert_eq!(r["rows"], json!([["mo", [id]]]));
+}

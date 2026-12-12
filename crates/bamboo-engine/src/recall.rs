@@ -440,10 +440,9 @@ impl<'a> Visible<'a> {
         if let Some(v) = self.cache.get(id) {
             return Ok(v.clone());
         }
-        let v = get_vertex(self.kv, id).await?.filter(|v| {
-            self.scope.can_find(v)
-                && self.admit.admits(v.valid_from, v.valid_to)
-        });
+        let v = get_vertex(self.kv, id)
+            .await?
+            .filter(|v| self.scope.can_find(v) && self.admit.admits(v.valid_from, v.valid_to));
         self.cache.insert(*id, v.clone());
         Ok(v)
     }
