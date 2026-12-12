@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Elastic-2.0
-//! Slash-delimited SlateDB key encoders/decoders for all 17 key prefixes.
+//! Slash-delimited SlateDB key encoders/decoders for all 18 key prefixes.
 //!
 //! | Prefix  | Format                                            |
 //! |---------|---------------------------------------------------|
@@ -20,6 +20,7 @@
 //! | `VI/`   | `VI/meta`, `VI/{version}/…` (see [`Key`])          |
 //! | `AU/`   | `AU/t/{!seq}{uuid}`, `AU/a/{len}{actor}{!seq}{uuid}` |
 //! | `MB/`   | `MB/t/{team}`, `MB/m/{principal}/{team}`, `MB/r/{team}/{principal}` |
+//! | `CF/`   | `CF/{uuid}/{principal}`                           |
 //!
 //! Every UUID segment is the fixed 36-byte canonical encoding, so segments that
 //! may contain arbitrary bytes (sortable property values, idempotency keys) are
@@ -64,6 +65,43 @@ pub const P_MB_TEAM: &[u8] = b"MB/t/";
 pub const P_MB_MEMBER: &[u8] = b"MB/m/";
 /// Memberships by team: `MB/r/{team}/{principal}`.
 pub const P_MB_ROSTER: &[u8] = b"MB/r/";
+
+/// Who confirmed a memory: `CF/{uuid}/{principal}`, one entry per person.
+pub const P_CONFIRM: &[u8] = b"CF/";
+
+/// `CF/{uuid}/`: everyone who confirmed one memory.
+pub fn confirm_prefix(id: &ObjectId) -> Vec<u8> {
+    let mut out = Vec::with_capacity(P_CONFIRM.len() + OBJECT_ID_LEN + 1);
+    out.extend_from_slice(P_CONFIRM);
+    push_id(&mut out, id);
+    out.push(b'/');
+    out
+}
+
+/// `CF/{uuid}/{principal}`. The principal is the rest of the key after the
+/// fixed-width id, so any name fits except an empty one.
+pub fn confirm_key(id: &ObjectId, principal: &str) -> Result<Vec<u8>> {
+    if principal.is_empty() {
+        return Err(BambooError::InvalidKey(
+            "a confirmation needs a principal".into(),
+        ));
+    }
+    let mut out = confirm_prefix(id);
+    out.extend_from_slice(principal.as_bytes());
+    Ok(out)
+}
+
+/// The memory and principal of a `CF/` key.
+pub fn parse_confirm_key(key: &[u8]) -> Result<(ObjectId, String)> {
+    let malformed = || BambooError::InvalidKey("malformed confirmation key".into());
+    let rest = key.strip_prefix(P_CONFIRM).ok_or_else(malformed)?;
+    if rest.len() < OBJECT_ID_LEN + 2 || rest[OBJECT_ID_LEN] != b'/' {
+        return Err(malformed());
+    }
+    let id = ObjectId::parse_bytes(&rest[..OBJECT_ID_LEN])?;
+    let who = std::str::from_utf8(&rest[OBJECT_ID_LEN + 1..]).map_err(|_| malformed())?;
+    Ok((id, who.to_string()))
+}
 
 fn mb_key(prefix: &[u8], parts: &[(&str, &str)]) -> Result<Vec<u8>> {
     let mut out = prefix.to_vec();
@@ -132,8 +170,8 @@ pub fn audit_actor_prefix(actor: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// All 17 prefixes, in declaration order.
-pub const ALL_PREFIXES: [&[u8]; 17] = [
+/// All 18 prefixes, in declaration order.
+pub const ALL_PREFIXES: [&[u8]; 18] = [
     P_VERTEX,
     P_EDGE,
     P_ADJ_OUT,
@@ -151,6 +189,7 @@ pub const ALL_PREFIXES: [&[u8]; 17] = [
     P_VECTOR_INDEX,
     P_AUDIT,
     P_MEMBERSHIP,
+    P_CONFIRM,
 ];
 
 /// Maximum byte length of a label, relationship type, index name or term.
@@ -975,6 +1014,21 @@ pub fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn confirmation_keys_round_trip() {
+        let id = ObjectId::new();
+        let k = confirm_key(&id, "team/ops lead").unwrap();
+        assert!(k.starts_with(&confirm_prefix(&id)));
+        assert_eq!(
+            parse_confirm_key(&k).unwrap(),
+            (id, "team/ops lead".to_string())
+        );
+        assert!(confirm_key(&id, "").is_err());
+        assert!(parse_confirm_key(&confirm_prefix(&id)).is_err());
+        assert!(parse_confirm_key(b"CF/short/x").is_err());
+        assert!(parse_confirm_key(b"V/x").is_err());
+    }
+
     use super::*;
     use proptest::prelude::*;
 

@@ -4,8 +4,8 @@
 //! execute under resource caps → commit atomically with idempotency.
 
 use crate::executor::{ExecEnv, Executor, Store};
-use crate::graph::WriteStats;
 use crate::graph::{load_schema, Schema};
+use crate::graph::{GraphTx, WriteStats};
 use crate::kv::KvRead;
 use crate::reader::PartitionReader;
 use crate::value::RtValue;
@@ -438,6 +438,55 @@ impl Engine {
         }))
     }
 
+    /// Compare the facts a statement created with their nearest memories
+    /// (see [`crate::consolidate::check_on_write`]) and record what it
+    /// finds in the same write. Bounded by `check_neighbours`, the scan
+    /// limit and the query timeout; a failure is logged and never fails
+    /// the write.
+    async fn check_on_write(&self, tx: &mut GraphTx, scope: &ScopeSet, env: &ExecEnv) {
+        let co = &self.cfg.consolidation;
+        if !co.check_on_write || co.check_neighbours == 0 {
+            return;
+        }
+        let created = tx.created_vertices();
+        if created.is_empty() {
+            return;
+        }
+        let opts = crate::consolidate::WriteCheck {
+            similarity: co.similarity,
+            neighbours: co.check_neighbours,
+            max_keys: self.cfg.limits.max_scanned_keys,
+        };
+        let timeout = Duration::from_millis(self.cfg.limits.timeout_ms.max(1));
+        let found = tokio::time::timeout(
+            timeout,
+            crate::consolidate::check_on_write(
+                &*tx,
+                scope,
+                &created,
+                &opts,
+                env.dims,
+                env.vector_model,
+                env.ivf_search(),
+            ),
+        )
+        .await;
+        let changes = match found {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                tracing::warn!("check on write skipped: {e}");
+                return;
+            }
+            Err(_) => {
+                tracing::warn!("check on write skipped: timed out");
+                return;
+            }
+        };
+        if let Err(e) = crate::consolidate::apply(tx, scope, &changes).await {
+            tracing::warn!("check on write not recorded: {e}");
+        }
+    }
+
     /// Execute one Cypher statement for `scope`.
     pub async fn execute(&self, scope: &ScopeSet, req: QueryRequest) -> Result<QueryResponse> {
         let (partition, h) = self.resolve(req.partition.as_deref())?;
@@ -460,6 +509,7 @@ impl Engine {
             vector_index: self.cfg.vector_index.clone(),
             consolidation: self.cfg.consolidation.clone(),
             server_vectors: req.server_vectors,
+            organisation_mode: self.cfg.organisation_mode,
         };
         let timeout = Duration::from_millis(self.cfg.limits.timeout_ms.max(1));
         if let Statement::Admin(cmd) = &stmt {
@@ -492,6 +542,7 @@ impl Engine {
                     .await
                     .map_err(|_| BambooError::Timeout(self.cfg.limits.timeout_ms))??
             };
+            self.check_on_write(&mut txn.tx, scope, &env).await;
             let stats = txn.tx.stats;
             let rows = to_json_rows(&out.rows);
             let stored = StoredResult {

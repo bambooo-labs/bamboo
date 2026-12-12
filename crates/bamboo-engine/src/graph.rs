@@ -1076,6 +1076,18 @@ impl GraphTx {
         self.overlay.is_empty()
     }
 
+    /// Ids of the vertices this transaction created, oldest first.
+    pub fn created_vertices(&self) -> Vec<ObjectId> {
+        self.objects
+            .created
+            .iter()
+            .filter_map(|k| match Key::decode(k) {
+                Ok(Key::Vertex(id)) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Pending mutations in key order (`None` = delete).
     pub fn pending(&self) -> impl Iterator<Item = (&Vec<u8>, &Option<Bytes>)> {
         self.overlay.iter()
@@ -1421,6 +1433,7 @@ impl GraphTx {
         }
         self.apply_text(id, v.text(), None).await?;
         self.clear_vectors(id).await?;
+        crate::confirm::clear(self, id).await?;
         self.delete(enc(Key::Vertex(*id))?);
         self.stats.nodes_deleted += 1;
         Ok(true)

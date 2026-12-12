@@ -90,6 +90,9 @@ pub enum Procedure {
     Dismiss,
     Consolidate,
     Audit,
+    Confirm,
+    Confirmations,
+    Stale,
     OrgSetTeam,
     OrgAddMember,
     OrgRemoveMember,
@@ -110,6 +113,9 @@ impl Procedure {
             "memory.dismiss" => Some(Procedure::Dismiss),
             "memory.consolidate" => Some(Procedure::Consolidate),
             "memory.audit" => Some(Procedure::Audit),
+            "memory.confirm" => Some(Procedure::Confirm),
+            "memory.confirmations" => Some(Procedure::Confirmations),
+            "memory.stale" => Some(Procedure::Stale),
             "org.setteam" => Some(Procedure::OrgSetTeam),
             "org.addmember" => Some(Procedure::OrgAddMember),
             "org.removemember" => Some(Procedure::OrgRemoveMember),
@@ -131,6 +137,9 @@ impl Procedure {
             Procedure::Dismiss => "memory.dismiss",
             Procedure::Consolidate => "memory.consolidate",
             Procedure::Audit => "memory.audit",
+            Procedure::Confirm => "memory.confirm",
+            Procedure::Confirmations => "memory.confirmations",
+            Procedure::Stale => "memory.stale",
             Procedure::OrgSetTeam => "org.setTeam",
             Procedure::OrgAddMember => "org.addMember",
             Procedure::OrgRemoveMember => "org.removeMember",
@@ -147,6 +156,7 @@ impl Procedure {
                 | Procedure::Approve
                 | Procedure::Dismiss
                 | Procedure::Consolidate
+                | Procedure::Confirm
                 | Procedure::OrgSetTeam
                 | Procedure::OrgAddMember
                 | Procedure::OrgRemoveMember
@@ -165,6 +175,9 @@ impl Procedure {
             Procedure::Dismiss => "memory.dismiss(suggestion_id :: STRING)",
             Procedure::Consolidate => "memory.consolidate(options = {} :: MAP)",
             Procedure::Audit => "memory.audit(options = {} :: MAP)",
+            Procedure::Confirm => "memory.confirm(id :: STRING|NODE)",
+            Procedure::Confirmations => "memory.confirmations(ids :: LIST<STRING>|STRING|NODE)",
+            Procedure::Stale => "memory.stale(options = {} :: MAP)",
             Procedure::OrgSetTeam => "org.setTeam(team :: STRING, parent = null :: STRING?)",
             Procedure::OrgAddMember => "org.addMember(principal :: STRING, team :: STRING)",
             Procedure::OrgRemoveMember => "org.removeMember(principal :: STRING, team :: STRING)",
@@ -217,6 +230,16 @@ impl Procedure {
                 "deleted",
                 "ids_omitted",
             ],
+            Procedure::Confirm | Procedure::Confirmations | Procedure::Stale => &[
+                "id",
+                "text",
+                "owner",
+                "created_at",
+                "confirmations",
+                "contributors",
+                "last_confirmed",
+                "stale",
+            ],
             Procedure::OrgSetTeam | Procedure::OrgTeams => &["team", "parent"],
             Procedure::OrgAddMember | Procedure::OrgRemoveMember => {
                 &["principal", "team", "changed"]
@@ -236,6 +259,8 @@ impl Procedure {
             Procedure::Dismiss => (1, 1),
             Procedure::Consolidate => (0, 1),
             Procedure::Audit => (0, 1),
+            Procedure::Confirm | Procedure::Confirmations => (1, 1),
+            Procedure::Stale => (0, 1),
             Procedure::OrgSetTeam => (1, 2),
             Procedure::OrgAddMember | Procedure::OrgRemoveMember => (2, 2),
             Procedure::OrgTeams => (0, 0),
@@ -243,7 +268,7 @@ impl Procedure {
         }
     }
 
-    pub fn all() -> [Procedure; 15] {
+    pub fn all() -> [Procedure; 18] {
         [
             Procedure::Recall,
             Procedure::Keyword,
@@ -255,6 +280,9 @@ impl Procedure {
             Procedure::Dismiss,
             Procedure::Consolidate,
             Procedure::Audit,
+            Procedure::Confirm,
+            Procedure::Confirmations,
+            Procedure::Stale,
             Procedure::OrgSetTeam,
             Procedure::OrgAddMember,
             Procedure::OrgRemoveMember,

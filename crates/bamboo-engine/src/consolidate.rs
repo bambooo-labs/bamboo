@@ -20,10 +20,19 @@
 //!   `(newer)-[:CONFLICTS_WITH]->(older)` flags the pair for a person;
 //!   nothing is resolved.
 //!
+//! When two copies are merged (`supersede` or `same_as`), the kept memory
+//! gains everyone who confirmed the other ([`crate::confirm`]).
+//!
+//! [`check_on_write`] runs the same comparison for each new fact as it is
+//! written, against its few nearest memories: a conflict is flagged at once
+//! and a repeat by someone else counts as a confirmation; merging is left
+//! to consolidation.
+//!
 //! No record is deleted and no id changes. The change list is computed in
 //! full before anything is written, so a dry run returns exactly the
 //! changes a real run makes.
 
+use crate::confirm;
 use crate::embed::VectorModel;
 use crate::graph::{get_vertex, hops, label_scan, Direction, GraphTx, NewEdge, NO_LIMIT};
 use crate::ivf::IvfSearch;
@@ -165,16 +174,34 @@ pub async fn plan(
     Ok(changes)
 }
 
-/// Write `changes` (from [`plan`]) into `tx`.
+/// Write `changes` (from [`plan`] or [`check_on_write`]) into `tx`.
 pub async fn apply(tx: &mut GraphTx, scope: &ScopeSet, changes: &[Change]) -> Result<()> {
     for c in changes {
-        if c.action == "supersede" {
-            invalidate(tx, scope, c.other, c.kept, None).await?;
-            continue;
-        }
-        let Some(kept) = get_vertex(&*tx, &c.kept).await? else {
+        let (Some(kept), Some(other)) = (
+            get_vertex(&*tx, &c.kept).await?,
+            get_vertex(&*tx, &c.other).await?,
+        ) else {
             continue;
         };
+        match c.action {
+            "supersede" => {
+                invalidate(tx, scope, c.other, c.kept, None).await?;
+                confirm::merge(tx, &other, &kept).await?;
+                continue;
+            }
+            "same_as" => {
+                confirm::merge(tx, &other, &kept).await?;
+                confirm::merge(tx, &kept, &other).await?;
+            }
+            "confirm" => {
+                // A repeat found on write: both copies stay until
+                // consolidation merges them; each counts the other's people.
+                confirm::merge(tx, &other, &kept).await?;
+                confirm::merge(tx, &kept, &other).await?;
+                continue;
+            }
+            _ => {}
+        }
         let mut properties = BTreeMap::new();
         properties.insert("similarity".to_string(), Value::Float(c.similarity));
         properties.insert("reason".to_string(), Value::String(c.reason.clone()));
@@ -218,6 +245,103 @@ pub async fn still_valid(
         }
     }
     Ok(out)
+}
+
+/// How much the check on write may look at.
+#[derive(Clone, Debug)]
+pub struct WriteCheck {
+    /// Cosine similarity from which a pair is compared.
+    pub similarity: f64,
+    /// Nearest memories compared with each new fact.
+    pub neighbours: usize,
+    /// Most keys read in all.
+    pub max_keys: u64,
+}
+
+/// Most new facts of one statement compared on write; the rest wait for
+/// consolidation.
+pub const MAX_CHECKED_PER_WRITE: usize = 16;
+
+/// Compare the facts `new` (created by the statement in `tx`) with their
+/// nearest current memories in the same scope that `scope` can read:
+///
+/// * `conflict`: `(new)-[:CONFLICTS_WITH]->(old)` for review;
+/// * `confirm`: the same fact (same or nearly the same words) is already
+///   held, so each copy counts the other's people (`kept` is the older).
+///
+/// Only reads; [`apply`] writes the result.
+pub async fn check_on_write(
+    kv: &dyn KvRead,
+    scope: &ScopeSet,
+    new: &[ObjectId],
+    opts: &WriteCheck,
+    dims: usize,
+    model: VectorModel,
+    ivf: Option<IvfSearch>,
+) -> Result<Vec<Change>> {
+    let budget = ScanBudget::new(opts.max_keys);
+    let fresh: HashSet<ObjectId> = new.iter().copied().collect();
+    let mut changes = Vec::new();
+    let mut checked = 0;
+    for id in new {
+        if checked >= MAX_CHECKED_PER_WRITE {
+            break;
+        }
+        let Some(a) = current_fact(kv, scope, id).await? else {
+            continue;
+        };
+        let Some(bytes) = kv.get(&Key::Vector(a.id).encode()?).await? else {
+            continue;
+        };
+        if !model.accepts(encoded_model(&bytes, dims)?) {
+            continue;
+        }
+        checked += 1;
+        let q = QuantizedVec::from_bytes(&bytes, dims)?.to_f32();
+        let query = VectorQuery::new(&q, dims, model)?.with_index(ivf.clone());
+        let (near, _) = vector_candidates(kv, &query, &budget).await?;
+        let mut compared = 0;
+        for (bid, sim) in near {
+            if sim < opts.similarity || compared >= opts.neighbours {
+                break;
+            }
+            if fresh.contains(&bid) {
+                continue;
+            }
+            let Some(b) = current_fact(kv, scope, &bid).await? else {
+                continue;
+            };
+            if !same_scope(&a, &b) {
+                continue;
+            }
+            compared += 1;
+            if linked(kv, &a.id, &bid).await? {
+                continue;
+            }
+            let (Some(ta), Some(tb)) = (a.text(), b.text()) else {
+                continue;
+            };
+            let similarity = (sim * 1e4).round() / 1e4;
+            match classify(ta, tb) {
+                Some(("conflict", reason)) => changes.push(Change {
+                    action: "conflict",
+                    kept: a.id,
+                    other: bid,
+                    similarity,
+                    reason,
+                }),
+                Some((_, reason)) => changes.push(Change {
+                    action: "confirm",
+                    kept: bid,
+                    other: a.id,
+                    similarity,
+                    reason,
+                }),
+                None => {}
+            }
+        }
+    }
+    Ok(changes)
 }
 
 async fn current_fact(

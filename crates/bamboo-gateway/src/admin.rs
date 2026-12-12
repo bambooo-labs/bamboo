@@ -258,6 +258,7 @@ pub async fn overview(st: &AppState, caller: &Caller) -> Result<J> {
         "health": health,
         "metrics": st.metrics.snapshot(),
         "counts": counts,
+        "memory": memory_settings(&st.info.settings),
         "caller": {
             "principal": caller.scope.principal,
             "teams": caller.scope.teams,
@@ -265,6 +266,21 @@ pub async fn overview(st: &AppState, caller: &Caller) -> Result<J> {
             "admin": caller.scope.admin,
         },
     }))
+}
+
+/// The memory-sharing settings the console shows: organisation mode and
+/// the stale age (0 = off).
+pub fn memory_settings(settings: &J) -> J {
+    json!({
+        "organisation_mode": settings
+            .pointer("/engine/organisation_mode")
+            .and_then(J::as_bool)
+            .unwrap_or(false),
+        "stale_after_days": settings
+            .pointer("/engine/consolidation/stale_after_days")
+            .and_then(J::as_u64)
+            .unwrap_or(0),
+    })
 }
 
 /// `GET /v1/admin/config`.
@@ -365,6 +381,19 @@ pub async fn revoke_token(st: &AppState, caller: &Caller, id_or_name: &str) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_settings_from_the_effective_config() {
+        assert_eq!(
+            memory_settings(&json!({})),
+            json!({"organisation_mode": false, "stale_after_days": 0})
+        );
+        let on = json!({"engine": {"organisation_mode": true, "consolidation": {"stale_after_days": 90}}});
+        assert_eq!(
+            memory_settings(&on),
+            json!({"organisation_mode": true, "stale_after_days": 90})
+        );
+    }
 
     #[test]
     fn secrets_are_redacted() {

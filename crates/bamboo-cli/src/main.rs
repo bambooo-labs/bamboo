@@ -221,7 +221,8 @@ enum Cmd {
         /// Where it came from (a URL, ticket or pull request).
         #[arg(long)]
         source: Option<String>,
-        /// private (default), team:<id> or company.
+        /// private, team:<id> or company (default: private, or company
+        /// when the server runs in organisation mode).
         #[arg(long)]
         visibility: Option<String>,
         /// Id of the older fact this one replaces.

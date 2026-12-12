@@ -23,7 +23,7 @@ Bamboo is long-term memory that this person shares with their other AI tools and
 
 ## Who can see it
 
-- Facts are `private` by default: only this person sees them.
+- Facts are `private` by default: only this person sees them. On a server in organisation mode they are `company` by default instead; pass `private` for anything personal.
 - Use `team:<id>` or `company` only when the person asks, or when the fact is plainly meant for the team (for example an incident fix or an agreed decision).
 
 ## Never save
