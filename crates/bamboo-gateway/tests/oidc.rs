@@ -228,7 +228,7 @@ async fn send(
     auth: Option<&str>,
 ) -> Resp {
     let mut b = axum::http::Request::builder().method(method).uri(uri);
-    if method == "POST" {
+    if method == "POST" || method == "PATCH" {
         b = b.header(
             "content-type",
             if body.starts_with('{') {
@@ -500,6 +500,9 @@ async fn id_tokens_are_checked() {
         (with("iat", json!(t + 600)), "n1", false),
         (with("email", json!("a/b")), "n1", false),
         (with("email", json!(null)), "n1", false),
+        (with("email_verified", json!(false)), "n1", false),
+        (with("email_verified", json!("false")), "n1", false),
+        (with("email_verified", json!(true)), "n1", true),
         (idp.id_token(&good), "other-nonce", false),
     ];
     for (i, (tok, nonce, ok)) in cases.iter().enumerate() {
@@ -600,4 +603,72 @@ async fn starting_sign_ins_is_limited_per_address() {
     assert_eq!(start([10, 0, 0, 1]).await, 429);
     // Another address has its own budget.
     assert_eq!(start([10, 0, 0, 2]).await, 303);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_company_account_that_is_a_person_gets_their_limits() {
+    let idp = provider().await;
+    let app = bamboo(&idp).await;
+    let add = json!({"username": "dana@acme.example", "role": "read-only", "password": "correct horse battery"});
+    let r = send(
+        &app,
+        "POST",
+        "/v1/admin/users",
+        add.to_string(),
+        Some("root-token"),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    let query = oauth_request(&app).await;
+    let client_id = param(&format!("?{query}"), "client_id").unwrap();
+    let redeem = |code: String| {
+        enc(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", APP_CB),
+            ("client_id", &client_id),
+            ("code_verifier", VERIFIER),
+        ])
+    };
+    let callback = at_provider(&app, &idp, &query).await;
+    let back = send(&app, "GET", &callback, String::new(), None).await;
+    assert_eq!(back.status, 302, "{}", back.body);
+    let code = param(&back.location(), "code").unwrap();
+    let tok = send(&app, "POST", "/oauth/token", redeem(code), None).await;
+    assert_eq!(tok.status, 200, "{}", tok.body);
+    let access = serde_json::from_str::<J>(&tok.body).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Dana is read-only, so her company sign-in cannot write.
+    let write = json!({"query": "CREATE (f:Fact {text: 'x'}) RETURN f"}).to_string();
+    let r = send(&app, "POST", "/v1/cypher", write, Some(&access)).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    // The token is hers: it shows under her name.
+    let list = send(
+        &app,
+        "GET",
+        "/v1/admin/users",
+        String::new(),
+        Some("root-token"),
+    )
+    .await;
+    assert!(list.body.contains("\"tokens\":1"), "{}", list.body);
+
+    // Once she is disabled, company sign-in is refused.
+    let off = json!({"disabled": true}).to_string();
+    let r = send(
+        &app,
+        "PATCH",
+        "/v1/admin/users/dana@acme.example",
+        off,
+        Some("root-token"),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let callback = at_provider(&app, &idp, &oauth_request(&app).await).await;
+    let back = send(&app, "GET", &callback, String::new(), None).await;
+    assert_eq!(back.status, 403, "{}", back.body);
+    assert!(back.body.contains("disabled"), "{}", back.body);
 }
