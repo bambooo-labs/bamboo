@@ -232,7 +232,7 @@ async fn conflicts(e: &Engine) -> Vec<(String, String)> {
 #[tokio::test]
 async fn repeats_confirm_and_contradictions_are_flagged_on_write() {
     let e = engine().await;
-    let t = "Deploys to production go out on Tuesdays after the standup";
+    let t = "Deploys to production go out every week on Tuesdays right after the morning standup meeting ends";
     let a = fact(&e, "co:alice", t, "company").await;
     assert_eq!(
         confirmations(&e, &who("co:eve"), &a).await,
@@ -261,7 +261,7 @@ async fn repeats_confirm_and_contradictions_are_flagged_on_write() {
     let c = fact(
         &e,
         "co:carol",
-        "Deploys to production go out on Thursdays after the standup",
+        "Deploys to production go out every week on Thursdays right after the morning standup meeting ends",
         "company",
     )
     .await;
@@ -271,7 +271,7 @@ async fn repeats_confirm_and_contradictions_are_flagged_on_write() {
     fact(
         &e,
         "dave",
-        "Deploys to production go out on Fridays after the standup",
+        "Deploys to production go out every week on Fridays right after the morning standup meeting ends",
         "private",
     )
     .await;
