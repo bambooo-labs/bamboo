@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 
 /// Actor of alerts.
 pub const SYSTEM: &str = "system";
+/// Actor of refused sign-ins.
+pub const ANONYMOUS: &str = "anonymous";
 /// How long a webhook POST may take.
 pub const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Accounts and addresses whose recent failures are remembered; past this
@@ -163,13 +165,10 @@ impl Auditor {
         peer: Option<IpAddr>,
         now: Instant,
     ) {
-        let actor = if attempted.is_empty() {
-            "anonymous"
-        } else {
-            attempted
-        };
+        // Nobody is signed in: the name typed is only the subject, so a
+        // caller cannot file entries under someone else (or as `system`).
         self.record(
-            AuditEvent::new(actor, "sign_in_failed")
+            AuditEvent::new(ANONYMOUS, "sign_in_failed")
                 .subject(attempted)
                 .detail(with_peer(format!("sign-in refused ({how})"), peer)),
         );
@@ -213,7 +212,17 @@ impl Auditor {
                     .is_some_and(|t| now.saturating_duration_since(*t) < window)
             });
             if map.len() >= MAX_KEYS {
-                map.clear();
+                // Forget a tenth, not everything: those with the fewest
+                // recent failures, the least recent first, so a spray of
+                // one-off names does not wipe the count of a real target.
+                let mut by_age: Vec<(usize, Option<Instant>, String)> = map
+                    .iter()
+                    .map(|(k, w)| (w.failures.len(), w.failures.back().copied(), k.clone()))
+                    .collect();
+                by_age.sort();
+                for (_, _, k) in by_age.into_iter().take(MAX_KEYS / 10) {
+                    map.remove(&k);
+                }
             }
         }
         let w = map.entry(key.to_string()).or_default();
@@ -283,7 +292,10 @@ impl Auditor {
                 match http.post(&url).json(&body).send().await {
                     Ok(r) if r.status().is_success() => {}
                     Ok(r) => tracing::warn!(alert = %kind, "alert webhook answered {}", r.status()),
-                    Err(e) => tracing::warn!(alert = %kind, "alert webhook failed: {e}"),
+                    // The URL may carry a secret: never log it.
+                    Err(e) => {
+                        tracing::warn!(alert = %kind, "alert webhook failed: {}", e.without_url())
+                    }
                 }
             });
         }
@@ -543,6 +555,10 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(failed.len(), 8);
         assert_eq!(failed[0].subject.as_deref(), Some("ana"));
+        assert_eq!(
+            failed[0].actor, ANONYMOUS,
+            "the typed name is not the actor"
+        );
         assert!(failed[0].detail.as_deref().unwrap().contains("10.0.0.7"));
         // A later window alerts again; a different address is counted alone.
         let later = t0 + Duration::from_secs(200);
@@ -601,6 +617,26 @@ mod tests {
         assert_eq!(describe_change(None, &enable), "teams -> [a, b]; enabled");
     }
 
+    #[test]
+    fn a_spray_of_names_does_not_reset_recent_counters() {
+        let a = Auditor::new(&cfg(3), None);
+        let t0 = Instant::now();
+        a.count_failure("account:ana", t0);
+        a.count_failure("account:ana", t0 + Duration::from_millis(1));
+        for i in 0..MAX_KEYS {
+            a.count_failure(&format!("account:x{i}"), t0 + Duration::from_millis(2));
+        }
+        // The oldest names were dropped; ana's count was not.
+        let map = a.windows.lock().unwrap();
+        assert!(map.len() < MAX_KEYS);
+        assert_eq!(map.get("account:ana").map(|w| w.failures.len()), Some(2));
+        drop(map);
+        assert_eq!(
+            a.count_failure("account:ana", t0 + Duration::from_millis(3)),
+            Some(3)
+        );
+    }
+
     #[tokio::test]
     async fn lockouts_and_bulk_deletes_alert() {
         let inbox = AuditInbox::new(Arc::new(InMemory::new()));
@@ -618,6 +654,7 @@ mod tests {
         for _ in 0..20 {
             a.sign_in_failed("", "oauth", None);
         }
+        a.sign_in_failed("system", "console", None);
         a.settled().await;
         let ev = events(&inbox).await;
         let lock = ev.iter().find(|e| e.action == "lockout").unwrap();

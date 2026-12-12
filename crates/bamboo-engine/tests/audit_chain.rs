@@ -423,35 +423,57 @@ async fn old_unchained_entries_and_new_chained_ones_verify() {
     e.close().await.unwrap();
 }
 
-/// Retention deletes whole commits older than the cut-off, keeps the rest,
-/// records what it removed, and the remaining trail still verifies.
+/// Retention deletes whole commits older than the cut-off, oldest first,
+/// keeps the rest, records what it removed, and the remaining trail still
+/// verifies.
 #[tokio::test]
 async fn retention_keeps_recent_entries_and_the_chain_verifies() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let e = open(store.clone()).await;
     let inbox = AuditInbox::new(store);
-    let now = bamboo_core::model::now_micros();
-    // Old security events, in three commits.
-    for age in [500, 450, 400] {
-        for i in 0..2 {
-            let mut ev = AuditEvent::new("ana", "sign_in").detail(format!("{age} days ago, {i}"));
-            ev.at = now - age * DAY;
-            inbox.record(&ev).await.unwrap();
+    // Old: three commits of two security events each.
+    for _ in 0..3 {
+        for _ in 0..2 {
+            inbox
+                .record(&AuditEvent::new("ana", "sign_in"))
+                .await
+                .unwrap();
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         assert_eq!(e.fold_audit_inbox(&inbox, 256).await.unwrap(), 2);
     }
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let mid = bamboo_core::model::now_micros();
+    tokio::time::sleep(Duration::from_millis(5)).await;
     for i in 0..3 {
         write(&e, "bo", &format!("recent {i}")).await;
     }
     let before = trail(&e).await;
-    let cutoff = now - 365 * DAY;
-    let old = before.iter().filter(|(_, r)| r.at < cutoff).count();
-    assert_eq!(old, 6);
-    assert_eq!(e.apply_audit_retention(now).await.unwrap(), 6);
+    let old: Vec<&AuditRecord> = before
+        .iter()
+        .map(|(_, r)| r)
+        .filter(|r| r.at < mid)
+        .collect();
+    assert!(old.len() >= 6);
+    // A run stopped after two entries removes the two oldest: no gap.
+    let db = writer(&e).db();
+    let w = writer(&e);
+    let first_two: Vec<Vec<u8>> =
+        bamboo_engine::audit::expired(db.as_ref(), w.last_seq().await, mid, 2)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|k| k.starts_with(P_AUDIT_TIME))
+            .collect();
+    let oldest: Vec<Vec<u8>> = before[..2].iter().map(|(k, _)| k.to_vec()).collect();
+    assert_eq!(first_two, oldest);
+    // As if now were a year after `mid`: everything before it goes.
+    let now = mid + 365 * DAY;
+    let n = e.apply_audit_retention(now).await.unwrap();
+    assert_eq!(n, old.len() as u64);
     let after = trail(&e).await;
-    assert!(after.iter().all(|(_, r)| r.at >= cutoff));
-    assert_eq!(after.len(), before.len() - old + 1);
+    assert!(after.iter().all(|(_, r)| r.at >= mid));
+    assert_eq!(after.len(), before.len() - old.len() + 1);
     let ret = &after.last().unwrap().1;
     assert_eq!(
         (ret.actor.as_str(), ret.action.as_str()),
@@ -461,7 +483,7 @@ async fn retention_keeps_recent_entries_and_the_chain_verifies() {
         .detail
         .as_deref()
         .unwrap()
-        .starts_with("removed 6 entries"));
+        .starts_with(&format!("removed {n} entries")));
     // Their actor index keys are gone too: ana's own view is empty.
     assert!(audit_rows(&e, &ScopeSet::new("ana"), &[])
         .await
@@ -480,6 +502,63 @@ async fn retention_keeps_recent_entries_and_the_chain_verifies() {
     assert_eq!(
         keep.apply_audit_retention(now + 1000 * DAY).await.unwrap(),
         0
+    );
+    e.close().await.unwrap();
+}
+
+/// An event is dated when it is committed, whatever the recorder's clock
+/// said: a time far off is kept in the detail, and never in the future.
+#[tokio::test]
+async fn events_are_dated_by_the_commit() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let e = open(store.clone()).await;
+    let inbox = AuditInbox::new(store);
+    let now = bamboo_core::model::now_micros();
+    for (shift, detail) in [
+        (-400 * DAY, Some("console")),
+        (30 * DAY, None),
+        (0, Some("on time")),
+    ] {
+        let mut ev = AuditEvent::new("ana", "sign_in");
+        ev.detail = detail.map(str::to_string);
+        ev.at = now + shift;
+        inbox.record(&ev).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    e.fold_audit_inbox(&inbox, 256).await.unwrap();
+    let t = trail(&e).await;
+    let ev: Vec<&AuditRecord> = t
+        .iter()
+        .map(|(_, r)| r)
+        .filter(|r| r.action == "sign_in")
+        .collect();
+    assert_eq!(ev.len(), 3);
+    assert!(ev.iter().all(|r| r.at >= now && r.at == ev[0].at));
+    let d: Vec<&str> = ev.iter().map(|r| r.detail.as_deref().unwrap()).collect();
+    assert!(d[0].starts_with("console (reported at "), "{}", d[0]);
+    // From the future: clamped to the commit time.
+    assert_eq!(
+        d[1],
+        format!(
+            "reported at {}",
+            bamboo_core::model::format_micros(ev[1].at)
+        )
+    );
+    assert_eq!(d[2], "on time");
+    // Clients cannot use the inbox's idempotency marks.
+    let r = e
+        .execute(
+            &ScopeSet::new("ana"),
+            QueryRequest {
+                query: "CREATE (:Fact {text: 'x'})".into(),
+                idempotency_key: Some(format!("audit-inbox:{}", ev[0].id)),
+                ..QueryRequest::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(r, Err(BambooError::InvalidIdempotencyKey(_))),
+        "{r:?}"
     );
     e.close().await.unwrap();
 }
