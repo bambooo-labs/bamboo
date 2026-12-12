@@ -405,7 +405,7 @@ fn page(status: StatusCode, body: String, targets: &[&str]) -> Response {
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
              <title>Sign in to Bamboo</title><style>\
              body{{font:16px/1.5 system-ui,sans-serif;max-width:28rem;margin:3rem auto;padding:0 1rem;color:#1d2b1f;background:#f7faf6}}\
-             h1{{font-size:1.3rem}} input[type=password]{{width:100%;padding:.6rem;font:inherit;box-sizing:border-box}}\
+             h1{{font-size:1.3rem}} input[type=password],input[name=username]{{width:100%;padding:.6rem;font:inherit;box-sizing:border-box}}\
              button{{padding:.6rem 1.2rem;font:inherit;margin:.8rem .5rem 0 0;cursor:pointer}}\
              .err{{color:#a3261b}} code{{background:#e8efe6;padding:0 .25rem}}\
              @media (prefers-color-scheme: dark){{body{{background:#121a13;color:#dfe9dc}}code{{background:#223024}}}}\
@@ -595,6 +595,7 @@ fn form(
     base: &str,
     err: Option<&str>,
     company: bool,
+    people: bool,
 ) -> String {
     let hidden: String = CARRIED
         .iter()
@@ -619,11 +620,25 @@ fn form(
     } else {
         String::new()
     };
+    // People with an account sign in with their password; a token still works.
+    let password = if people {
+        format!(
+            "<form method=\"post\" action=\"/oauth/authorize\">{hidden}\
+             <label for=\"u\">Username</label>\
+             <input id=\"u\" name=\"username\" autocomplete=\"username\" required>\
+             <label for=\"p\">Password</label>\
+             <input id=\"p\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required>\
+             <button name=\"action\" value=\"allow\">Allow</button>\
+             <button name=\"action\" value=\"deny\" formnovalidate>Deny</button></form><p>or use a token</p>"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "<h1>Allow {name} to use your Bamboo memory?</h1>\
          <p><strong>{name}</strong> wants to recall and remember facts in the memory at <code>{base}</code>, \
          with your access. It gets its own token, which you can revoke with <code>bamboo token revoke</code>.</p>\
-         <p>It will be sent back to <code>{redirect}</code>.</p>{err}{company}\
+         <p>It will be sent back to <code>{redirect}</code>.</p>{err}{company}{password}\
          <form method=\"post\" action=\"/oauth/authorize\">{hidden}\
          <label for=\"t\">Your Bamboo token (from <code>bamboo token create</code>)</label>\
          <input id=\"t\" name=\"token\" type=\"password\" autocomplete=\"off\" required>\
@@ -652,7 +667,14 @@ pub async fn authorize_get(
     let provider = company_page(&st).await;
     page(
         StatusCode::OK,
-        form(&client, &p, &o.base(&headers), None, provider.is_some()),
+        form(
+            &client,
+            &p,
+            &o.base(&headers),
+            None,
+            provider.is_some(),
+            st.auth.user_store().is_some(),
+        ),
         &[redirect, provider.as_deref().unwrap_or("")],
     )
 }
@@ -683,6 +705,68 @@ pub async fn authorize_post(
             ],
         );
     }
+    let refused = |msg: &str| {
+        let provider = company_page(&st);
+        let base = o.base(&headers);
+        let people = st.auth.user_store().is_some();
+        let msg = msg.to_string();
+        let client = &client;
+        let p = &p;
+        async move {
+            let provider = provider.await;
+            page(
+                StatusCode::UNAUTHORIZED,
+                form(client, p, &base, Some(&msg), provider.is_some(), people),
+                &[redirect, provider.as_deref().unwrap_or("")],
+            )
+        }
+    };
+    let username = get("username").trim();
+    if !username.is_empty() {
+        // Password sign-in: the same limits and answers as the console's.
+        let Some(users) = st.auth.user_store() else {
+            return refused("Password sign-in is not available on this server.").await;
+        };
+        if !st.auth.take_login(crate::http::ip(&peer)) {
+            return error_page(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many sign-in attempts from this address; try again shortly",
+            );
+        }
+        let ip = crate::http::ip(&peer);
+        let u = match users.login_checked(username, get("password")).await {
+            Ok(bamboo_storage::users::LoginOutcome::SignedIn(u)) => u,
+            Ok(bamboo_storage::users::LoginOutcome::Refused { locked }) => {
+                tracing::info!(username = %username, "password sign-in for an agent refused");
+                st.auth
+                    .audit()
+                    .sign_in_failed(username, "oauth password", ip);
+                if locked {
+                    st.auth.audit().lockout(username, ip);
+                }
+                return refused(crate::users::LOGIN_REFUSED).await;
+            }
+            Err(e) => return error_page(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+        };
+        tracing::info!(username = %u.username, client = %client.client_name, "agent connected with a password");
+        st.auth.audit().sign_in(&u.username, "oauth password", ip);
+        let scope = u.scope();
+        return grant(
+            o,
+            &client,
+            &p,
+            Grantee {
+                principal: u.username.clone(),
+                teams: scope.teams.iter().cloned().collect(),
+                company: scope.company,
+                partitions: Vec::new(),
+                read_only: scope.read_only,
+                auditor: scope.auditor,
+                owner: Some(u.username),
+            },
+        )
+        .await;
+    }
     let token = get("token").trim();
     let caller = if token.is_empty() {
         None
@@ -705,18 +789,7 @@ pub async fn authorize_post(
         st.auth
             .audit()
             .sign_in_failed(tried, "oauth", crate::http::ip(&peer));
-        let provider = company_page(&st).await;
-        return page(
-            StatusCode::UNAUTHORIZED,
-            form(
-                &client,
-                &p,
-                &o.base(&headers),
-                Some("That token was not accepted. Check it and try again."),
-                provider.is_some(),
-            ),
-            &[redirect, provider.as_deref().unwrap_or("")],
-        );
+        return refused("That token was not accepted. Check it and try again.").await;
     };
     st.auth
         .audit()
