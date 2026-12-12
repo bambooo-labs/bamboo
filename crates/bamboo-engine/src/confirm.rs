@@ -145,10 +145,22 @@ async fn record_span(
     let (rec, new) = match tx.get(&key).await? {
         Some(b) => {
             let old: ConfirmationRecord = decode_record(&b)?;
-            let rec = ConfirmationRecord {
-                first_at: old.first_at.min(first),
-                last_at: old.last_at.max(last),
-                via: old.via.or(via),
+            // Dates are folded only from the same source: a later copy of
+            // the person's (which a reader may not be allowed to find)
+            // must not move the dates shown for the copy they can find.
+            // A direct confirmation replaces one that came from a copy.
+            let rec = match (old.via, via) {
+                (a, b) if a == b => ConfirmationRecord {
+                    first_at: old.first_at.min(first),
+                    last_at: old.last_at.max(last),
+                    via: old.via,
+                },
+                (Some(_), None) => ConfirmationRecord {
+                    first_at: first,
+                    last_at: last,
+                    via: None,
+                },
+                _ => return Ok(false),
             };
             if rec == old {
                 return Ok(false);
@@ -379,6 +391,34 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn dates_come_only_from_the_copy_the_reader_can_find() {
+        let mut tx = tx(0);
+        let f = fact(&mut tx, "alice", "Standups start at half past nine").await;
+        tx.now = DAY;
+        let shared = fact(&mut tx, "bob", "Standups start at half past nine").await;
+        tx.now = 9 * DAY;
+        let mut hidden = fact(&mut tx, "bob", "Standups start at half past nine").await;
+        let open = hidden.clone();
+        hidden.visibility = Visibility::Private;
+        tx.update_vertex(&open, &hidden).await.unwrap();
+        merge(&mut tx, &shared, &f).await.unwrap();
+        merge(&mut tx, &hidden, &f).await.unwrap();
+        let bob = |c: Vec<Contributor>| c.into_iter().find(|c| c.principal == "bob");
+        let seen = bob(contributors(&tx, &f, Some(&reader("eve"))).await.unwrap()).unwrap();
+        assert_eq!(
+            (seen.first_at, seen.last_at, seen.via),
+            (DAY, DAY, Some(shared.id))
+        );
+        // A direct confirmation replaces the copy-derived entry.
+        record(&mut tx, &f.id, "bob", 10 * DAY, None).await.unwrap();
+        let seen = bob(contributors(&tx, &f, Some(&reader("eve"))).await.unwrap()).unwrap();
+        assert_eq!(
+            (seen.first_at, seen.last_at, seen.via),
+            (10 * DAY, 10 * DAY, None)
+        );
     }
 
     #[tokio::test]
