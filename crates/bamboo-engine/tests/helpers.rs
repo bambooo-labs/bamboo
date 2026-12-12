@@ -333,8 +333,10 @@ fn recall_hit_value_shape() {
         keys,
         [
             "confidence",
+            "created_at",
             "entities",
             "id",
+            "owner",
             "rrf",
             "score",
             "sources",
